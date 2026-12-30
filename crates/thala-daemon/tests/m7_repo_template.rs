@@ -462,27 +462,54 @@ fn guide_saves_pure_json_through_direct_ctl_without_writing_a_claim_or_ops_recor
         fs::write(work.join(name), json).unwrap();
     }
     let command = ctl.command(&[]);
-    let output = Command::new("bash")
-        .env_clear()
-        .envs(command.get_envs().filter_map(|(k, v)| v.map(|s| (k, s))))
-        .current_dir(root)
-        .arg("-c")
-        .arg(blocks("```bash\n").take(3).collect::<String>())
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
+    let steps: Vec<_> = blocks("```bash\n").collect();
+    let run = |script: String, reviewed: &Path| {
+        let output = Command::new("bash")
+            .env_clear()
+            .envs(command.get_envs().filter_map(|(k, v)| v.map(|s| (k, s))))
+            .env("reviewed", reviewed)
+            .current_dir(root)
+            .arg("-c")
+            .arg(script)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        output.stdout
+    };
+    let preview = run(steps[..3].concat(), Path::new(""));
     let saved = fs::read_dir(&work)
         .unwrap()
         .flatten()
         .find(|entry| entry.file_name().to_string_lossy().starts_with("reviewed."))
         .unwrap();
     let bytes = fs::read(saved.path()).unwrap();
-    assert_eq!(output.stdout, bytes);
+    assert_eq!(preview, bytes);
     let record: SubmitRecord = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(record.repo, "alpha");
     assert!(record.authorization.same_uid_opt_in);
     assert!(!Path::new(&site.config.paths.state_db).exists());
     assert!(!root.join("audit/ops.jsonl").exists());
+
+    let db = site.store();
+    run([steps[0], steps[3]].concat(), &saved.path());
+    submit::stored(&db, &record);
+    let file = work.join("request.json");
+    let mut input: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    input["claim"] = json!("second-guide-run");
+    fs::write(file, serde_json::to_vec(&input).unwrap()).unwrap();
+    let direct = run([steps[0], steps[4]].concat(), Path::new(""));
+    let report = String::from_utf8(direct).unwrap();
+    assert!(
+        report.starts_with("OK ") && report.contains("second-guide-run"),
+        "{report}"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("audit/ops.jsonl"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
 }
 
 #[test]

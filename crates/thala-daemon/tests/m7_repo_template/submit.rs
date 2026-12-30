@@ -11,7 +11,7 @@ use thala_store::connection::{open_path, Connection, StoreConnectionReceipt};
 use thala_store::{facts, write};
 
 impl Site {
-    fn store(&self) -> StoreConnectionReceipt {
+    pub(super) fn store(&self) -> StoreConnectionReceipt {
         let db = open_path(Path::new(&self.config.paths.state_db)).unwrap();
         for (repo, branch) in [("alpha", "main"), ("team/beta", "stable")] {
             let tip = TargetTip {
@@ -42,7 +42,7 @@ impl Site {
     }
 }
 
-fn stored(db: &Connection, expected: &SubmitRecord) {
+pub(super) fn stored(db: &Connection, expected: &SubmitRecord) {
     let data = facts::load_claim_facts(db, &expected.claim).unwrap();
     assert_eq!(data.claim.repo.as_ref(), expected.repo);
     assert_eq!(data.claim.target_branch.as_ref(), expected.target_branch);
@@ -51,7 +51,7 @@ fn stored(db: &Connection, expected: &SubmitRecord) {
     assert_eq!(data.workflow.kind, expected.workflow);
     assert_eq!(
         facts::load_budgets(db, &expected.claim).unwrap(),
-        [expected.budget.clone()]
+        std::slice::from_ref(&expected.budget)
     );
 }
 
@@ -162,4 +162,86 @@ fn direct_template_reports_the_actual_authorization_and_rejects_even_a_done_dupl
             .closure,
         Some(closure)
     );
+}
+
+fn wait_until(child: &mut std::process::Child, mut ready: impl FnMut() -> bool) {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ready() {
+        if child.try_wait().unwrap().is_some() || Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("送件未到達預期的同步點");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn template_submission_holds_only_a_shared_config_lock_through_store_open() {
+    let site = Site::new();
+    let root = site.runtime.root.path();
+    let repo_lock = fs::File::open(site.runtime.repo_dir.join(".git")).unwrap();
+    repo_lock.try_lock().unwrap();
+    let config_lock = fs::File::open(root).unwrap();
+    config_lock.try_lock().unwrap();
+    site.put("alpha", &template("alpha"));
+    let input = request("alpha");
+    // 預覽可獨立完成，不和登記變更爭鎖。
+    let reviewed = serde_json::from_value(site.preview(&input)).unwrap();
+    drop(config_lock);
+    let db = site.store();
+    let pause = root.join("pause");
+    fs::write(&pause, b"").unwrap();
+    let mut child = site
+        .command(&input, &["--from-template"])
+        .env("THALA_TEST_STORE_OPEN_PAUSE", &pause)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_until(&mut child, || pause.with_extension("entered").exists());
+    let other = fs::File::open(root).unwrap();
+    let writer = other.try_lock();
+    let reader = other.try_lock_shared();
+    fs::remove_file(pause).unwrap();
+    let submitted = child.wait_with_output().unwrap();
+    assert!(matches!(writer, Err(std::fs::TryLockError::WouldBlock)));
+    reader.unwrap();
+    assert!(submitted.status.success(), "{submitted:?}");
+    stored(&db, &reviewed);
+}
+
+#[test]
+fn registration_removed_while_submit_waits_rejects_template_and_saved_file() {
+    let mut site = Site::new();
+    let root = site.runtime.root.path();
+    let input = request("alpha");
+    site.put("alpha", &template("alpha"));
+    let reviewed = site.preview(&input);
+    let db = site.store();
+    let guard = fs::File::open(root).unwrap();
+    guard.try_lock().unwrap();
+    let mut child = site
+        .command(&input, &["--from-template"])
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // 等 CLI 已讀到舊設定，並開啟目錄等共享鎖，再完成移除，避免以固定秒數猜測。
+    let fds = format!("/proc/{}/fd", child.id());
+    wait_until(&mut child, || {
+        fs::read_dir(&fds)
+            .unwrap()
+            .flatten()
+            .any(|fd| fs::read_link(fd.path()).is_ok_and(|path| path == root))
+    });
+    site.config.repos.remove(0);
+    common::cli::write_config(&site.runtime, &site.config).unwrap();
+    drop(guard);
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        !output.status.success() && String::from_utf8_lossy(&output.stderr).contains("已登記"),
+        "{output:?}"
+    );
+    assert!(!site.invoke(&reviewed, &[]).status.success());
+    assert!(facts::load_open_claims(&db).unwrap().is_empty());
 }

@@ -576,7 +576,7 @@ fn p4_resolution_surface_cross_file() {
 
 #[test]
 fn dismissed_conflict_review_asks_instead_of_retrying_the_builder() {
-    let fixture = conflict_fixture(
+    let mut fixture = conflict_fixture(
         ResolutionDiff {
             regions: vec![DiffRegion {
                 file: "src/lib.rs".into(),
@@ -600,6 +600,38 @@ fn dismissed_conflict_review_asks_instead_of_retrying_the_builder() {
             evidence: EvidenceId::from("conflict-review-evidence"),
             finding: "scope".into(),
         })]
+    );
+    fixture.facts.decisions.push(Decision {
+        id: DecisionId::from("confirm-scope"),
+        claim: Some(fixture.facts.claim.id.clone()),
+        kind: DecisionKind::FindingDispositionOverride {
+            evidence: EvidenceId::from("conflict-review-evidence"),
+            finding: "scope".into(),
+            disposition: FindingDisposition::Dismissed {
+                reason: thala_domain::ids::NonEmptyString::new("已確認範圍").unwrap(),
+            },
+        },
+        seq: Seq(105),
+    });
+    let derivation = assert_paths(&fixture.facts, &fixture.git, &JudgmentStub::unavailable());
+    let resolution = fixture
+        .facts
+        .candidates
+        .iter()
+        .find(|candidate| {
+            matches!(
+                candidate.lineage.origin,
+                CandidateOrigin::ConflictResolution { .. }
+            )
+        })
+        .unwrap();
+    assert!(
+        matches!(
+            continue_step(&derivation).actions(),
+            [NextAction::ReadyJob(job)] if job.stage == StageId::from("review")
+                && job.input.candidate_input.as_ref() == Some(&resolution.id)
+        ),
+        "{derivation:#?}"
     );
 }
 

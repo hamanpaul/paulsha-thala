@@ -4937,10 +4937,14 @@ fn find_producers_inner(
             dispositions,
         } = &evaluation.verdict
         {
-            if let Some(ask) = dismissed_findings_question(facts, evidence, dispositions) {
-                // 同一份 evidence 可涵蓋多條驗收標準，只問一次。
-                if !producers.contains(&ask) {
-                    producers.push(ask);
+            if all_dismissed(dispositions) {
+                // 同一份 evidence 可涵蓋多條驗收標準，只問一次或派一次審查。
+                if let Some(producer) =
+                    dismissed_review_producer(facts, reconciled, plan, evidence, None)
+                {
+                    if !producers.contains(&producer) {
+                        producers.push(producer);
+                    }
                 }
                 integration_failed |= integration;
                 ship_front_missing |= !integration;
@@ -5315,12 +5319,14 @@ fn find_producers_inner(
             );
         };
         if matches!(reviewer_evidence.verdict, EvidenceVerdict::Fail { .. }) {
-            if let Some(ask) = dismissed_findings_question(
-                facts,
-                &reviewer_evidence.id,
-                &evidence_dispositions(facts, reviewer_evidence),
-            ) {
-                producers.push(ask);
+            if all_dismissed(&evidence_dispositions(facts, reviewer_evidence)) {
+                producers.extend(dismissed_review_producer(
+                    facts,
+                    reconciled,
+                    plan,
+                    &reviewer_evidence.id,
+                    Some(&resolution.id),
+                ));
             } else if let Some(stage) = builder_stage(plan) {
                 producers.push(Producer::Stage {
                     stage: stage.id.clone(),
@@ -7353,28 +7359,48 @@ pub(crate) fn reviewer_pass_count(
     counts.into_iter().min().unwrap_or_default()
 }
 
-// Fail 仍然有效。套用主 agent 的決定後若已無可修復的 finding，請主 agent
-// 指定第一筆的處置。沒有 finding 的 gate 失敗仍走原有修復流程。
-fn dismissed_findings_question(
-    facts: &ClaimFacts,
-    evidence: &EvidenceId,
-    dispositions: &[FindingDisposition],
-) -> Option<Producer> {
-    if dispositions.is_empty()
-        || !dispositions
+fn all_dismissed(dispositions: &[FindingDisposition]) -> bool {
+    !dispositions.is_empty()
+        && dispositions
             .iter()
             .all(|d| matches!(d, FindingDisposition::Dismissed { .. }))
-    {
-        return None;
-    }
+}
+
+// 一個回答只確認同一份 evidence 的一筆 finding。全數確認也不會將 Fail 改為 Pass，
+// 仍須在原 candidate 上取得新的審查結果。
+fn dismissed_review_producer(
+    facts: &ClaimFacts,
+    reconciled: &Reconciled,
+    plan: &Plan,
+    evidence: &EvidenceId,
+    resolution: Option<&CandidateId>,
+) -> Option<Producer> {
     let failed = facts.evidence.iter().find(|item| &item.id == evidence)?;
     let EvidenceVerdict::Fail { findings } = &failed.verdict else {
         return None;
     };
-    Some(Producer::Ask(Question::FindingDisposition {
-        evidence: evidence.clone(),
-        finding: findings.first()?.id.clone(),
-    }))
+    if let Some((finding, _)) =
+        findings_with_override(facts, evidence, findings).find(|(_, value)| value.is_none())
+    {
+        return Some(Producer::Ask(Question::FindingDisposition {
+            evidence: evidence.clone(),
+            finding: finding.id.clone(),
+        }));
+    }
+    let stage = comparison_stage(plan)?;
+    let reason = match resolution {
+        Some(id) if !stage_running_current(facts, reconciled, &stage.id) => {
+            ProduceReason::ConflictResolutionReview {
+                resolution: id.clone(),
+            }
+        }
+        _ => stage_reason_for_facts(facts, reconciled, &stage.id),
+    };
+    Some(Producer::Stage {
+        stage: stage.id.clone(),
+        input: StageInput::CurrentCandidate,
+        reason,
+    })
 }
 
 fn evidence_dispositions(facts: &ClaimFacts, evidence: &Evidence) -> Vec<FindingDisposition> {
@@ -7386,7 +7412,8 @@ fn evidence_dispositions(facts: &ClaimFacts, evidence: &Evidence) -> Vec<Finding
     let mut dispositions = Vec::with_capacity(findings.len());
     let mut repairs = 0;
     let mut reviews = 0;
-    for (_, disposition) in effective_findings(facts, &evidence.id, findings) {
+    for (finding, value) in findings_with_override(facts, &evidence.id, findings) {
+        let disposition = value.unwrap_or(&finding.disposition);
         match disposition {
             Repair => repairs += 1,
             ReReview => reviews += 1,
@@ -7403,11 +7430,11 @@ fn evidence_dispositions(facts: &ClaimFacts, evidence: &Evidence) -> Vec<Finding
     dispositions
 }
 
-fn effective_findings<'a>(
+fn findings_with_override<'a>(
     facts: &'a ClaimFacts,
     evidence: &'a EvidenceId,
     findings: &'a [crate::evidence::Finding],
-) -> impl Iterator<Item = (&'a crate::evidence::Finding, &'a FindingDisposition)> {
+) -> impl Iterator<Item = (&'a crate::evidence::Finding, Option<&'a FindingDisposition>)> {
     let changes = facts
         .decisions
         .iter()
@@ -7444,7 +7471,7 @@ fn effective_findings<'a>(
             });
             lookup.get(finding.id.as_str()).map(|(_, value)| *value)
         };
-        (finding, value.unwrap_or(&finding.disposition))
+        (finding, value)
     })
 }
 
@@ -7458,8 +7485,10 @@ pub(crate) fn first_spec_issue_finding(
     let EvidenceVerdict::Fail { findings } = &failed.verdict else {
         return None;
     };
-    effective_findings(facts, evidence, findings)
-        .find(|(_, disposition)| **disposition == FindingDisposition::SpecIssue)
+    findings_with_override(facts, evidence, findings)
+        .find(|(finding, value)| {
+            *value.unwrap_or(&finding.disposition) == FindingDisposition::SpecIssue
+        })
         .map(|(finding, _)| finding.id.clone())
 }
 

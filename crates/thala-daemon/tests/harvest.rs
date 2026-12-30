@@ -11,6 +11,61 @@ use std::time::{Duration, Instant};
 use thala_domain::job::{InspectOutcome, RuntimeInstanceSource, RuntimeRecord};
 use thala_store::facts::load_review_quality;
 
+fn pin_baseline(
+    fixture: &common::harvest::CoreHarvestFixture,
+    baseline: &[thala_domain::job::TrackedFileBaseline],
+) -> std::path::PathBuf {
+    use thala_daemon::envelope_io::{read_json, write_json_atomic};
+    let dir = Path::new(&fixture.config.paths.runtime_root).join(format!(
+        "job-{}@{}",
+        fixture.job.r#ref.job, fixture.job.r#ref.attempt
+    ));
+    let path = dir.join("launch.json");
+    let mut launch: thala_domain::job::LaunchRecord = read_json(&path).unwrap();
+    launch.checkout_baseline_digest = Some(thala_domain::digest::Digest::of_slice(baseline));
+    write_json_atomic(path, &launch).unwrap();
+    dir.join("baseline.json")
+}
+
+#[test]
+fn m7_large_baseline_reviewer_evidence_is_applied() {
+    use thala_daemon::envelope_io::{read_json, write_json_atomic, MAX_ENVELOPE_BYTES};
+    use thala_domain::job::TrackedFileBaseline;
+    let fixture = common::harvest::CoreHarvestFixture::reviewer("m7-large-review");
+    let digest = thala_domain::digest::Digest::of("tracked");
+    let baseline: Vec<_> = (0..131_239)
+        .map(|i| TrackedFileBaseline {
+            path: format!("src/module/{i:06}.rs"),
+            mode: 0o100644,
+            digest,
+        })
+        .collect();
+    let path = pin_baseline(&fixture, &baseline);
+    write_json_atomic(&path, &baseline).unwrap();
+    assert!(fs::metadata(&path).unwrap().len() > MAX_ENVELOPE_BYTES as u64);
+    assert_eq!(
+        read_json::<Vec<TrackedFileBaseline>>(&path)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    common::wp10_harvest::confirm_synthetic_exit(&fixture);
+    fixture.collect_with_real_core();
+    let result = fixture.result();
+    assert_eq!(
+        result.binding.actual_build,
+        fixture.job.input.expected_build
+    );
+    assert!(fixture.evidence().unwrap().accepted);
+    assert!(thala_store::facts::load_job_result_acceptances(
+        &fixture.connection,
+        &fixture.job.claim
+    )
+    .unwrap()
+    .iter()
+    .any(|(job, _, applied, _)| job == &fixture.job.r#ref && *applied));
+}
+
 fn harvest_after_terminal_damage(damage: &str) -> (Option<String>, Option<String>) {
     let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
     let runtime_instance = thala_store::write::record_runtime_instance(

@@ -14,6 +14,47 @@ use thala_domain::job::LaunchKind;
 use thala_domain::persona::Persona;
 
 #[test]
+fn m7_large_baseline_gate_and_wrapper_verify_the_same_checkout() {
+    use thala_domain::agent::{actual_build_from_location, BuildInputKind};
+    let runtime = common::TestRuntime::new().unwrap();
+    let mut config = common::daemon_config(&runtime).unwrap();
+    config.toolchain_executables.insert(
+        "python3".into(),
+        common::required_python().to_string_lossy().into_owned(),
+    );
+    let root = &runtime.repo_dir;
+    fs::write(root.join("sample.py"), "VALUE = 1\n").unwrap();
+    fs::write(
+        root.join("check.py"),
+        "import sample\nassert sample.VALUE == 1\n",
+    )
+    .unwrap();
+    runtime.git_fixture(&["add", "."]).unwrap();
+    runtime
+        .git_fixture(&["commit", "--quiet", "-m", "gate"])
+        .unwrap();
+    let git = Path::new(&config.toolchain_executables["git"]);
+    let (mut launch, dir, baseline) =
+        worktree_exec_launch(&runtime, root, "check.py", "package=sample", git);
+    launch.build_input = Some(BuildInputKind::CurrentCandidate);
+    // 用合法的 JSON 空白擴大檔案，保留實際 checkout 與 launch 的相同 digest。
+    let mut bytes = serde_json::to_vec(&baseline).unwrap();
+    bytes.resize(thala_daemon::envelope_io::MAX_ENVELOPE_BYTES + 1, b' ');
+    fs::write(dir.join("baseline.json"), bytes).unwrap();
+    let path = common::write_launch(&dir, &launch).unwrap();
+    let terminal = common::run_wrapper(&path, &config).unwrap();
+    assert_eq!(
+        terminal.exit_code,
+        Some(0),
+        "{}",
+        common::gate_diagnostics(&dir)
+    );
+    let facts = terminal.build_location.unwrap();
+    assert_eq!(facts.artifacts_verified, Some(true));
+    assert!(actual_build_from_location(&facts).is_some(), "{facts:?}");
+}
+
+#[test]
 fn c4_1302_cargo_test_args_forwarded_only_ignored_failure() {
     let (build, test) = thala_daemon::gate_runner::split_cargo_test_args(
         "cargo test -p fixture --tests -- --ignored",

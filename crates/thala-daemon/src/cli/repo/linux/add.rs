@@ -1,5 +1,6 @@
 use super::*;
 use crate::config::ForgeAccessRecord;
+use std::collections::{BTreeMap, BTreeSet};
 use std::process::{Command, Stdio};
 
 fn original(config: &DaemonConfig) -> Result<RepoRegistrationRecord, CliError> {
@@ -50,7 +51,12 @@ fn original(config: &DaemonConfig) -> Result<RepoRegistrationRecord, CliError> {
 }
 
 /// 共用種入工具。只從 stdin 交付暫存清單，不在命令列或錯誤輸出展開設定。
-fn seed(config: &DaemonConfig, id: &str, source: &str, existing: bool) -> Result<(), CliError> {
+fn seed(
+    config: &DaemonConfig,
+    id: &str,
+    source: &str,
+    existing: bool,
+) -> Result<BTreeMap<String, String>, CliError> {
     if source.is_empty() || source.starts_with('-') {
         return Err(CliError::Input("來源須為本機 repo、bundle 或 URL"));
     }
@@ -59,7 +65,11 @@ fn seed(config: &DaemonConfig, id: &str, source: &str, existing: bool) -> Result
             "-I",
             "-c",
             include_str!("../../../../../../scripts/container/thala-ctl.d/seed-repo.py"),
-            if existing { "--verify" } else { "--prepare" },
+            if existing {
+                "--source-heads"
+            } else {
+                "--prepare"
+            },
             if Path::new(source).is_file() {
                 "1"
             } else {
@@ -79,23 +89,49 @@ fn seed(config: &DaemonConfig, id: &str, source: &str, existing: bool) -> Result
     let output = process.wait_with_output().map_err(io_at("等待種入"))?;
     written.map_err(io_at("傳入暫存設定"))?;
     if !output.status.success() {
-        let detail = String::from_utf8_lossy(&output.stdout);
-        return Err(if detail.starts_with("來源與 checkout 不符") {
-            let mut message = detail.trim().to_owned();
-            if existing {
-                if let Some(repo) = config.repos.iter().find(|r| r.repo_id == id) {
-                    message.push_str(&format!(
-                        "\n若尚未登記，核對後可用保留的 checkout 本身當來源重跑 repo add（{}），登記後再用 sync-target 快轉上游",
-                        repo.repo_dir
-                    ));
-                }
-            }
-            CliError::ConfigRejected(message)
-        } else {
-            CliError::Rejected("種入或比對失敗，請先執行 git ls-remote <來源> 檢查存取權、HEAD 與分支，再核對目的目錄")
-        });
+        return Err(CliError::Rejected(
+            "種入或比對失敗，請先執行 git ls-remote <來源> 檢查存取權、HEAD 與分支，再核對目的目錄",
+        ));
     }
-    Ok(())
+    serde_json::from_slice(&output.stdout).map_err(io_at("讀取來源 refs"))
+}
+
+// 查詢來源和種入都在鎖外。取得排他鎖後才比對 checkout，不能沿用等鎖前的本地 refs。
+// 受管分支由 CAS 前進，index 與工作檔可能停在較早的版本。
+fn compare_heads(
+    git: &GitCli,
+    source: &BTreeMap<String, String>,
+    existing: bool,
+) -> Result<(), CliError> {
+    let mut actual = git
+        .for_each_ref("refs/heads/")
+        .map_err(io_at("列出 checkout 分支"))?
+        .into_iter()
+        .map(|(name, oid)| (name, oid.to_string()))
+        .collect::<BTreeMap<_, _>>();
+    if let Some(head) = git.head_commit(&git.repo_dir).map_err(io_at("檢查 HEAD"))? {
+        actual.insert("HEAD".into(), head.to_string());
+    }
+    if &actual == source {
+        return Ok(());
+    }
+    let mut message = String::from("來源與 checkout 不符");
+    for key in source.keys().chain(actual.keys()).collect::<BTreeSet<_>>() {
+        if actual.get(key) != source.get(key) {
+            message.push_str(&format!(
+                "\n{key} 來源={} checkout={}",
+                source.get(key).map_or("缺少", String::as_str),
+                actual.get(key).map_or("缺少", String::as_str)
+            ));
+        }
+    }
+    if existing {
+        message.push_str(&format!(
+            "\n若尚未登記，核對後可用保留的 checkout 本身當來源重跑 repo add（{}），登記後再用 sync-target 快轉上游",
+            git.repo_dir.display()
+        ));
+    }
+    Err(CliError::ConfigRejected(message))
 }
 
 pub(super) fn run(
@@ -159,10 +195,9 @@ pub(super) fn run(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Err(e) => return Err(io_at("檢查目的目錄")(e)),
     };
-    let stage = if existing {
+    let (stage, expected) = if existing {
         next.for_repo(&id).map_err(io_at("檢查保留的 checkout"))?;
-        seed(&next, &id, source, true)?;
-        None
+        (None, seed(&next, &id, source, true)?)
     } else {
         if already
             || database(config)?
@@ -182,8 +217,7 @@ pub(super) fn run(
             .map_err(io_at("建立私有種入目錄"))?;
         let mut temporary = next.clone();
         temporary.repos.last_mut().unwrap().repo_dir = stage.path().to_string_lossy().into_owned();
-        seed(&temporary, &id, source, false)?;
-        Some(stage)
+        (Some(stage), seed(&temporary, &id, source, false)?)
     };
     let directory = stage.as_ref().map_or(dest.as_path(), |s| s.path());
     let git_dir = directory.join(".git");
@@ -197,9 +231,9 @@ pub(super) fn run(
     }
     let mut seeded = entry;
     seeded.repo_dir = directory.to_string_lossy().into_owned();
-    checkout(&seeded)?
-        .fsck_target()
-        .map_err(io_at("檢查 Git 物件完整性"))?;
+    let git = checkout(&seeded)?;
+    compare_heads(&git, &expected, existing)?;
+    git.fsck_target().map_err(io_at("檢查 Git 物件完整性"))?;
     let _writer = config_lock(path, false)?;
     recheck(path, config)?;
     if already {

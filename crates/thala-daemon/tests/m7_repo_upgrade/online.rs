@@ -8,7 +8,7 @@ use std::process::{Command, Output};
 use thala_daemon::config::load_runtime_config;
 use thala_git::cli::GitCli;
 
-fn cli(path: &Path, args: &[&str]) -> Output {
+fn cli_command(path: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_thala"));
     cmd.arg("--config")
         .arg(path)
@@ -17,7 +17,11 @@ fn cli(path: &Path, args: &[&str]) -> Output {
         .env("HOME", path.parent().unwrap())
         .env("LANG", "C.UTF-8");
     common::add_git_to_command_path(&mut cmd);
-    cmd.output().unwrap()
+    cmd
+}
+
+fn cli(path: &Path, args: &[&str]) -> Output {
+    cli_command(path, args).output().unwrap()
 }
 
 fn list(path: &Path) -> String {
@@ -422,4 +426,59 @@ fn interrupted_add_can_register_the_retained_checkout_then_sync_a_newer_upstream
     assert!(sync.status.success(), "{sync:?}");
     assert_eq!(tip(&dest), upstream);
     assert_eq!(fs::metadata(dest).unwrap().ino(), inode);
+}
+
+#[test]
+fn retry_compares_the_locked_checkout_with_the_source_read_before_waiting() {
+    use std::process::Stdio;
+    let alpha = TestRuntime::new().unwrap();
+    let beta = TestRuntime::new().unwrap();
+    let (config, _) = setup(&alpha);
+    let (mut daemon, path) = start(&alpha, &config);
+    let first = add(&path, &beta);
+    assert!(first.status.success(), "{first:?}");
+    wait(&mut daemon, || {
+        list(&path).matches("可派工=是").count() == 2
+    });
+    let original = fs::read(&path).unwrap();
+    let dest = alpha.root.path().join("git/team/beta");
+    let git_dir = dest.join(".git").canonicalize().unwrap();
+    let guard = fs::File::open(&git_dir).unwrap();
+    wait(&mut daemon, || guard.try_lock().is_ok());
+    let mut child = cli_command(
+        &path,
+        &[
+            "repo",
+            "add",
+            "--repo",
+            BETA,
+            "--target-branch",
+            "main",
+            beta.repo_dir.to_str().unwrap(),
+        ],
+    )
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+    // 只觀察這次 CLI 子程序的描述元，確認它已查完來源並卡在 .git 排他鎖。
+    let fds = PathBuf::from(format!("/proc/{}/fd", child.id()));
+    wait(&mut daemon, || {
+        assert!(child.try_wait().unwrap().is_none());
+        fs::read_dir(&fds)
+            .unwrap()
+            .flatten()
+            .any(|e| fs::read_link(e.path()).is_ok_and(|p| p == git_dir))
+    });
+    // 鎖內改動兩端。鎖前讀本地、或鎖後才查來源都會誤報相同。
+    alpha.git_at(&dest, &["branch", "parallel"]).unwrap();
+    beta.git_fixture(&["branch", "parallel"]).unwrap();
+    drop(guard);
+    rejected(
+        child.wait_with_output().unwrap(),
+        "refs/heads/parallel 來源=缺少",
+    );
+    assert_eq!(fs::read(&path).unwrap(), original);
+    let retry = add(&path, &beta);
+    assert!(retry.status.success(), "{retry:?}");
 }

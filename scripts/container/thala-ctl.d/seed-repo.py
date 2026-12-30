@@ -12,17 +12,6 @@ def source_heads(remote, bundle):
     return {name: oid for oid, name in map(str.split, refs.splitlines())
             if name == "HEAD" or name.startswith("refs/heads/")}
 
-def compare_heads(dest, expected):
-    # 受管分支由 CAS 前進，index 與工作檔可能停在較早的版本。
-    actual = {name: oid for oid, name in map(str.split, git(
-        "-C", dest, "for-each-ref", "--format=%(objectname) %(refname)", "refs/heads").splitlines())}
-    actual["HEAD"] = git("-C", dest, "rev-parse", "--verify", "HEAD^{commit}")
-    differences = [f"{ref} 來源={expected.get(ref, '缺少')} checkout={actual.get(ref, '缺少')}"
-                   for ref in sorted(expected.keys() | actual.keys()) if actual.get(ref) != expected.get(ref)]
-    if differences:
-        print("來源與 checkout 不符", *differences, sep="\n")
-        raise SystemExit(3)
-
 def overlaps(a, b):
     return a == b or a in b.parents or b in a.parents
 
@@ -169,7 +158,7 @@ direct = len(sys.argv) > 4 and bool(sys.argv[4])
 config_path = pathlib.Path(sys.argv[4] if direct else "/etc/thala/daemon.json")
 if not direct and not config_path.is_file():
     config_path = pathlib.Path("/opt/thala/daemon.default.json")
-online = sys.argv[1] in ("--prepare", "--verify")
+online = sys.argv[1] in ("--prepare", "--source-heads")
 config = json.load(sys.stdin) if online else json.loads(config_path.read_text(encoding="utf-8"))
 repos = repo_dirs(config, direct)
 selected = sys.argv[5] if len(sys.argv) > 5 else ""
@@ -190,8 +179,8 @@ remote = "/bundle" if not direct and sys.argv[2] == "1" else sys.argv[3]
 # bundle 的第一個 ref 不一定是 HEAD；不可猜測。
 if online:
     expected = source_heads(remote, sys.argv[2] == "1")
-    if sys.argv[1] == "--verify":
-        compare_heads(dest, expected)
+    if sys.argv[1] == "--source-heads":
+        print(json.dumps(expected))
         raise SystemExit(0)
     wanted = [expected["HEAD"]] if "HEAD" in expected else []
 else:
@@ -224,8 +213,6 @@ for line in git("-C", dest, "for-each-ref", "--format=%(refname) %(objectname)",
         continue
     if subprocess.run(["git", "-C", str(dest), "show-ref", "--verify", "--quiet", f"refs/heads/{name}"]).returncode != 0:
         git("-C", dest, "update-ref", f"refs/heads/{name}", sha)
-if online:
-    compare_heads(dest, expected)
 if direct:
     disable_maintenance(dest)
 # 不追蹤工作樹中的符號連結。
@@ -245,4 +232,4 @@ for directory, directories, files in os.walk(dest, followlinks=False):
             path.chmod(0o444)
         elif path.is_file() and (dest / ".git") in path.parents:
             path.chmod(0o644)
-print(f"repo={dest} CLONED")
+print(json.dumps(expected) if online else f"repo={dest} CLONED")

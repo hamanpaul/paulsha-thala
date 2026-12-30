@@ -254,6 +254,7 @@ pub fn launch_ready_jobs_with_runtime_timeout(
                 continue;
             }
         };
+        let listed = !config.repos.is_empty();
         let config = scoped.as_ref();
         #[cfg(windows)]
         if job.shell == thala_domain::job::Shell::PowerShell {
@@ -299,6 +300,23 @@ pub fn launch_ready_jobs_with_runtime_timeout(
                 continue;
             }
         };
+        if listed {
+            let checked = thala_git::cli::GitCli::open(&config.repo_dir)
+                .map_err(io::Error::other)
+                .and_then(|git| crate::core_loop::target_gates(&git, &facts, true));
+            if let Err(error) = checked {
+                doctor_entries.push(DoctorEntry {
+                    kind: thala_domain::projection::DoctorKind::GateInvalid,
+                    claim: Some(job.claim.clone()),
+                    job: Some(job.r#ref.clone()),
+                    detail: format!(
+                        "error: repo={} 無法核對目標分支的 gate：{error}",
+                        config.repo_id
+                    ),
+                });
+                continue;
+            }
+        }
         let gate_job = job.agent_model.is_local_gate();
         let harness = if gate_job {
             None

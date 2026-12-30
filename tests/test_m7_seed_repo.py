@@ -131,6 +131,36 @@ class SeedRepo(unittest.TestCase):
         self.seed(src, "--repo", "alpha", "--if-same", status=3)
         self.assertEqual(self.head(self.alpha), self.head(src))
 
+    def test_git_control_alias_blocks_only_the_linked_checkout_before_writing(self):
+        src = self.source("new")
+        self.register()
+        for repo in ("alpha", "team/beta"):
+            self.seed(src, "--repo", repo)
+        self.command("git", "-C", self.beta, "config", "gc.auto", "17")
+        saved = self.root / "saved-control-dir"
+        for relative in ("refs/heads", "refs", "refs/heads/thala", "refs/thala",
+                         "refs/thala/candidates", "refs/thala/ship", "logs", "logs/refs/heads",
+                         "worktrees", "objects/info", "objects/pack"):
+            target = self.alpha / ".git" / relative
+            link = self.beta / ".git" / relative
+            target.mkdir(parents=True, exist_ok=True)
+            link.parent.mkdir(parents=True, exist_ok=True)
+            if link.exists():
+                link.rename(saved)
+            link.symlink_to(target, target_is_directory=True)
+            with self.subTest(directory=relative):
+                self.seed(src, "--repo", "team/beta", "--if-same", status=3)
+                paths = self.command("python3", "-I", SCRIPTS / "seed-repo.py",
+                                     "--direct-paths", self.config)
+                self.assertEqual(paths, str(self.alpha))
+                self.assertEqual(self.command("git", "-C", self.beta, "config", "gc.auto"), "17")
+                self.assertIn("SAME", self.seed(src, "--repo", "alpha", "--if-same"))
+            link.unlink()
+            if saved.exists():
+                saved.rename(link)
+        self.assertIn("SAME", self.seed(src, "--repo", "team/beta", "--if-same"))
+        self.assertEqual(self.head(self.alpha), self.head(src))
+
     def test_direct_boot_and_disk_guard_include_both_checkouts(self):
         paths = {key: str(self.root / key) for key in
                  ("state_dir", "runtime_root", "release_root", "credential_source_dir")}

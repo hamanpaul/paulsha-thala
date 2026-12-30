@@ -1072,13 +1072,19 @@ fn process_claim(
     for (request_id, _) in
         thala_store::facts::load_pending_answer_requests(connection, claim).map_err(store_error)?
     {
-        thala_store::write::apply_answer_request_with_child_allowance_cap(
+        if thala_store::write::apply_answer_request_for_tick(
             connection,
             &request_id,
             &effective_step,
             config.child_allowance_cap.as_ref(),
+            now,
+            config.retention_secs,
         )
-        .map_err(store_error)?;
+        .map_err(store_error)?
+        {
+            persist_terminal_view(connection, claim, now)?;
+            break;
+        }
     }
     Ok(())
 }
@@ -12197,6 +12203,10 @@ mod m5_r102_f20_tests;
 #[cfg(test)]
 #[path = "../tests/m5_v8_merge_queue/core_loop_tests.rs"]
 mod m5_v8_merge_queue_tests;
+
+#[cfg(test)]
+#[path = "../tests/m7_final_reject/core_loop_tests.rs"]
+mod m7_final_reject_tests;
 
 /// #111：任何 persona 的 stage 在 current job 結果尚未收集時都只等待，不建立新 attempt。
 #[cfg(test)]

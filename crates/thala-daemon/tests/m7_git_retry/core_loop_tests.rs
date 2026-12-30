@@ -201,3 +201,118 @@ esac
     let error = result.unwrap_err();
     assert!(error.to_string().contains("merge-tree"), "{trace}\n{error}");
 }
+
+/// v0.0.3 直接把 tip 與 contains 交給 GitHistoryPort。對照完整推導，並固定其重派 planner 的結果。
+fn assert_missing_gate_input_replans(
+    fixture: &mut thala_git::fixture::RepoFixture,
+    connection: &Connection,
+    facts: &ClaimFacts,
+) {
+    let config = m4_fixture_config(fixture, facts);
+    let expected = derive_core_step_with_history(facts, &fixture.cli, &config.harness_tables);
+    let Derivation::Continue(step) = &expected else {
+        panic!("gate 來源已失效，應重新規劃");
+    };
+    assert!(
+        step.actions().iter().any(|action| {
+            matches!(action, NextAction::ReadyJob(ready) if ready.stage.as_ref() == "planning")
+        }),
+        "{step:#?}"
+    );
+    let actual =
+        derive_core_step_for_tick(connection, facts, &mut fixture.cli, &config, unix_now())
+            .expect("已確認不存在的 gate 來源或目標分支不是 Git 查詢失敗");
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn m7_missing_gate_source_commit_replans_like_v0_0_3() {
+    let (mut fixture, connection, mut facts, _) = p9_ship_fixture();
+    let stale = fixture.commit_file("removed.txt", b"gone\n", "removed gate source");
+    fixture.branch("main", &facts.merge_queue.current_tip);
+    fixture.gc_prune_now();
+    let object = fixture
+        .cli
+        .run_with_timeout_env(
+            ["cat-file", "-e", stale.as_ref()],
+            Duration::from_secs(10),
+            &[],
+            false,
+        )
+        .unwrap();
+    assert_eq!(object.status.code(), Some(1));
+    *facts.gate_sources.values_mut().next().unwrap() = stale;
+    assert_missing_gate_input_replans(&mut fixture, &connection, &facts);
+}
+
+#[test]
+fn m7_missing_target_branch_replans_like_v0_0_3() {
+    let (mut fixture, connection, facts, _) = p9_ship_fixture();
+    fixture
+        .cli
+        .run_with_timeout(
+            [
+                "update-ref",
+                "-d",
+                "refs/heads/main",
+                facts.merge_queue.current_tip.as_ref(),
+            ],
+            Duration::from_secs(10),
+        )
+        .unwrap();
+    assert_eq!(fixture.cli.resolve_ref("refs/heads/main").unwrap(), None);
+    assert_missing_gate_input_replans(&mut fixture, &connection, &facts);
+}
+
+#[test]
+fn m7_resolution_binary_diff_requires_approval_without_aborting_query() {
+    use thala_domain::ports::GitHistoryPort;
+    let (fixture, connection, facts, _) = p9_ship_fixture();
+    let before = fixture.commit_file("conflict.bin", &[0, 1], "before");
+    let after = fixture.commit_file("conflict.bin", &[0, 2], "after");
+    let auto_merge = fixture.cli.tree_of(&before).unwrap();
+    let resolved = fixture.cli.tree_of(&after).unwrap();
+    let history = ConflictPreviewHistory::new(&facts, &fixture.cli, Some(&connection));
+    let error = history
+        .resolution_diff_checked(&auto_merge, &resolved)
+        .unwrap_err();
+    assert!(error.contains("Binary files"), "{error}");
+    history.check_queries().unwrap();
+}
+
+#[test]
+fn m7_resolution_missing_tree_requires_approval_without_aborting_query() {
+    use thala_domain::{ids::TreeId, ports::GitHistoryPort};
+    let (fixture, connection, facts, _) = p9_ship_fixture();
+    let tree = fixture.cli.tree_of(&facts.merge_queue.current_tip).unwrap();
+    let missing = TreeId::from("5".repeat(tree.as_ref().len()));
+    let history = ConflictPreviewHistory::new(&facts, &fixture.cli, Some(&connection));
+    for (auto_merge, resolved) in [(&missing, &tree), (&tree, &missing)] {
+        assert!(history
+            .resolution_diff_checked(auto_merge, resolved)
+            .is_err());
+        history.check_queries().unwrap();
+    }
+}
+
+#[test]
+fn m7_resolution_git_spawn_failure_aborts_query() {
+    use thala_domain::ports::GitHistoryPort;
+    let (mut fixture, connection, facts, form) = p9_ship_fixture();
+    let GitOperationIntent::FormShipCandidate {
+        source_commit,
+        target,
+        ..
+    } = form
+    else {
+        unreachable!();
+    };
+    let auto_merge = fixture.cli.tree_of(&target.commit).unwrap();
+    let resolved = fixture.cli.tree_of(&source_commit).unwrap();
+    fixture.cli.git_bin = fixture.dir.path().join("missing-git");
+    let history = ConflictPreviewHistory::new(&facts, &fixture.cli, Some(&connection));
+    assert!(history
+        .resolution_diff_checked(&auto_merge, &resolved)
+        .is_err());
+    assert!(history.check_queries().is_err());
+}

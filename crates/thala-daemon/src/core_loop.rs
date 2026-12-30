@@ -13049,3 +13049,7 @@ mod authorization_restore_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/m7_repo_routing/core_loop_tests.rs"]
+mod m7_repo_routing_tests;

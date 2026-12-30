@@ -10663,10 +10663,17 @@ mod cleanup {
                        SELECT 1 FROM evidence e WHERE e.claim_id = r.claim_id AND (
                            (e.subject_kind IN ('candidate','candidate_pair') AND e.subject_id = r.candidate_id)
                            OR (e.subject_kind = 'candidate_pair' AND e.subject_right_id = r.candidate_id)
-                           OR (e.subject_kind = 'ship_candidate' AND EXISTS (
-                               SELECT 1 FROM ship_candidates s
-                               WHERE s.ship_candidate_id = e.subject_id AND s.claim_id = r.claim_id
-                                 AND s.source_candidate_id = r.candidate_id
+                           OR (e.subject_kind = 'ship_candidate' AND (
+                               EXISTS (
+                                   SELECT 1 FROM ship_candidates s
+                                   WHERE s.ship_candidate_id = e.subject_id AND s.claim_id = r.claim_id
+                                     AND s.source_candidate_id = r.candidate_id
+                               )
+                               OR CASE WHEN json_valid(e.provenance_json) THEN
+                                   json_extract(e.provenance_json, '$.candidate_origin.kind') = 'conflict_resolution'
+                                   AND json_extract(e.provenance_json, '$.candidate_origin.data.from') = r.candidate_id
+                                   AND json_extract(e.provenance_json, '$.candidate_origin.data.ship_candidate') = e.subject_id
+                               END
                            ))
                        )
                    )
@@ -11040,6 +11047,33 @@ mod cleanup {
             )
             .unwrap();
             assert_eq!(due(1).len(), 2, "即使被引用也要對帳未完成的操作");
+        }
+
+        #[test]
+        fn conflict_resolution_evidence_keeps_the_origin_only_for_the_same_ship() {
+            let db = history();
+            db.execute_batch(
+                "INSERT INTO claims(claim_id, closure_kind) VALUES ('c','reject');
+                 INSERT INTO candidate_refs(claim_id, candidate_id, retain_until_unix)
+                 VALUES ('c','original',1);
+                 INSERT INTO ship_candidates(claim_id, ship_candidate_id, source_candidate_id)
+                 VALUES ('c','ship','resolved'), ('c','other','resolved');",
+            )
+            .unwrap();
+            let origin = thala_domain::candidate::CandidateOrigin::ConflictResolution {
+                from: "original".into(),
+                ship_candidate: "ship".into(),
+            };
+            db.execute(
+                "INSERT INTO evidence(claim_id, subject_kind, subject_id, provenance_json)
+                 VALUES ('c','ship_candidate','ship',?1)",
+                [serde_json::json!({"candidate_origin": origin}).to_string()],
+            )
+            .unwrap();
+            assert!(expired_candidate_ref_claims(&db, 1).unwrap().is_empty());
+            db.execute("UPDATE evidence SET subject_id = 'other'", [])
+                .unwrap();
+            assert_eq!(expired_candidate_ref_claims(&db, 1).unwrap().len(), 1);
         }
 
         #[test]

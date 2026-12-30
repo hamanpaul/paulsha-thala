@@ -973,3 +973,115 @@ fn m7_repo_removal_skips_expired_refs_until_readd_then_recycles_only_unreference
     tick(&site, "readded");
     assert_eq!(recycle_operations(&site, &refs), operations);
 }
+
+#[test]
+fn paused_repo_cleans_closed_and_open_branches_and_expired_ref_while_other_repo_advances() {
+    use crate::config::RepoRegistrationRecord;
+    use thala_domain::projection::PauseKey;
+    use thala_domain::worktree::{worktree_intent_for, WorktreeEvent, WorktreeRecord};
+    use thala_store::write::pauses;
+
+    let mut site = site();
+    let other = RepoFixture::init(false);
+    let db = &site.connection;
+    let mut beta = ClaimFactsBuilder::new("beta").build();
+    beta.claim.repo = "other/repo".into();
+    write_claim_facts_fixture(db, &beta).unwrap();
+    let mut branches = Vec::new();
+    let mut retired = |name, closed_at| {
+        add_claim_with(&site, name, closed_at, |facts, _| {
+            let job = &facts.jobs[0];
+            let stage = facts
+                .plan
+                .as_ref()
+                .unwrap()
+                .stages
+                .iter()
+                .find(|s| s.id == job.stage)
+                .unwrap();
+            let intent = worktree_intent_for(
+                &job.r#ref,
+                stage,
+                &facts.claim.id,
+                None,
+                &site.config.paths.worktree_root,
+            );
+            let branch = format!("refs/heads/{}", intent.branch.as_ref().unwrap());
+            let commit = site
+                .repo
+                .cli
+                .resolve_ref("refs/heads/main")
+                .unwrap()
+                .unwrap();
+            assert!(site
+                .repo
+                .cli
+                .update_ref_cas(&branch, &commit, None)
+                .unwrap());
+            branches.push(branch);
+            facts.worktrees.push(WorktreeRecord {
+                intent,
+                events: vec![
+                    (Seq(1), WorktreeEvent::Intended),
+                    (Seq(2), WorktreeEvent::Created),
+                    (Seq(3), WorktreeEvent::Deleted),
+                ],
+            });
+        })
+    };
+    let closed = retired("paused-closed", Some(wall_now() - 2 * RETENTION_SECS));
+    let open = retired("paused-open", None);
+    let repo = thala_store::facts::load_claim_facts(db, &open.claim)
+        .unwrap()
+        .claim
+        .repo;
+    site.config.same_uid_execution_enabled = true;
+    site.config.repos = vec![
+        RepoRegistrationRecord {
+            repo_id: repo.to_string(),
+            repo_dir: std::mem::take(&mut site.config.repo_dir),
+            forge: None,
+            target_branch: None,
+        },
+        RepoRegistrationRecord {
+            repo_id: beta.claim.repo.to_string(),
+            repo_dir: other.dir.path().to_string_lossy().into_owned(),
+            forge: None,
+            target_branch: None,
+        },
+    ];
+    site.config.validate().unwrap();
+    pauses::pause(db, &PauseKey::Repo(repo), "cli", "維護").unwrap();
+    assert!(thala_store::facts::load_derived_view(db, &beta.claim.id)
+        .unwrap()
+        .is_none());
+    let mut watch = TargetTipWatch::default();
+    let tick = run_tick(
+        db,
+        &site.config,
+        "pause-cleanup",
+        JobIsolation::UidSeparated,
+        &mut site.repo.cli.clone(),
+        &mut watch,
+    );
+    assert!(
+        thala_store::facts::load_derived_view(db, &beta.claim.id)
+            .unwrap()
+            .is_some(),
+        "{:?}",
+        watch.messages
+    );
+    tick.unwrap();
+    assert!(watch.messages.is_empty(), "{:?}", watch.messages);
+    for branch in branches {
+        assert_eq!(
+            site.repo.cli.resolve_ref(&branch).unwrap(),
+            None,
+            "{branch}"
+        );
+    }
+    assert_recycled_by(&site, &closed.free, &recycle_operations(&site, &closed)[0]);
+    assert_kept(&site, &closed.kept, "被 evidence 引用");
+    assert_kept(&site, &open.free, "未結案");
+    assert!(pauses::is_paused(db, &open.claim).unwrap());
+}

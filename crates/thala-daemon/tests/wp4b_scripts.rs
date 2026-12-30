@@ -969,3 +969,87 @@ fn s17c_ctl_sync_creds_claude_quota_snapshot_credential_ok_toggle() {
         .unwrap();
     assert!(!final_claude.credential_ok);
 }
+
+fn run_with_missing_disk(command: &str, low_first: bool) -> (Run, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let stub = root.join("docker");
+    fs::write(&stub, DOCKER_STUB).unwrap();
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+    let host = root.join("host");
+    let state = root.join("docker-state");
+    fs::create_dir(&host).unwrap();
+    fs::create_dir(&state).unwrap();
+    let log = root.join("docker.log");
+    let existing = root.display().to_string();
+    let missing = format!("{existing}/missing");
+    let (paths, critical) = if low_first {
+        (format!("{existing} {missing}"), "1000000")
+    } else {
+        (format!("{missing} {existing}"), "0")
+    };
+    let output = Command::new("bash")
+        .arg(ctl_path())
+        .arg(command)
+        .env_clear()
+        .env("PATH", format!("{existing}:/usr/bin:/bin"))
+        .env("HOME", root)
+        .env("THALA_HOST_ROOT", host)
+        .env("THALA_IMAGE", "thala-test:local")
+        .env("THALA_CONTAINER", "thala-runtime")
+        .env("THALA_HOST_ROOT_FSTYPE", "ext4")
+        .env("THALA_HOST_DISK_PATHS", paths)
+        .env("THALA_HOST_DISK_CRITICAL_GIB", critical)
+        .env("THALA_HOST_DISK_HYSTERESIS_GIB", "0")
+        .env("DOCKER_LOG", &log)
+        .env("DOCKER_STATE_DIR", state)
+        .env("DOCKER_CONTAINER_EXISTS", "1")
+        .env("DOCKER_RUNNING", "true")
+        .env(
+            "DOCKER_DRAIN_STATUS",
+            r#"{"gates":[{"reason":"host_disk_low","closed_seq":null}]}"#,
+        )
+        .output()
+        .unwrap();
+    let run = Run {
+        code: output.status.code().unwrap_or(99),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        log: fs::read_to_string(&log).unwrap_or_default(),
+    };
+    assert_verdict(&run, 4, "FAILED");
+    assert_eq!(
+        first_line(&run.stdout),
+        format!("FAILED 無法取得路徑可用空間：{missing}")
+    );
+    assert!(run.log.contains("drain --reason host-disk"), "{}", run.log);
+    assert!(!run.log.contains("drain --reopen"), "{}", run.log);
+    (run, existing)
+}
+
+#[test]
+fn s17f_5_missing_disk_takes_priority_over_low_space() {
+    run_with_missing_disk("disk-guard", true);
+}
+
+#[test]
+fn s17f_5_missing_disk_prevents_reopen() {
+    run_with_missing_disk("disk-guard", false);
+}
+
+#[test]
+fn s17f_5_missing_disk_doctor_lists_remaining_paths() {
+    let (run, existing) = run_with_missing_disk("doctor", false);
+    let mut lines = run.stdout.lines().skip(1);
+    assert_eq!(
+        lines.next().unwrap(),
+        format!("  path={existing}/missing avail=unknown")
+    );
+    lines
+        .next()
+        .unwrap()
+        .strip_prefix(&format!("  path={existing} avail="))
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+}

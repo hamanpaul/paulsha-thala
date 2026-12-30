@@ -19,7 +19,7 @@ pub(crate) fn run(
     config: &DaemonConfig,
     _environment: &BTreeMap<String, String>,
 ) -> Result<String, CliError> {
-    let Some(access) = config.forge.as_ref() else {
+    let Some(limit) = config.forge_hourly_limit() else {
         return Ok(render_status(None, 0));
     };
     let connection = thala_store::connection::open_checked(
@@ -31,13 +31,9 @@ pub(crate) fn run(
     let pending = thala_store::facts::load_forge_refresh_requests(&connection, true)
         .map_err(|_| CliError::Store)?
         .len();
-    let budget = thala_store::facts::load_external_api_budget(
-        &connection,
-        unix_now(),
-        access.hourly_request_limit,
-        3_600,
-    )
-    .map_err(|_| CliError::Store)?;
+    let budget =
+        thala_store::facts::load_external_api_budget(&connection, unix_now(), limit, 3_600)
+            .map_err(|_| CliError::Store)?;
     Ok(render_status(Some(&budget), pending))
 }
 

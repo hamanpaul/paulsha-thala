@@ -116,6 +116,38 @@ class SeedRepo(unittest.TestCase):
                              "isolation_root": str(self.beta.with_name("beta-isolation"))})
         self.assertIn("CLONED", self.seed(src, "--repo", "team/beta"))
 
+    def test_refuse_managed_paths_before_seeding_any_repo(self):
+        src = self.source("new")
+        for key in ("state_dir", "state_db", "runtime_root", "job_home_root", "skill_mount_root",
+                    "skill_cache_root", "release_root", "credential_source_dir", "credential_cache_dir",
+                    "candidate_test_root", "job_tmp_root", "attempt_objects_root", "release_probe_root",
+                    "import_quarantine_root", "monitor_endpoint"):
+            self.register(paths={key: str(self.beta)})
+            self.seed(src, "--repo", "alpha", status=3)
+            self.assertFalse(self.alpha.parent.exists(), key)
+        for path in (self.beta.parent, self.beta / "child", self.beta.with_name("BETA")):
+            self.register(paths={"state_dir": str(path)})
+            self.seed(src, "--repo", "team/beta", status=3)
+            self.assertFalse(self.alpha.parent.exists())
+        self.register(paths={"state_dir": str(self.beta.with_name("beta-data")),
+                             "credential_source_home": str(self.root)})
+        self.assertIn("CLONED", self.seed(src, "--repo", "team/beta"))
+
+    def test_refuse_managed_aliases_in_both_directions_before_writing(self):
+        src = self.source("new")
+        self.beta.parent.mkdir(parents=True)
+        alias = self.root / "alias"
+        alias.symlink_to(self.beta.parent, target_is_directory=True)
+        self.register(paths={"state_db": str(alias / "beta/store.sqlite")})
+        self.seed(src, "--repo", "alpha", status=3)
+        self.register(other=alias / "cache/new",
+                      paths={"credential_cache_dir": str(self.beta.parent / "cache")})
+        self.seed(src, "--repo", "alpha", status=3)
+        self.register(monitor_consumer={"endpoint": str(alias / "beta/consumer.sock"), "gid": 33})
+        self.seed(src, "--repo", "alpha", status=3)
+        self.assertFalse(self.alpha.exists())
+        self.assertFalse(self.beta.exists())
+
     def test_invalid_target_and_shared_git_objects_are_refused(self):
         src = self.source("old")
         self.register()

@@ -1398,6 +1398,98 @@ mod tests {
         assert!(load(&raw).is_err());
     }
 
+    fn listed_roots(root: &Path) -> Value {
+        let mut raw = legacy_config_json();
+        raw["paths"] = json!(runtime_paths_from(root, root));
+        raw["same_uid_execution_enabled"] = json!(true);
+        raw.as_object_mut().unwrap().remove("repo_dir");
+        raw["repos"] = json!([
+            {"repo_id": "alpha", "repo_dir": root.join("git/repo")},
+            {"repo_id": "beta", "repo_dir": root.join("git/team/beta")},
+        ]);
+        raw
+    }
+
+    #[test]
+    fn m7_repo_config_rejects_overlapping_managed_paths_before_seed() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let checkout = root.join("git/team/beta");
+        let mut raw = listed_roots(root);
+        let config = root.join("daemon.json");
+        let load = |data: &Value| {
+            std::fs::write(&config, data.to_string()).unwrap();
+            load_config(&config)
+        };
+        // 舊 Local 設定的憑證來源 home 可以是整個資料目錄，受管目錄與 repo 是相鄰目錄。
+        assert!(load(&raw).is_ok());
+        for key in [
+            "state_dir",
+            "state_db",
+            "runtime_root",
+            "worktree_root",
+            "isolation_root",
+            "job_home_root",
+            "skill_mount_root",
+            "skill_cache_root",
+            "release_root",
+            "credential_source_dir",
+            "credential_cache_dir",
+            "candidate_test_root",
+            "job_tmp_root",
+            "attempt_objects_root",
+            "release_probe_root",
+            "import_quarantine_root",
+            "monitor_endpoint",
+        ] {
+            let mut data = raw.clone();
+            for path in [
+                checkout.clone(),
+                checkout.parent().unwrap().to_owned(),
+                checkout.join("child"),
+                checkout.with_file_name("BETA"),
+            ] {
+                data["paths"][key] = json!(path);
+                assert!(load(&data).is_err(), "{key}: {path:?}");
+            }
+            data["paths"][key] = json!(checkout.with_file_name("beta-data"));
+            load(&data).unwrap();
+        }
+        assert!(!root.join("git").exists());
+        // 舊單 repo 不套用清單的登記隔離規則。
+        raw.as_object_mut().unwrap().remove("repos");
+        raw["repo_dir"] = json!(checkout);
+        raw["paths"]["state_dir"] = json!(checkout);
+        load(&raw).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn m7_repo_config_rejects_managed_aliases_in_both_directions() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let dir = root.join("git/team");
+        std::fs::create_dir_all(&dir).unwrap();
+        let alias = root.join("alias");
+        symlink(&dir, &alias).unwrap();
+        let check = |data: Value| {
+            let config: DaemonConfig = serde_json::from_value(data).unwrap();
+            assert!(config.validate().is_err());
+        };
+        let mut raw = listed_roots(root);
+        raw["paths"]["state_db"] = json!(alias.join("beta/store.sqlite"));
+        check(raw);
+        let mut raw = listed_roots(root);
+        raw["repos"][1]["repo_dir"] = json!(alias.join("cache/new"));
+        raw["paths"]["credential_cache_dir"] = json!(dir.join("cache"));
+        check(raw);
+        let mut raw = listed_roots(root);
+        raw["monitor_consumer"] = json!({"endpoint": alias.join("beta/consumer.sock"), "gid": 33});
+        check(raw);
+        assert!(!dir.join("beta").exists());
+    }
+
     fn parse_with_limits(limits: Value) -> DaemonConfig {
         let mut raw = legacy_config_json();
         raw["concurrency_limits"] = limits;

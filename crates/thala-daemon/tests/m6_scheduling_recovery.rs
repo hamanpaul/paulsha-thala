@@ -1070,6 +1070,22 @@ fn repaired_login_waits_for_explicit_authorization_then_core_dispatches_once() {
         .iter()
         .any(|job| job.r#ref.job.as_ref() == id && job.r#ref.attempt > failed));
 
+    for args in [
+        ["status", "--claim", claim, "--text"].as_slice(),
+        ["next-step", "--claim", claim].as_slice(),
+    ] {
+        let output = common::cli::run(&env.runtime, &env.config, args).unwrap();
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(output.status.success(), "{args:?} {text}");
+        assert!(text.contains("thala refresh --agents"), "{text}");
+        assert!(
+            text.contains(&format!(
+                "thala submit --revise-authorization {claim} --file"
+            )),
+            "{text}"
+        );
+    }
+
     let mut authorization = thala_domain::child_claim::effective_authorization(&facts).clone();
     authorization.version += 1;
     let file = env.runtime.root.path().join("revised.json");

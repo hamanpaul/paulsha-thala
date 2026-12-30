@@ -182,6 +182,8 @@ M4 以單一 Docker 容器部署（`tini` → `thala-init` → `thala-daemon` �
 已預留但尚未啟動就被取代的 job 會占用 attempt 編號，不扣重試次數。例如 `retry_limit=1` 時，未啟動的 gate 第 1 次被取代後仍能派第 2 次。
 [Core 回歸測試](crates/thala-daemon/tests/m7_git_retry/core_loop_tests.rs) 同時核對 attempt 編號和重試計數。
 
+重試與對抗審查達上限時，依 `thala status --text` 顯示的最低值調高對應上限。修好登入等環境問題後，可只提高授權版本再派一次。隔離事故須先裁決。詳見[受阻原因與處理方式](docs/m7-blocked-resume.md)。
+
 Core 啟動 job 時產生的 baseline.json 讀取上限為 256 MiB，其他 runtime 輸入的上限不變。
 若無法讀取或驗證 baseline，或無法量測 worktree，導致缺少預期的 `BuildId`，結果只保留在歷史中，不扣重試次數。
 同一 stage 第一次量測失敗時，Core 自動重派，建立新的 worktree 和 baseline。量測成功就重新計數，連續失敗兩次才停派。

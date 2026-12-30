@@ -842,7 +842,7 @@ fn record_unlaunched_cleanup(
         |lease| format!("UID {}", lease.uid),
     );
     let detail = format!(
-        "root daemon 未啟動事故清理完成（{uid}）：已確認沒有 spawn、程序已清空、憑證已撤銷、\
+        "daemon 未啟動事故清理完成（{uid}），已確認沒有 spawn、程序已清空、憑證已撤銷、\
          worktree 身分已復原、HOME／TMP／attempt objects／candidate 已清理"
     );
     for incident in &attempt.pending {

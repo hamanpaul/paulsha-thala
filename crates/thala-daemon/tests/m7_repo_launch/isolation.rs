@@ -43,6 +43,7 @@ fn resolve(site: &Deployment, id: &str, resolution: &str) {
     );
     assert_eq!(report["incident"], id);
     assert_eq!(report["resolution"], resolution);
+    assert_eq!(report["訊息"], "已記錄裁決，現場清理由 daemon 執行");
 }
 
 #[test]
@@ -149,7 +150,14 @@ fn unlaunched_incident_cleanup_uses_the_claim_worktree_root() {
     config.repos[1].repo_dir = dir;
     let entries = thala_daemon::uid_lease::tick(&site.db, &config).unwrap();
     assert!(entries.is_empty(), "{entries:?}");
-    assert!(list()["incidents"][0]["cleanup"].is_object());
+    let record = list();
+    let detail = record["incidents"][0]["cleanup"]["detail"]
+        .as_str()
+        .unwrap();
+    assert!(
+        detail.contains("清理完成") && !detail.contains("root daemon"),
+        "{detail}"
+    );
     assert!(tree.join("beta.txt").is_file());
 }
 

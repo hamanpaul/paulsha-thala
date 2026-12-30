@@ -5629,8 +5629,8 @@ fn conflict_builder_unchanged_attempts(
     if builder.persona != Persona::Builder {
         return None;
     }
-    // 只算最新生效授權版本之後的嘗試：owner 以 revise-authorization 提交新版後歸零、可再試
-    // （與重試上限取最新授權同一時點：最新版本高於 claim 綁定版本即生效）。
+    // 只有衝突後未產生變更的次數按授權版本分開計算。
+    // 一般重試次數與對抗審查輪數沿用完整紀錄，修訂授權只能調整上限。
     let authorization_floor = facts.authorization_latest_seq;
     let mut attempts = BTreeSet::new();
     for decision in &facts.decisions {

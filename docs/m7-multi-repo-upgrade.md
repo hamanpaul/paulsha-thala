@@ -4,6 +4,8 @@
 
 **先確認適用範圍。** 這次變更需要停機。容器部署仍維持單 repo。直接部署須為 `deployment=local`、`managed_release=true`、`same_uid_execution_enabled=true`。同帳號的 job 能讀取部署憑證和修改另一個 repo 的檔案，只納入可信任的專案。要以同 UID 派工，每張 claim 仍須有 `authorization.same_uid_opt_in=true`，最終核准前依 [M6 Q53](m6-spec.md) 在另一份 checkout 獨立重跑檢查。
 
+日常維護請參閱[受阻原因、隔離事故裁決與多 repo 指令範圍](m7-blocked-resume.md)。
+
 ## 1. 記下原部署與目標
 
 以該部署的非 root 帳號在對應版本的 Thala 原始碼根目錄操作。以下用 Bash，先依[直接部署布局](m6-design/wp-a0-direct-deploy.md)替換實際 instance 與路徑。`B` 要在這三個目錄之外，空間足夠且僅部署帳號能讀取。使用既有、可信任的 `ctl.env`，`thala-ctl` 會以 shell 載入它。

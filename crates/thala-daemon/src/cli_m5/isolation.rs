@@ -2,7 +2,7 @@
 //! `trial isolation list`（host 經 `thala-ctl exec trial isolation …` 以 thala-core 執行）。
 //!
 //! resolve 只呼叫 store 的 [`resolve_isolation_incident`]：裁決與 job／claim 收尾在 store 同一交易完成，
-//! 重送相同裁決冪等、相反裁決 `REFUSED`；現場清理由 root daemon 執行（ISO-4），本 CLI 不做任何 root 動作。
+//! 重送相同裁決冪等，相反裁決 `REFUSED`。現場清理由 daemon 執行（ISO-4），本 CLI 不做任何 root 動作。
 //! hook 傳入的 `THALA_OP_ID` 由 store 寫進 withdraw 撤回 decision 的 `decision_clock.op_id`。
 //! 回傳：用法錯→`CliError::Input`（退出 2）、`REFUSED`→`CliError::Rejected`（退出 3）、
 //! store 錯→`CliError::Store`（退出 4）。
@@ -29,12 +29,12 @@ pub(super) struct IsolationArgs {
 
 #[derive(Debug, Subcommand)]
 enum IsolationCommand {
-    /// owner 裁決隔離事故；重送相同裁決冪等，相反裁決 REFUSED。現場清理由 root daemon 執行。
+    /// owner 裁決隔離事故。重送相同裁決冪等，相反裁決 REFUSED。現場清理由 daemon 執行。
     Resolve {
         /// 隔離事故 id（見 `trial isolation list`）。
         #[arg(long)]
         incident: String,
-        /// retry：讓事故 attempt 不再是 current，Core 之後推導新 attempt；withdraw：撤回並結案 claim。
+        /// retry 讓事故 attempt 不再是 current，由 Core 推導新 attempt。withdraw 撤回並結案 claim。
         #[arg(long, value_enum)]
         resolution: Resolution,
         /// 裁決說明（非空；host ops 紀錄只記旗標名）。
@@ -102,7 +102,7 @@ fn resolve(
         "incident": incident,
         "resolution": resolution.as_str(),
         "resolved_seq": resolved_seq.0,
-        "訊息": "已記錄裁決；現場清理由 root daemon 執行",
+        "訊息": "已記錄裁決，現場清理由 daemon 執行",
     }))
 }
 

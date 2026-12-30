@@ -883,7 +883,9 @@ impl UnlaunchedCleanup for RootUnlaunchedCleanup<'_> {
                 .or_else(|| attempt.lease.as_ref().map(|lease| (lease.uid, lease.gid)))
             {
                 Some((uid, gid)) => {
-                    set_worktree_identity(connection, config, &attempt.job, uid, gid)
+                    let scoped =
+                        crate::launch::claim_repo_config(connection, config, &attempt.claim)?;
+                    set_worktree_identity(connection, &scoped, &attempt.job, uid, gid)
                 }
                 None => Ok(()),
             },

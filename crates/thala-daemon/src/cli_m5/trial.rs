@@ -19,6 +19,12 @@ pub(crate) struct TrialArgs {
     command: TrialCommand,
 }
 
+impl TrialArgs {
+    pub(crate) fn supports_multi_repo(&self) -> bool {
+        matches!(self.command, TrialCommand::Isolation(_))
+    }
+}
+
 #[derive(Debug, clap::Subcommand)]
 enum TrialCommand {
     #[command(about = "運行期 JEV 當期 answer 狀態（不執行安裝檢查）")]

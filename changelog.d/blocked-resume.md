@@ -1,0 +1,1 @@
+- 多 repo 的同 UID 直接部署可用 `trial isolation list` 與 `resolve` 裁決隔離事故。未裁決時暫停該 claim 的啟動，重派與清理使用該 repo 的 checkout 和 worktree。

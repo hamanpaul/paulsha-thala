@@ -404,6 +404,7 @@ pub(crate) fn run_with_output(
     use crate::cli_m4::M4Command;
     use crate::cli_m5::M5Command;
     if !config.repos.is_empty()
+        && !matches!(&cli.command, Commands::M5(M5Command::Trial(args)) if args.supports_multi_repo())
         && !matches!(
             cli.command,
             Commands::Submit { .. }

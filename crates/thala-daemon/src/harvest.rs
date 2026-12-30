@@ -40,6 +40,7 @@ use thala_store::write::{evidence_representable, HarvestRecord};
 
 use crate::config::DaemonConfig;
 use crate::envelope_io::{read_json, read_limited_nofollow};
+use crate::launch::claim_repo_config;
 use crate::platform::ProcessTreePort;
 
 const TERMINAL_LIMIT: usize = 16 * 1024 * 1024;
@@ -93,7 +94,7 @@ pub(crate) fn harvest_ready_jobs<'a>(
         if crate::core_loop::stop_requested(&config.paths.state_dir) {
             break;
         }
-        let result = crate::launch::job_repo_config(connection, config, &job).and_then(|scoped| {
+        let result = claim_repo_config(connection, config, &job.claim).and_then(|scoped| {
             // 清單模式不可沿用其他 repo 的 Git，否則會向錯誤的 checkout 驗證並寫入 candidate。
             let repo_git;
             let git = if config.repos.is_empty() {

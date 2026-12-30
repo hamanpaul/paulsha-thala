@@ -1,6 +1,8 @@
 //! 兩個本機 checkout 以同一個派工流程與 SQLite 實際啟動 wrapper，harness 只寫入暫存工作目錄。
 #![cfg(feature = "test-support")]
 mod common;
+#[path = "m7_repo_launch/isolation.rs"]
+mod isolation;
 
 use common::launch_recovery::{ready_launch_fixture, RealBinaryWrapperTree};
 use common::TestRuntime;
@@ -65,6 +67,9 @@ impl Deployment {
         };
         let discovery = discovered[0].clone();
         let mut other = ClaimFactsBuilder::new("claim-beta").build();
+        // beta 會由 Core 重新派工，共用部署的 skill 清單，gate 來源取自己的 checkout。
+        common::launch_recovery::make_gate_configuration_valid(&mut other, &alpha, &beta_head)
+            .unwrap();
         other.authorization.max_concurrent_jobs_per_subscription = 4;
         other.claim.repo = "team/beta".into();
         let snapshot = other
@@ -159,8 +164,12 @@ impl Deployment {
     }
 
     fn runtime_dir(&self, index: usize) -> PathBuf {
-        let job = &self.jobs[index].r#ref;
-        Path::new(&self.config.paths.runtime_root).join(format!("job-{}@{}", job.job, job.attempt))
+        self.runtime_dir_for(&self.jobs[index])
+    }
+
+    fn runtime_dir_for(&self, job: &Job) -> PathBuf {
+        Path::new(&self.config.paths.runtime_root)
+            .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt))
     }
 
     fn state(&self, index: usize) -> JobState {
@@ -175,24 +184,29 @@ impl Deployment {
 fn m7_repo_launch_wrapper_uses_only_its_claim_checkout() {
     let site = Deployment::new();
     site.launch(2);
-    for (index, repo) in site.config.repos.iter().enumerate() {
-        let runtime = site.runtime_dir(index);
-        let scoped = thala_daemon::config::load_config(runtime.join("daemon-config.json")).unwrap();
-        assert!(scoped.repos.is_empty());
-        assert_eq!(scoped.repo_id, repo.repo_id);
-        assert_eq!(scoped.repo_dir, repo.repo_dir);
-        assert_eq!(scoped.worktree_capacity, site.config.worktree_capacity);
-        let launch: LaunchRecord =
-            serde_json::from_slice(&fs::read(runtime.join("launch.json")).unwrap()).unwrap();
-        let worktree = PathBuf::from(launch.worktree_path.unwrap());
-        let expected = site.config.for_repo(&repo.repo_id).unwrap();
-        assert_eq!(scoped.paths.worktree_root, expected.paths.worktree_root);
-        assert_eq!(scoped.paths.isolation_root, expected.paths.isolation_root);
-        assert!(Path::new(&scoped.paths.worktree_root).ends_with(&repo.repo_id));
-        assert!(worktree.starts_with(&scoped.paths.worktree_root));
-        assert_eq!(worktree.join("beta.txt").exists(), index == 1);
-        assert!(worktree.join("builder-output.txt").is_file());
+    for (index, job) in site.jobs.iter().enumerate() {
+        assert_job_checkout(&site, index, job);
     }
+}
+
+fn assert_job_checkout(site: &Deployment, index: usize, job: &Job) {
+    let repo = &site.config.repos[index];
+    let runtime = site.runtime_dir_for(job);
+    let scoped = thala_daemon::config::load_config(runtime.join("daemon-config.json")).unwrap();
+    assert!(scoped.repos.is_empty());
+    assert_eq!(scoped.repo_id, repo.repo_id);
+    assert_eq!(scoped.repo_dir, repo.repo_dir);
+    assert_eq!(scoped.worktree_capacity, site.config.worktree_capacity);
+    let launch: LaunchRecord =
+        serde_json::from_slice(&fs::read(runtime.join("launch.json")).unwrap()).unwrap();
+    let worktree = PathBuf::from(launch.worktree_path.unwrap());
+    let expected = site.config.for_repo(&repo.repo_id).unwrap();
+    assert_eq!(scoped.paths.worktree_root, expected.paths.worktree_root);
+    assert_eq!(scoped.paths.isolation_root, expected.paths.isolation_root);
+    assert!(Path::new(&scoped.paths.worktree_root).ends_with(&repo.repo_id));
+    assert!(worktree.starts_with(&scoped.paths.worktree_root));
+    assert_eq!(worktree.join("beta.txt").exists(), index == 1);
+    assert!(worktree.join("builder-output.txt").is_file());
 }
 
 #[test]

@@ -1678,6 +1678,13 @@ fn m7_plan_adoption_uses_latest_review_requirement() {
             required
         );
         assert!(loaded.jobs.iter().any(|j| j.persona == Persona::Builder));
+        latest.version += 1;
+        latest.require_plan_review_on_risk = !required;
+        thala_store::write::insert_authorization(&connection, &facts.claim.id, &latest).unwrap();
+        tick(&mut repo, &connection, &facts, &config);
+        let replay = thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+        assert_eq!(counts(&connection), (1, 1));
+        assert_eq!(replay.jobs, loaded.jobs);
     }
 }
 
@@ -1705,6 +1712,16 @@ fn m7_plan_adoption_rechecks_tightened_authorization_after_decision() {
     latest.version += 1;
     latest.require_plan_review_on_risk = true;
     thala_store::write::insert_authorization(&connection, &facts.claim.id, &latest).unwrap();
+    let stale = thala_store::write::adopt_plan_with_review(
+        &connection,
+        &plan,
+        &decision.id,
+        None,
+        facts.authorization.version,
+        &|_| true,
+    )
+    .unwrap_err();
+    assert!(stale.to_string().contains("授權已變更"));
     let error =
         thala_store::write::adopt_plan(&connection, &plan.id, plan.revision, &decision.id, &|_| {
             true

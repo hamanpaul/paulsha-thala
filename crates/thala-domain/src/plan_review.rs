@@ -242,10 +242,22 @@ pub(super) fn producers(facts: &ClaimFacts, reconciled: &Reconciled) -> Option<V
     {
         return Some(repair(facts, reconciled, planner));
     }
-    if !plan.planning_risk.is_high() || !facts.authorization.require_plan_review_on_risk
-        || plan.spec_version != facts.spec.version || plan.workflow != facts.workflow.identity()
-        || facts.decisions.iter().any(|d| matches!(&d.kind, DecisionKind::PlanAdopted { plan: id, revision, .. } if id == &plan.id && *revision == plan.revision))
-    { return None; }
+    if !plan.planning_risk.is_high()
+        || !facts.authorization.require_plan_review_on_risk
+        || plan.spec_version != facts.spec.version
+        || plan.workflow != facts.workflow.identity()
+    {
+        return None;
+    }
+    // 修訂授權前的免審 decision 可能尚未完成採納。
+    let adopted = if facts.latest_authorization.is_some() && facts.plan.as_ref() == Some(&plan) {
+        facts.plan_adoption_authorization.is_some()
+    } else {
+        facts.decisions.iter().any(|d| matches!(&d.kind, DecisionKind::PlanAdopted { plan: id, revision, .. } if id == &plan.id && *revision == plan.revision))
+    };
+    if adopted {
+        return None;
+    }
     let failed = latest_review(facts, &plan)
         .is_some_and(|e| matches!(e.verdict, EvidenceVerdict::Fail { .. }));
     if failed {

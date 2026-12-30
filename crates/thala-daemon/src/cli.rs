@@ -2852,6 +2852,7 @@ fn doctor_kind_label(kind: DoctorKind) -> &'static str {
         DoctorKind::ReleaseRolledBack => "release 已回退",
         DoctorKind::ForgeBudgetExhausted => "forge API 額度耗盡",
         DoctorKind::ForgeDegraded => "forge 服務降級",
+        DoctorKind::ForgeNotApplicable => "forge 查詢不適用",
         DoctorKind::RetentionFailed => "保留清理失敗",
         DoctorKind::ThalaRefResidual => "Thala ref 殘留",
         DoctorKind::SkillGenerationIncomplete => "skill 世代未完成",

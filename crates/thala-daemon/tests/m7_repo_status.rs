@@ -133,12 +133,13 @@ fn same_uid_forge_is_not_applicable_in_doctor_text_and_json() {
         periodic_secs: 600,
     };
     let connection = fixture.open_database();
-    assert!(thala_daemon::github::doctor_entries(&connection, &config, 10).is_empty());
+    let isolation = Some(thala_domain::job::JobIsolation::SameUidOptIn);
+    assert!(thala_daemon::github::doctor_entries(&connection, &config, isolation, 10).is_empty());
     config.repos[1].forge = Some(access);
     let single = config.for_repo("team/beta").unwrap();
     let _server = fixture.start_server();
     for config in [single.as_ref(), &config] {
-        let entries = thala_daemon::github::doctor_entries(&connection, config, 10);
+        let entries = thala_daemon::github::doctor_entries(&connection, config, isolation, 10);
         assert_eq!(entries.len(), 1);
         thala_daemon::envelope_io::write_doctor_entries(
             Path::new(&config.paths.state_dir),

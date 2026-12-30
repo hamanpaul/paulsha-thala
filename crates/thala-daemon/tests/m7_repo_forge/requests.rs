@@ -3,6 +3,8 @@ use super::*;
 use rusqlite::Connection;
 use std::cell::RefCell;
 use thala_domain::git_operation::{GitOperation, GitOperationKind, GitOperationResult};
+use thala_domain::job::JobIsolation;
+use thala_domain::projection::DoctorKind;
 use thala_domain::ship_candidate::TargetTip;
 use thala_git::fixture::RepoFixture;
 use thala_store::{facts, write};
@@ -304,13 +306,35 @@ fn m7_repo_forge_credential_failure_and_mismatched_target_are_isolated() {
         2
     );
     site.config.repos[0].forge.as_mut().unwrap().repo_slug = "invalid".into();
-    let entries = doctor_entries(&db, &site.config, 20);
+    let entries = doctor_entries(&db, &site.config, Some(JobIsolation::SameUidOptIn), 20);
     assert!(entries
         .iter()
         .any(|entry| entry.detail.contains("repo alpha") && entry.detail.contains("設定無效")));
     request_manual_refresh(&db, &site.config).unwrap();
     serve(&db, &site.config, 30, None, &calls);
     assert_eq!(&calls.borrow()[2..], ["access-beta rate_limit"]);
+}
+
+#[test]
+fn m7_repo_forge_missing_credentials_still_degrade_when_queries_apply() {
+    use crate::config::DeploymentKind::{Container, Local};
+    use JobIsolation::{SameUidOptIn, UidSeparated};
+
+    let site = Site::new();
+    let db = site.connect();
+    let mut config = site.config.for_repo("alpha").unwrap().into_owned();
+    for (deployment, isolation, forge_uid) in [
+        (Local, Some(UidSeparated), None),
+        (Local, None, None),
+        (Container, Some(UidSeparated), None),
+        (Local, Some(SameUidOptIn), Some((23_011, 23_011))),
+    ] {
+        config.deployment = deployment;
+        config.forge_uid = forge_uid;
+        let entries = doctor_entries(&db, &config, isolation, 20);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].kind, DoctorKind::ForgeDegraded);
+    }
 }
 
 #[test]

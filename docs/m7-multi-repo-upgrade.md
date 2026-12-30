@@ -275,7 +275,9 @@ ctl="$ctl_m7"
 
 原 repo 省略 `target_branch` 可讓 claim 照原本的分支提交。beta 明定只接受 `main`。識別可以是單段或 `owner/name`，各段限 ASCII 英數、底線、連字號與點，不可以點結尾或使用 `.git`。識別和目錄各自都不能重複、僅大小寫不同或互相包含。不可經過符號連結、使用 `..`、共用 Git 物件庫，或與受管資料重疊。checkout 及其父子目錄都要避開 SQLite、state、runtime、release、憑證快取、worktree 和隔離目錄等受管路徑。新 repo 使用獨立目錄，首次種入前須不存在或為空。
 
-若原本設定了 `forge`，完整保留在原 repo 下。另一筆有需要時另設其 `repo_slug` 與存取設定。Linux 上的 [實際 forge 呼叫](../crates/thala-daemon/src/github.rs) 仍要求獨立的 `forge_uid`，同 UID 產生器預設不提供。這份流程可驗證本機 Git，不能據此判定已能操作遠端。不要以部署帳號填補獨立 UID。
+若原本設定了 `forge`，完整保留在原 repo 下。另一筆有需要時另設其 `repo_slug` 與存取設定。Linux 上的 [實際 forge 呼叫](../crates/thala-daemon/src/github.rs) 仍要求獨立的 `forge_uid`，同 UID 產生器預設不提供。
+
+同 UID 直接部署沒有獨立的 `forge_uid` 時，`doctor --text` 會為已設定 forge 的 repo 顯示「forge 查詢不適用」，`doctor --json` 對應的 `kind` 為 `forge_not_applicable`。PR 與 issue 的 snapshot 不會更新，派工、gate 與合併仍可照常進行。不要以部署帳號填補獨立 UID。
 
 以下範例將完整新設定寫入同目錄下尚不存在的 `daemon.next.json`。請先把 `alpha_id` 換成步驟 3 確認過的原識別，原本為空也必須先核對歷史。這個範例只為 beta 啟用本機 Git。
 

@@ -31,6 +31,7 @@
 ### Fixed
 
 - 同時設定多個 pi profile 時，Core 依模型所屬 profile 的餘額判斷能否派工。即使其他 profile 仍有餘額，也不會保留預算不足的 job。
+- 同 UID 直接部署缺少獨立的 forge UID 時，`doctor` 對已設定的 repo 顯示「forge 查詢不適用」。PR 與 issue 的 snapshot 不會更新，查詢權限維持原樣。
 
 - 取消或退回 claim 後，`status` 立即顯示已結案，不再列出結案前的下一步或提示投影過舊。
 - 監控 GitHub 退避期間的延遲時，p95 不超過同一個 daemon 基準的 2 倍，或低於 40 毫秒即通過。Rust 測試與 TestPilot 採用相同標準。

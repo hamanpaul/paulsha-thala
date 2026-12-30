@@ -576,6 +576,7 @@ fn run_daemon() -> io::Result<()> {
     startup_doctor_entries.extend(thala_daemon::github::doctor_entries(
         &connection,
         &config,
+        trust_mode.isolation(),
         unix_now(),
     ));
     if let Some(entry) = config.same_uid_doctor_entry(trust_mode.isolation()) {
@@ -921,6 +922,7 @@ fn run_daemon() -> io::Result<()> {
             doctor_entries.extend(thala_daemon::github::doctor_entries(
                 connection,
                 &config,
+                trust_mode.isolation(),
                 unix_now(),
             ));
             if let Some(entry) = config.same_uid_doctor_entry(trust_mode.isolation()) {

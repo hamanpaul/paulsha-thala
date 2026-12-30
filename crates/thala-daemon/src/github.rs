@@ -370,14 +370,12 @@ pub fn tick_background(config: &DaemonConfig) -> io::Result<()> {
     Ok(())
 }
 
-/// Return the current local reason why forge-dependent claims cannot make progress.
-/// This reads only configuration and SQLite; it never runs `gh`.
-pub fn doctor_entry(
+/// 舊版單 repo 的憑證與額度診斷。只讀本機資料，不執行 `gh`。
+fn doctor_entry(
     connection: &rusqlite::Connection,
     config: &DaemonConfig,
     now_unix: u64,
 ) -> Option<thala_domain::projection::DoctorEntry> {
-    crate::monitor::m4::forge::configure(config);
     let access = config.forge.as_ref()?;
     let degraded = |detail: String| thala_domain::projection::DoctorEntry {
         kind: thala_domain::projection::DoctorKind::ForgeDegraded,

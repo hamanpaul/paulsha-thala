@@ -8636,7 +8636,7 @@ fn reassign_excluded_model<'a>(facts: &'a ClaimFacts, stage: &Stage) -> Option<&
         {
             return None;
         }
-        // 訂閱候選沿用完整策略檢查；另保留已授權且有預算的 API 改派。
+        // 訂閱候選沿用完整策略檢查；API 也須能實際派工才算替代候選。
         let (candidates, _) = scheduling_candidates_from(
             facts,
             stage,
@@ -8654,7 +8654,9 @@ fn reassign_excluded_model<'a>(facts: &'a ClaimFacts, stage: &Stage) -> Option<&
                 .allowed_agent_models
                 .iter()
                 .any(|model| {
-                    model.harness == "pi" && model_ineligible(facts, stage, model).is_none()
+                    model.harness == "pi"
+                        && model_ineligible(facts, stage, model).is_none()
+                        && resource_capacity_wait(facts, model, &mut Vec::new()).is_none()
                 })
         {
             return None;

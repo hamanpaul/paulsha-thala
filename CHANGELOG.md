@@ -6,26 +6,28 @@
 
 ## [Unreleased]
 
+## [0.0.5] - 2026-12-31
+
+升級會把資料庫更新到 schema 8，0.0.4 與更早的版本無法再開啟。升級前請完整備份，步驟見[升級與還原](docs/m7-multi-repo-upgrade.md)。
+
 ### Added
 
-- 新增 `pause` 與 `resume`，可指定單張 claim 或整個 repo。`pause --wait` 逾時保留請求。`status`、`next-step`、`repo list` 與 monitor 可查排隊、等待和已暫停狀態。
-- schema 8 保存單張 claim 與整個 repo 的暫停和恢復請求。Core 每輪收取結果後按序套用，下一輪起生效。暫停讓出合併位置並釋放未啟動的預留，執行中的步驟照常完成。舊版無法開啟升級後的資料庫。
-
+- **暫停與恢復單張 claim 或整個 repo。** `thala-ctl pause` 和 `thala-ctl resume` 會排入請求，Core 每輪收取結果後按序套用。執行中的步驟照常做完並保留成果，未啟動的預留會釋放，合併位置讓給後面的 claim。暫停不扣重試，重啟後仍有效，恢復後從下一步接續。用 `--wait` 可等到完全停下，逾時仍保留請求。
+- `status`、`next-step`、`repo list` 與 monitor 可查暫停的狀態、理由和仍在進行的工作。monitor 既有請求的回覆格式不變。
 - Linux 同 UID 直接部署的 `upgrade-runtime` 會提示新版新增但尚未設定的欄位，以及仍沿用舊預設的變更。保留自訂值與 repo 登記，不改寫 `daemon.json`。
 
 ### Changed
 
-- 已結案的 claim 若只有 evidence 需保留的 candidate ref，且分支清理已完成，Core 不再每輪重讀完整 facts。daemon 按 repo 盤點殘留的分支與 ship ref，仍會重試未完成的清理。
-- 調度策略中的 claude 週額度守門線從 85% 調為 95%，其他訂閱與預留後至少剩 10% 的規則不變。既有安裝需手動切換策略。
+- **結案紀錄累積後不再拖慢 Core。** 已完成收尾的 claim 不再每輪重讀，daemon 改為按 repo 盤點殘留的分支與 ship ref，未完成的清理仍會重試。
+- 隨版的調度策略將 claude 週額度守門線從 85% 調為 95%。其他訂閱與預留後至少剩 10% 的規則不變。既有安裝需手動切換策略。
 
 ### Fixed
 
-- `sync-target` 回報物件庫權限異常總數，最多列出前 20 項，避免大型 repo 的錯誤訊息過長。
-- 修正已完成的 claim 在合併後少算整合 gate 的問題。`next-step` 與 monitor 的驗收進度依結案紀錄顯示，既有紀錄也適用。
-- `sync-target` 會在抓取前列出物件庫權限異常的路徑與建議權限，避免先快轉才因既有權限問題暫停 repo。保留同步後的檢查。
-- 修正 Windows 備份 SQLite 資料庫時以唯讀檔案同步而遭拒絕存取的問題。還原既有資料庫仍需能驗證維護鎖身分的平台。
-- 同時設定多個 pi profile 時，Core 依模型所屬 profile 的餘額判斷能否派工。即使其他 profile 仍有餘額，也不會保留預算不足的 job。
-- 同 UID 直接部署沒有獨立的 forge UID 時，`doctor` 顯示「forge 查詢不適用」，`health` 和 `status --runtime` 略過 forge 刷新，其他刷新仍照常檢查。
+- 已完成的 claim 在合併後不再少算整合 gate。`next-step` 與 monitor 的驗收進度依結案紀錄顯示，既有紀錄也適用。
+- `sync-target` 在抓取前先檢查物件庫權限，列出前 20 項異常、總數與建議權限，避免快轉後才發現權限問題而暫停 repo。
+- 同時設定多個 pi profile 時，Core 依模型所屬 profile 的餘額判斷能否派工。
+- 同 UID 直接部署沒有獨立的 forge UID 時，`doctor` 顯示「forge 查詢不適用」，健康檢查略過 forge 刷新。
+- 修正 Windows 備份資料庫時因唯讀檔案同步而被拒絕存取的問題。
 
 ## [0.0.4] - 2026-12-30
 

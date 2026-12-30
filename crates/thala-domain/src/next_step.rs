@@ -2010,17 +2010,20 @@ pub enum BlockedReason {
 pub(crate) const CONFLICT_BUILDER_UNCHANGED_BLOCK_REASON: &str =
     "與 target 衝突、builder 未產生變更";
 
-/// 「衝突後 builder 未產生變更」的受阻原因：比照 `RetryExhausted`，嘗試次數只在授權版本變更時歸零，
-/// 回答 Approve 不會改變推導結果，所以不提供 `ResolveBlocked` 回答。
-pub(crate) fn is_conflict_builder_unchanged_block(reason: &BlockedReason) -> bool {
-    matches!(
-        reason,
-        BlockedReason::NoLegalPath { diagnostics }
-            if diagnostics.iter().any(|diagnostic| matches!(
-                diagnostic,
-                Diagnostic::ResourcePolicy(text) if text == CONFLICT_BUILDER_UNCHANGED_BLOCK_REASON
-            ))
-    )
+/// 這些受阻原因需要新版授權才能重新計數，回答 Approve 無法解除。
+pub(crate) fn authorization_revision_block(reason: &BlockedReason) -> Option<&str> {
+    let BlockedReason::NoLegalPath { diagnostics } = reason else {
+        return None;
+    };
+    diagnostics.iter().find_map(|diagnostic| match diagnostic {
+        Diagnostic::ResourcePolicy(text)
+            if text == CONFLICT_BUILDER_UNCHANGED_BLOCK_REASON
+                || text == crate::job::BUILD_MEASUREMENT_BLOCK_REASON =>
+        {
+            Some(text.as_str())
+        }
+        _ => None,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -5667,6 +5670,40 @@ fn conflict_builder_unchanged_attempts(
     Some(u32::try_from(attempts.len()).unwrap_or(u32::MAX))
 }
 
+/// 比照衝突後未產生變更的 builder，只算本版授權生效後的結果。
+/// 按 attempt 取最後一筆結果，沒有結果的預留不計，量測成功就中斷連續失敗。
+fn consecutive_measurement_failures(facts: &ClaimFacts, stage: &StageId) -> usize {
+    let find_job = jobs_by_reference(
+        facts.jobs.iter().filter(|job| &job.stage == stage),
+        facts.pending_results.len(),
+    );
+    let mut attempts = BTreeMap::new();
+    for result in &facts.pending_results {
+        if facts
+            .authorization_latest_seq
+            .is_some_and(|floor| result.result_seq <= floor)
+        {
+            continue;
+        }
+        let Some(job) = find_job(&result.binding.job) else {
+            continue;
+        };
+        let latest = attempts.entry(job.r#ref.attempt).or_insert((job, result));
+        if result.result_seq >= latest.1.result_seq {
+            *latest = (job, result);
+        }
+    }
+    attempts
+        .into_values()
+        .rev()
+        .take_while(|(job, result)| matches!(
+            accept_job_result(job, result),
+            crate::job::ResultAcceptance::HistoryOnly(mismatches)
+                if crate::job::history_only_failure(result, &mismatches) == Some(FailureClass::ExecutorConfig)
+        ))
+        .count()
+}
+
 pub(crate) fn apply_authorization(
     facts: &ClaimFacts,
     reconciled: &Reconciled,
@@ -5734,28 +5771,30 @@ pub(crate) fn apply_authorization(
                     ));
                     continue;
                 }
-                let failure = latest_stage_failure(facts, &stage);
-                if let Some((FailureClass::ExecutorConfig, failed)) = &failure {
-                    if reconciled.history_only.iter().any(|(job, mismatches)| {
-                        job == failed && mismatches == &[BindingMismatch::BuildId]
-                    }) {
-                        removed.push((
-                            producer,
-                            BlockedReason::NoLegalPath {
-                                diagnostics: vec![Diagnostic::ResourcePolicy(
-                                    crate::job::BUILD_MEASUREMENT_BLOCK_REASON.into(),
-                                )],
-                            },
-                        ));
-                        continue;
-                    }
-                }
                 if retry_exhausted {
                     removed.push((producer, BlockedReason::RetryExhausted(stage)));
                     continue;
                 }
-                if let Some((class, failed_attempt)) = failure {
-                    if stage_failure_recovery(facts, &class, &failed_attempt) == Recovery::Blocked {
+                if let Some((class, failed_attempt)) = latest_stage_failure(facts, &stage) {
+                    if class == FailureClass::ExecutorConfig
+                        && reconciled.history_only.iter().any(|(job, mismatches)| {
+                            job == &failed_attempt && mismatches == &[BindingMismatch::BuildId]
+                        })
+                    {
+                        if consecutive_measurement_failures(facts, &stage) >= 2 {
+                            removed.push((
+                                producer,
+                                BlockedReason::NoLegalPath {
+                                    diagnostics: vec![Diagnostic::ResourcePolicy(
+                                        crate::job::BUILD_MEASUREMENT_BLOCK_REASON.into(),
+                                    )],
+                                },
+                            ));
+                            continue;
+                        }
+                    } else if stage_failure_recovery(facts, &class, &failed_attempt)
+                        == Recovery::Blocked
+                    {
                         removed.push((producer, BlockedReason::JobRecoveryBlocked(class)));
                         continue;
                     }

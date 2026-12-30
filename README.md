@@ -181,8 +181,10 @@ M4 以單一 Docker 容器部署（`tini` → `thala-init` → `thala-daemon` �
 [Core 回歸測試](crates/thala-daemon/tests/m7_git_retry/core_loop_tests.rs) 同時核對 attempt 編號和重試計數。
 
 Core 啟動 job 時產生的 baseline.json 讀取上限為 256 MiB，其他 runtime 輸入的上限不變。
-若無法讀取或驗證 baseline，或無法量測 worktree，導致缺少預期的 `BuildId`，該結果只保留在歷史中，不扣重試次數也不自動重派。
+若無法讀取或驗證 baseline，或無法量測 worktree，導致缺少預期的 `BuildId`，結果只保留在歷史中，不扣重試次數。
+同一 stage 第一次量測失敗時，Core 自動重派，建立新的 worktree 和 baseline。量測成功就重新計數，連續失敗兩次才停派。
 用 `thala status` 查看受阻原因，並依 `thala doctor` 顯示的 claim 和 job 檢查該次的 `stderr.log`。
+排除原因後，owner 可用 `thala submit --revise-authorization` 提交新版授權，讓 Core 再派工。連續失敗次數只計本版授權生效後的結果，無須提高 `retry_limit`。
 
 ### 測試
 

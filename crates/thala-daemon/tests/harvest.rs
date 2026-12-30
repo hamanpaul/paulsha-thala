@@ -28,8 +28,9 @@ fn pin_baseline(
 }
 
 #[test]
-fn m7_baseline_rejected_by_core_blocks_review_and_gate_even_without_terminal() {
+fn m7_baseline_rejected_by_core_never_charges_review_or_gate_even_without_terminal() {
     use thala_domain::job::{FailureClass, JobOutcome};
+    use thala_domain::next_step::{derive_next_step, Derivation, NextAction};
     for gate in [false, true] {
         let fixture = if gate {
             common::harvest::CoreHarvestFixture::measured_gate(
@@ -37,7 +38,7 @@ fn m7_baseline_rejected_by_core_blocks_review_and_gate_even_without_terminal() {
                 thala_domain::agent::GateRunnerKind::WorktreeExec,
             )
         } else {
-            common::harvest::CoreHarvestFixture::reviewer("m7-tampered-review")
+            common::harvest::CoreHarvestFixture::reviewer_for_core_confirm4("m7-tampered-review")
         };
         let path = pin_baseline(&fixture, &[]);
         if gate {
@@ -77,14 +78,30 @@ fn m7_baseline_rejected_by_core_blocks_review_and_gate_even_without_terminal() {
             JobOutcome::Failed(FailureClass::ExecutorConfig)
         );
         assert!(fixture.evidence().is_none());
-        assert_eq!(
-            thala_store::facts::load_jobs(&fixture.connection, &fixture.job.claim)
-                .unwrap()
-                .iter()
-                .filter(|job| job.stage == fixture.job.stage)
-                .count(),
-            1
-        );
+        let facts =
+            thala_store::facts::load_claim_facts(&fixture.connection, &fixture.job.claim).unwrap();
+        let Derivation::Continue(step) = derive_next_step(
+            &facts,
+            &thala_git::cli::GitCli::open(&fixture.runtime.repo_dir).unwrap(),
+            &thala_domain::ports::DeterministicFallback,
+        ) else {
+            panic!("量測失敗不能讓 claim 結案");
+        };
+        assert!(!step
+            .trace
+            .reconciled
+            .retry_counts
+            .contains_key(&fixture.job.stage));
+        // reviewer 的驗收標準未滿足。停止 Core 時可能已預留，也可能等下一輪派工。
+        if !gate {
+            assert!(
+                facts.jobs.iter().any(|job| job.stage == fixture.job.stage && job.r#ref.attempt == 2)
+                    || step.actions().iter().any(|action| matches!(
+                        action, NextAction::ReadyJob(ready) if ready.stage == fixture.job.stage && ready.attempt == 2
+                    )),
+                "{:?}", step.actions()
+            );
+        }
     }
 }
 

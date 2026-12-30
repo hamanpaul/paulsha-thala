@@ -2073,28 +2073,43 @@ fn m7_baseline_second_failure_waits_until_authorization_revision() {
         action, NextAction::ReadyJob(ready) if ready.stage == stage
     )));
     let view = thala_domain::projection::derived_view_for(step, &facts, &facts.workflow, 0);
-    let text = view.rendered.actions.join(" ");
+    let text = view
+        .rendered
+        .actions
+        .iter()
+        .find(|label| label.contains("BuildId"))
+        .unwrap();
     for term in ["baseline.json", "BuildId", "連續", "revise-authorization"] {
         assert!(text.contains(term), "{text}");
     }
+    assert!(!view
+        .rendered
+        .actions
+        .iter()
+        .any(|label| label.contains("請主 agent 處理阻塞")));
     assert!(!view
         .questions
         .iter()
         .any(|q| matches!(q, Question::ResolveBlocked(_))));
 
     // 授權內容與 retry_limit 都不變。新版生效後只計算新的結果。
-    let mut revised = facts.authorization.clone();
-    revised.version += 1;
-    facts.authorization_latest_version = revised.version;
-    facts.latest_authorization = Some(revised);
-    facts.authorization_latest_seq =
-        Some(Seq(facts.pending_results.last().unwrap().result_seq.0 + 1));
-    let derivation = thala_domain::next_step::derive_next_step(
-        &facts,
-        &facts_git_for_test(&facts),
-        &DeterministicFallback,
-    );
-    assert_gate_reissued(continue_step(&derivation), 3);
+    let second = facts.pending_results.last().unwrap().result_seq;
+    for (mut facts, attempt) in [(facts, 3), (gate_measurements(&[false, false, false]), 4)] {
+        let mut revised = facts.authorization.clone();
+        revised.version += 1;
+        facts.authorization_latest_version = revised.version;
+        facts.latest_authorization = Some(revised);
+        facts.authorization_latest_seq = Some(Seq(second.0 + 1));
+        if attempt == 4 {
+            facts.pending_results.last_mut().unwrap().result_seq = Seq(second.0 + 2);
+        }
+        let derivation = thala_domain::next_step::derive_next_step(
+            &facts,
+            &facts_git_for_test(&facts),
+            &DeterministicFallback,
+        );
+        assert_gate_reissued(continue_step(&derivation), attempt);
+    }
 }
 
 #[test]

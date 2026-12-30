@@ -411,7 +411,7 @@ impl JobResult {
     }
 }
 
-/// 只有量測失敗而無實測值時才停止重試。實際測得別的 build、其他綁定不符，
+/// 只有量測失敗而無實測值時才另計連續次數。實際測得別的 build、其他綁定不符，
 /// 或沒有量測失敗事實的缺值，仍走原來的契約違規處理。
 pub(crate) fn history_only_failure(
     result: &JobResult,

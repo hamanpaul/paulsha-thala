@@ -402,7 +402,7 @@ fn harvest_job_with_throttle_fence(
         comparable_workspace_worktrees(terminal);
     }
     // gate runner 讀不到 baseline 時可能尚未寫出 terminal。Core 仍須自己核對，
-    // 不能把相同輸入再送一次，也不能採信 wrapper 單方面聲稱的 BuildId。
+    // 不採信 wrapper 單方面聲稱的 BuildId，重派時會建立新的 worktree 與 baseline。
     let baseline_failed = invalidate_unverified_baseline(terminal.as_mut(), &launch, &runtime_dir);
 
     let cancel = load_cancel_intent(connection, &job.r#ref)?;

@@ -284,7 +284,7 @@ pub fn decision_for_answer(
                 AnswerRecord::Approve,
             ) => Err(AnswerError::AnswerNotApplicable),
             (Q::ResolveBlocked(reason), AnswerRecord::Approve)
-                if crate::next_step::is_conflict_builder_unchanged_block(reason) =>
+                if crate::next_step::authorization_revision_block(reason).is_some() =>
             {
                 Err(AnswerError::AnswerNotApplicable)
             }

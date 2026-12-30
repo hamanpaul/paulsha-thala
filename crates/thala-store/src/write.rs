@@ -2670,7 +2670,7 @@ fn insert_gate_in_repo(
         if repo.is_none()
             && tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM gates WHERE gate_id GLOB '/*')
-                 OR EXISTS(SELECT DISTINCT repo FROM claims LIMIT 1 OFFSET 1)",
+                 OR (SELECT count(DISTINCT repo) > 1 FROM claims)",
                 [],
                 |row| row.get::<_, bool>(0),
             )?

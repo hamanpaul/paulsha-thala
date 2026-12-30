@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use thala_domain::authorization::Authorization;
 use thala_domain::budget::Units;
 use thala_domain::digest::Digest;
@@ -87,10 +87,8 @@ pub(super) fn expand(
     config: &DaemonConfig,
     config_path: &Path,
     input: Value,
-) -> Result<SubmitRecord, CliError> {
-    if config.deployment != crate::config::DeploymentKind::Local
-        || !config.same_uid_execution_enabled
-    {
+) -> Result<(SubmitRecord, PathBuf), CliError> {
+    if !crate::gates::supports_sync(config) {
         return Err(CliError::Rejected("授權範本只支援同 UID 直接部署"));
     }
     let id = input["repo"]
@@ -106,7 +104,12 @@ pub(super) fn expand(
         .with_file_name("submit-templates")
         .join(format!("{id}.json"));
     let template = read_template(&path, id)?;
-    template.fill(input, entry.and_then(|r| r.target_branch.as_deref()))
+    let record = template
+        .fill(input, entry.and_then(|r| r.target_branch.as_deref()))
+        .map_err(|e| {
+            CliError::ConfigRejected(format!("套用 {} 時，{}", path.display(), e.message()))
+        })?;
+    Ok((record, path))
 }
 
 impl Template {
@@ -122,9 +125,12 @@ impl Template {
             .as_str()
             .ok_or(CliError::Input("claim 格式錯誤"))?
             .to_owned();
-        fields
+        let target = fields
             .entry("target_branch")
             .or_insert(json!(self.target_branch.as_deref().or(branch)));
+        if !target.as_str().is_some_and(|s| !s.trim().is_empty()) {
+            return Err(CliError::Input("請在送件、範本或登記中指定 target_branch"));
+        }
         fields.entry("workflow").or_insert(json!(self.workflow));
         fields.entry("budget").or_insert(json!({
             "id":format!("budget-{claim}"), "scope":"claim", "owner":{"claim":claim}, "limit":self.budget_limit
@@ -176,15 +182,14 @@ impl Template {
         }));
         let record: SubmitRecord = serde_json::from_value(input)
             .map_err(|e| CliError::ConfigRejected(format!("展開後的送件格式錯誤，{e}")))?;
-        if record.target_branch.trim().is_empty()
-            || record.spec.goal.trim().is_empty()
+        if record.spec.goal.trim().is_empty()
             || record
                 .spec
                 .acceptance_criteria
                 .iter()
                 .any(|ac| ac.statement.trim().is_empty())
         {
-            return Err(CliError::Input("目標分支、目標和驗收標準內容不可空白"));
+            return Err(CliError::Input("目標和驗收標準內容不可空白"));
         }
         Ok(record)
     }

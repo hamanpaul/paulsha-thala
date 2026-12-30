@@ -883,7 +883,7 @@ pub(crate) fn smoke_submit_record(
 fn submit(
     config: &DaemonConfig,
     file: Option<PathBuf>,
-    template: Option<&Path>,
+    template_config: Option<&Path>,
     dry_run: bool,
     revise_spec_claim: Option<String>,
     revise_authorization_claim: Option<String>,
@@ -911,16 +911,27 @@ fn submit(
         (None, None) => {}
     }
     let input = read_json_file(&file)?;
-    let record: SubmitRecord = match template {
+    let (record, template): (SubmitRecord, Option<PathBuf>) = match template_config {
         #[cfg(target_os = "linux")]
-        Some(path) => submit_template::expand(config, path, input)?,
+        Some(path) => {
+            let (record, source) = submit_template::expand(config, path, input)?;
+            (record, Some(source))
+        }
         #[cfg(not(target_os = "linux"))]
         Some(_) => return Err(CliError::Rejected("授權範本只支援 Linux 同 UID 直接部署")),
-        None => {
-            serde_json::from_value(input).map_err(|_| CliError::Input("SubmitRecord 格式錯誤"))?
-        }
+        None => (
+            serde_json::from_value(input).map_err(|_| CliError::Input("SubmitRecord 格式錯誤"))?,
+            None,
+        ),
     };
     if !config.accepts_target(&record.repo, &record.target_branch) {
+        if let Some(path) = &template {
+            return Err(CliError::ConfigRejected(format!(
+                "套用 {} 後，repo {} 的 target_branch 與登記不符",
+                path.display(),
+                record.repo
+            )));
+        }
         if !config.repos.is_empty() {
             return Err(CliError::Input("claim 的 repo 或目標分支未登記"));
         }

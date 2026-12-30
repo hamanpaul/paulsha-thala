@@ -118,9 +118,20 @@ impl Site {
     fn preview(&self, input: &Value) -> Value {
         let output = self.invoke(input, &["--dry-run", "--from-template"]);
         assert!(output.status.success(), "{output:?}");
-        let record: SubmitRecord = serde_json::from_slice(&output.stdout).unwrap();
+        let preview: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let _: SubmitRecord = serde_json::from_value(preview.clone()).unwrap();
         assert!(!Path::new(&self.config.paths.state_db).exists());
-        serde_json::to_value(record).unwrap()
+        preview
+    }
+
+    fn refused(&self, input: &Value) -> String {
+        let output = self.invoke(input, &["--from-template", "--dry-run"]);
+        assert!(
+            !output.status.success() && output.stdout.is_empty(),
+            "{output:?}"
+        );
+        assert!(!Path::new(&self.config.paths.state_db).exists());
+        String::from_utf8(output.stderr).unwrap()
     }
 }
 
@@ -184,9 +195,11 @@ fn explicit_sections_replace_instead_of_inheriting_authority() {
     auth["allowed_agent_models"] = json!([{"harness":"codex","model":"gpt-6-luna"}]);
     input["authorization"] = auth.clone();
     let result = site.preview(&input);
-    for key in ["issue", "target_branch", "budget", "claim", "authorization"] {
+    for key in ["issue", "target_branch", "budget", "claim"] {
         assert_eq!(result[key], input[key], "{key}");
     }
+    auth["same_uid_opt_in"] = json!(false);
+    assert_eq!(result["authorization"], auth);
     assert_eq!(result["spec"]["constraints"], json!([]));
     assert_eq!(
         result["spec"]["jev_fields"]["agent_model_context"],
@@ -198,11 +211,86 @@ fn explicit_sections_replace_instead_of_inheriting_authority() {
     );
     for invalid in [json!({"retry_limit":1}), Value::Null] {
         input["authorization"] = invalid;
-        assert!(!site
-            .invoke(&input, &["--from-template", "--dry-run"])
-            .status
-            .success());
+        site.refused(&input);
     }
+}
+
+#[test]
+fn named_legacy_repo_requires_a_branch_and_cannot_enable_same_uid_or_relax_limits() {
+    use thala_daemon::config::DeploymentKind;
+    use thala_domain::measurement::effective_concurrency_limit;
+    use thala_domain::resource::ConcurrencyLimitRecord;
+
+    let mut site = Site::new();
+    site.config.repo_dir = site.config.repos[0].repo_dir.clone();
+    site.config.repos.clear();
+    site.config.concurrency_limits = Some(ConcurrencyLimitRecord {
+        global: 2,
+        default_per_subscription: 1,
+        per_subscription: Default::default(),
+        per_provider: Default::default(),
+    });
+    let input = request("alpha");
+    let mut defaults = template("alpha");
+    site.put("alpha", &defaults);
+    assert!(site.refused(&input).contains("已登記"));
+    site.config.repo_id = "alpha".into();
+    let reason = site.refused(&input);
+    assert!(
+        reason.contains("alpha.json") && reason.contains("target_branch"),
+        "{reason}"
+    );
+    defaults["target_branch"] = json!("main");
+    site.put("alpha", &defaults);
+    let record: SubmitRecord = serde_json::from_value(site.preview(&input)).unwrap();
+    assert_eq!(record.authorization.max_concurrent_jobs_global, 8);
+    assert_eq!(
+        effective_concurrency_limit(
+            &[&record.authorization],
+            site.config.concurrency_limits.as_ref(),
+            None,
+            None
+        )
+        .0,
+        2
+    );
+    site.config.same_uid_execution_enabled = false;
+    assert!(site.refused(&input).contains("同 UID"));
+    site.config.same_uid_execution_enabled = true;
+    site.config.deployment = DeploymentKind::Container;
+    site.refused(&input);
+}
+
+#[test]
+fn unsafe_defaults_cannot_be_hidden_by_an_explicit_authorization() {
+    let site = Site::new();
+    let mut input = request("alpha");
+    input["authorization"] = template("alpha")["authorization"].take();
+    for (key, value) in [
+        ("measurement_freeze", json!("0".repeat(64))),
+        (
+            "expiry",
+            json!({"expires_at_unix":123, "restore":"with_parent"}),
+        ),
+        ("version", json!(2)),
+    ] {
+        let mut invalid = template("alpha");
+        invalid["authorization"][key] = value;
+        site.put("alpha", &invalid);
+        let reason = site.refused(&input);
+        assert!(
+            reason.contains("alpha.json") && reason.contains("authorization"),
+            "{reason}"
+        );
+    }
+    let mut invalid = template("alpha");
+    invalid["target_branch"] = json!("wrong-branch");
+    site.put("alpha", &invalid);
+    let reason = site.refused(&input);
+    assert!(
+        reason.contains("alpha.json") && reason.contains("target_branch"),
+        "{reason}"
+    );
 }
 
 #[test]
@@ -211,15 +299,8 @@ fn unavailable_mismatched_or_unsafe_template_fails_only_its_own_repo() {
     let site = Site::new();
     site.put("team/beta", &template("team/beta"));
     let denied = || {
-        let output = site.invoke(&request("alpha"), &["--from-template", "--dry-run"]);
-        assert!(
-            !output.status.success() && output.stdout.is_empty(),
-            "{output:?}"
-        );
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains("alpha.json"),
-            "{output:?}"
-        );
+        let reason = site.refused(&request("alpha"));
+        assert!(reason.contains("alpha.json"), "{reason}");
         assert_eq!(site.preview(&request("team/beta"))["repo"], "team/beta");
     };
     denied();
@@ -234,6 +315,11 @@ fn unavailable_mismatched_or_unsafe_template_fails_only_its_own_repo() {
     site.put("alpha", &template("alpha"));
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
     denied();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let linked = path.with_extension("link");
+    fs::hard_link(&path, &linked).unwrap();
+    denied();
+    fs::remove_file(&linked).unwrap();
     let redirected = path.with_extension("outside");
     fs::rename(&path, &redirected).unwrap();
     fs::set_permissions(&redirected, fs::Permissions::from_mode(0o600)).unwrap();
@@ -243,12 +329,12 @@ fn unavailable_mismatched_or_unsafe_template_fails_only_its_own_repo() {
     fs::rename(&redirected, &path).unwrap();
     let parent = path.parent().unwrap().join("team");
     let saved = parent.with_file_name("other");
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(site.refused(&request("team/beta")).contains("0700"));
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
     fs::rename(&parent, &saved).unwrap();
     symlink(&saved, &parent).unwrap();
-    assert!(!site
-        .invoke(&request("team/beta"), &["--from-template", "--dry-run"])
-        .status
-        .success());
+    site.refused(&request("team/beta"));
     assert_eq!(site.preview(&request("alpha"))["repo"], "alpha");
 }
 
@@ -268,10 +354,7 @@ fn strict_submission_revisions_and_workflow_bindings_cannot_fall_back_to_default
         assert_eq!(site.invoke(&input, args).status.code(), Some(2), "{args:?}");
     }
     for repo in ["", "../alpha", "ALPHA", "other", "team/../alpha"] {
-        assert!(!site
-            .invoke(&request(repo), &["--from-template", "--dry-run"])
-            .status
-            .success());
+        site.refused(&request(repo));
     }
     let mut wrong_branch = input.clone();
     wrong_branch["target_branch"] = json!("forbidden");
@@ -283,13 +366,7 @@ fn strict_submission_revisions_and_workflow_bindings_cannot_fall_back_to_default
     let mut unknown = input.clone();
     unknown["spec"]["acceptance_criteria"][1]["id"] = json!("AC-3");
     for invalid in [wrong_branch, missing, unknown] {
-        assert!(
-            !site
-                .invoke(&invalid, &["--from-template", "--dry-run"])
-                .status
-                .success(),
-            "{invalid}"
-        );
+        site.refused(&invalid);
     }
 }
 

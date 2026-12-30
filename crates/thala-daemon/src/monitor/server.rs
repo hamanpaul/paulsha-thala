@@ -2348,7 +2348,7 @@ mod tests {
         };
         assert_eq!(
             queued.claims[0].pauses[0].state,
-            thala_domain::projection::PauseState::Queued
+            thala_domain::projection::PauseStateKind::Queued
         );
         assert_eq!(queued.claims[0].rendered.actions, view.rendered.actions);
         pauses::apply_queued(&db).unwrap();

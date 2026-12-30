@@ -4,7 +4,7 @@ use super::{
 };
 use std::time::{Duration, Instant};
 use thala_domain::ids::Seq;
-use thala_domain::projection::{PauseAction, PauseKey, PauseRecord, PauseState};
+use thala_domain::projection::{PauseKey, PauseRecord, PauseRequestKind, PauseStateKind};
 use thala_store::write::pauses::{self, PauseReceipt};
 
 #[derive(Debug, clap::Args)]
@@ -84,16 +84,16 @@ fn label(key: &PauseKey) -> String {
 
 pub(super) fn state(p: &PauseRecord) -> &'static str {
     match p.state {
-        PauseState::Queued => "排隊中",
-        PauseState::Waiting => "等待目前步驟完成",
-        PauseState::Paused => "已暫停",
+        PauseStateKind::Queued => "排隊中",
+        PauseStateKind::Waiting => "等待目前步驟完成",
+        PauseStateKind::Paused => "已暫停",
     }
 }
 
 pub(super) fn metadata(p: &PauseRecord) -> String {
     let action = match p.action {
-        PauseAction::Pause => "暫停",
-        PauseAction::Resume => "恢復",
+        PauseRequestKind::Pause => "暫停",
+        PauseRequestKind::Resume => "恢復",
     };
     let mut line = format!(
         "{action} {} opened_seq={} opened_by={} opened_unix={}",
@@ -183,7 +183,7 @@ pub(super) fn report(
         .ok_or(CliError::Store)?;
     let start = Instant::now();
     let timeout = Duration::from_secs(args.timeout.unwrap_or(120));
-    while current.state != PauseState::Paused {
+    while current.state != PauseStateKind::Paused {
         let left = timeout.saturating_sub(start.elapsed());
         if left.is_zero() {
             return Err(CliError::PauseTimeout(format!(

@@ -5312,7 +5312,7 @@ mod tests {
     #[test]
     fn queued_pause_follows_recovery_of_a_merge_before_and_after_branch_update() {
         use thala_domain::git_operation::{GitOperationResult, OutcomeUnknown};
-        use thala_domain::projection::{PauseKey, PauseState};
+        use thala_domain::projection::{PauseKey, PauseStateKind};
         use thala_store::write::{pauses, record_merge_intent};
         for update in [false, true] {
             let (mut fixture, db, facts, op) = m4_pending_merge();
@@ -5322,7 +5322,7 @@ mod tests {
             let result = fixture.cli.execute_merge_with_intent(&op, None, |intent| {
                 record_merge_intent(&db, intent).unwrap();
                 let request = pauses::pause(&db, &scope, "cli", "等待合併").unwrap();
-                assert_eq!(request.active[0].state, PauseState::Queued);
+                assert_eq!(request.active[0].state, PauseStateKind::Queued);
                 assert_eq!(
                     request.active[0].pending.git_operations,
                     std::slice::from_ref(&op.id)
@@ -5349,7 +5349,7 @@ mod tests {
             )
             .unwrap();
             let requests = pauses::active(&db, None).unwrap();
-            assert_eq!(requests[0].state, PauseState::Paused);
+            assert_eq!(requests[0].state, PauseStateKind::Paused);
             let fresh = thala_store::facts::load_claim_facts(&db, &facts.claim.id).unwrap();
             let merged = fresh.git_operations.iter().find(|g| g.id == op.id).unwrap();
             let Some(GitOperationResult::Succeeded { completed_seq, .. }) = &merged.result else {

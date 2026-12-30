@@ -30,7 +30,7 @@ pub enum PauseKey {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum PauseState {
+pub enum PauseStateKind {
     Queued,
     Waiting,
     Paused,
@@ -38,7 +38,7 @@ pub enum PauseState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum PauseAction {
+pub enum PauseRequestKind {
     Pause,
     Resume,
 }
@@ -60,8 +60,8 @@ impl PausePendingRecord {
 #[serde(deny_unknown_fields)]
 pub struct PauseRecord {
     pub scope: PauseKey,
-    pub action: PauseAction,
-    pub state: PauseState,
+    pub action: PauseRequestKind,
+    pub state: PauseStateKind,
     pub opened_seq: Seq,
     pub opened_unix: u64,
     pub opened_by: String,

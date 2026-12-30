@@ -62,7 +62,7 @@ use common::m3::{dispatch_record, seeded_m3};
 use thala_domain::ids::{ClaimId, Seq};
 use thala_domain::job::JobIsolation;
 use thala_domain::merge_queue::MergeQueueEvent;
-use thala_domain::projection::{PauseAction, PauseKey, PauseState};
+use thala_domain::projection::{PauseKey, PauseRequestKind, PauseStateKind};
 use thala_store::merge_queue;
 use thala_store::write::{self, pauses::*, DispatchOutcome};
 
@@ -83,7 +83,7 @@ fn overlapping_pauses_are_idempotent_and_cannot_resume_a_newer_pause() {
     .is_err());
     let first = pause(&db, &claim, "cli", "最初原因").unwrap();
     assert!(first.changed);
-    assert_eq!(first.active[0].state, PauseState::Queued);
+    assert_eq!(first.active[0].state, PauseStateKind::Queued);
     assert!(!is_paused(&db, &f.claim.id).unwrap());
     let seq = first.active[0].opened_seq;
     let changes = || {
@@ -100,12 +100,12 @@ fn overlapping_pauses_are_idempotent_and_cannot_resume_a_newer_pause() {
     assert!(active(&db, None)
         .unwrap()
         .iter()
-        .all(|p| p.state == PauseState::Paused));
+        .all(|p| p.state == PauseStateKind::Paused));
     let still = resume(&db, &claim, "cli", None).unwrap();
     assert!(still.changed);
     assert_eq!(still.active.len(), 3);
-    assert_eq!(still.active[2].action, PauseAction::Resume);
-    assert_eq!(still.active[2].state, PauseState::Queued);
+    assert_eq!(still.active[2].action, PauseRequestKind::Resume);
+    assert_eq!(still.active[2].state, PauseStateKind::Queued);
     let writes = changes();
     assert!(!resume(&db, &claim, "cli", Some(seq)).unwrap().changed);
     assert_eq!(writes, changes());
@@ -207,7 +207,7 @@ fn launch_committed_first_remains_reserved_until_confirmed_not_started() {
         std::slice::from_ref(reference)
     );
     apply_queued(&db).unwrap();
-    assert_eq!(active(&db, None).unwrap()[0].state, PauseState::Waiting);
+    assert_eq!(active(&db, None).unwrap()[0].state, PauseStateKind::Waiting);
     let running = facts::load_claim_facts(&db, &f.claim.id).unwrap();
     assert_eq!(running.resources.subscription_reservations.len(), 1);
     assert!(running.resources.subscription_reservations[0]

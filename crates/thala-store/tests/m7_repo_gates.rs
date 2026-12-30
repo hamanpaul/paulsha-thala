@@ -193,6 +193,53 @@ fn same_gate_revision_is_independent_across_repos_and_restart() {
 }
 
 #[test]
+fn plan_adoption_checks_the_claim_authorization_and_its_repo_gate_together() {
+    let db = open_in_memory().unwrap();
+    let alpha = add_claim(&db, "alpha", "team");
+    let beta = add_claim(&db, "beta", "team/app");
+    let template = ClaimFactsBuilder::new("template").build();
+    for (facts, seq) in [(&alpha, 101), (&beta, 111)] {
+        for (i, gate) in template.gates.iter().enumerate() {
+            let row = record(
+                gate.clone(),
+                facts.merge_queue.current_tip.as_ref(),
+                seq + i as u64,
+            );
+            write::insert_repo_gate(&db, &facts.claim.repo, &row).unwrap();
+        }
+    }
+    // 只有 alpha 的授權升版，兩個 repo 則有同名同版、來源不同的 gate。
+    let mut revised = alpha.authorization.clone();
+    revised.version += 1;
+    write::insert_authorization(&db, &alpha.claim.id, &revised).unwrap();
+    let alpha = load_claim_facts(&db, &alpha.claim.id).unwrap();
+    assert_ne!(
+        alpha.authorization_latest_version,
+        beta.authorization_latest_version
+    );
+    for (facts, other) in [(&alpha, &beta), (&beta, &alpha)] {
+        let decision = DecisionId::from(format!("adopt-{}", facts.claim.id));
+        let adopt = |version, source: &CommitId| {
+            write::adopt_plan_with_review(
+                &db,
+                facts.plan.as_ref().unwrap(),
+                &decision,
+                None,
+                version,
+                &|commit| commit == source,
+            )
+        };
+        let version = facts.authorization_latest_version;
+        let tip = &facts.merge_queue.current_tip;
+        assert!(matches!(adopt(other.authorization_latest_version, tip),
+            Err(StoreError::InvalidData(reason)) if reason.contains("授權已變更")));
+        assert!(matches!(adopt(version, &other.merge_queue.current_tip),
+            Err(StoreError::InvalidData(reason)) if reason.contains("GateSourceNotOnTarget")));
+        adopt(version, tip).unwrap();
+    }
+}
+
+#[test]
 fn evidence_cannot_borrow_a_foreign_gate_or_its_surface_contract() {
     use thala_domain::candidate::Surface;
     let db = open_in_memory().unwrap();

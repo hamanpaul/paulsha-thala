@@ -3135,7 +3135,11 @@ pub(crate) fn check_definitions(
                             .iter()
                             .find(|evidence| &evidence.id == evidence_id)
                     });
-                if validate_plan_review(plan, &facts.authorization, plan_review).is_err() {
+                let authorization = facts
+                    .plan_adoption_authorization
+                    .as_ref()
+                    .unwrap_or_else(|| crate::child_claim::effective_authorization(facts));
+                if validate_plan_review(plan, authorization, plan_review).is_err() {
                     problems.push(DefinitionProblem::PlanInvalid);
                 }
             } else if plan

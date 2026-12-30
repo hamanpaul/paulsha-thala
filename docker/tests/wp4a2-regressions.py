@@ -61,6 +61,7 @@ class DriverTests(unittest.TestCase):
                 result = subprocess.run(['bash', '-ec', program], text=True, capture_output=True, timeout=2)
                 self.assertEqual(result.stdout.strip(), '', 'non-Ready derivation accepted')
 
+    @unittest.skipUnless('WP8_FAKE_HARNESS' in os.environ, '需要 cargo 建置的 WP8_FAKE_HARNESS')
     def test_wp4b_smoke_shims_deliver_scenario_and_preserve_argv(self):
         import importlib.util
         import shutil

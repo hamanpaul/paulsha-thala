@@ -1607,11 +1607,10 @@ fn adopt_planner_plan(
     if thala_domain::next_step::plan_review::sizing_blocks_adoption(facts, &plan) {
         return Ok(false);
     }
-    let auth = facts
-        .latest_authorization
-        .as_ref()
-        .unwrap_or(&facts.authorization);
-    if !(plan.planning_risk.is_high() && auth.require_plan_review_on_risk) {
+    let auth = thala_domain::child_claim::effective_authorization(facts);
+    // 重播高風險 plan 時核對已綁定的 decision，避免重新挑選 evidence。
+    let replay = facts.plan_adoption_authorization.is_some() && facts.plan.as_ref() == Some(&plan);
+    if !(replay || plan.planning_risk.is_high() && auth.require_plan_review_on_risk) {
         let adopted: Option<Option<String>> = connection
             .query_row(
                 "SELECT adopted_decision_id FROM plans WHERE plan_id = ?1 AND revision = ?2",
@@ -1625,7 +1624,7 @@ fn adopt_planner_plan(
     adopt_reviewed_planner_plan(connection, facts, plan, git)
 }
 
-// Keep the d138f8d adoption body verbatim for every plan that does not require review.
+// 免審仍先提交 decision，採納交易再核對收取時的授權版本。
 fn adopt_planner_plan_without_review(
     connection: &Connection,
     facts: &thala_domain::facts::ClaimFacts,
@@ -1685,7 +1684,7 @@ fn adopt_planner_plan_without_review(
         kind: DecisionKind::PlanAdopted {
             plan: plan_id.clone(),
             revision,
-            plan_review: review,
+            plan_review: review.clone(),
         },
         seq: Seq(next_seq),
     };
@@ -1729,9 +1728,14 @@ fn adopt_planner_plan_without_review(
         Some(_) => Err(thala_store::connection::StoreError::InvalidData(
             "planner plan revision 已由另一個 decision 採納".into(),
         )),
-        None => {
-            thala_store::write::adopt_plan(connection, &plan_id, revision, &decision.id, &on_target)
-        }
+        None => thala_store::write::adopt_plan_with_review(
+            connection,
+            &plan,
+            &decision.id,
+            review.as_ref(),
+            facts.authorization_latest_version,
+            &on_target,
+        ),
     }
 }
 
@@ -1788,10 +1792,7 @@ fn adopt_reviewed_planner_plan(
     } else {
         let review = thala_domain::next_step::plan_review::latest_review(facts, &plan)
             .filter(|e| matches!(e.verdict, EvidenceVerdict::Pass));
-        let auth = facts
-            .latest_authorization
-            .as_ref()
-            .unwrap_or(&facts.authorization);
+        let auth = thala_domain::child_claim::effective_authorization(facts);
         if thala_domain::plan::validate_plan_review(&plan, auth, review).is_err() {
             return Ok(false); // Saved, awaiting a separate review; not an adoption error.
         }
@@ -1805,11 +1806,21 @@ fn adopt_reviewed_planner_plan(
             commit,
         )
     };
+    // 免審 decision 提交後才收緊授權時，保留舊紀錄，另以固定 id 綁定審查。
+    let id = if review.is_some() && facts.decisions.iter().any(|d| {
+        d.id == id && d.claim.as_ref() == Some(&plan.claim) &&
+        matches!(&d.kind, DecisionKind::PlanAdopted { plan: p, revision, plan_review: None } if p == &plan.id && *revision == plan.revision)
+    }) {
+        DecisionId::from(format!("{id}-review"))
+    } else {
+        id
+    };
     thala_store::write::adopt_plan_with_review(
         connection,
         &plan,
         &id,
         review.as_ref(),
+        facts.authorization_latest_version,
         &on_target,
     )?;
     Ok(adopted.is_none())

@@ -1653,3 +1653,87 @@ fn d7_revised_child_reference_uses_existing_child_flow() {
     assert_eq!(counts(&connection), (1, 1));
     d7_assert_child_flow(&mut repo, &connection, &facts, &config, false);
 }
+
+#[test]
+fn m7_plan_adoption_uses_latest_review_requirement() {
+    for required in [false, true] {
+        let (mut repo, connection, facts, plan, config) = fixture_with(true, |facts| {
+            facts.authorization.require_plan_review_on_risk = !required;
+        });
+        let mut latest = facts.authorization.clone();
+        latest.version += 1;
+        latest.require_plan_review_on_risk = required;
+        thala_store::write::insert_authorization(&connection, &facts.claim.id, &latest).unwrap();
+        tick(&mut repo, &connection, &facts, &config);
+        if required {
+            assert_eq!(counts(&connection), (0, 0));
+            assert!(collect_review(&connection, &facts, &plan, "pass").accepted);
+            tick(&mut repo, &connection, &facts, &config);
+        }
+        assert_eq!(counts(&connection), (1, 1));
+        let loaded = thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+        assert_eq!(loaded.plan, Some(plan));
+        assert_eq!(
+            loaded.jobs.iter().any(|j| j.persona == Persona::Reviewer),
+            required
+        );
+        assert!(loaded.jobs.iter().any(|j| j.persona == Persona::Builder));
+        latest.version += 1;
+        latest.require_plan_review_on_risk = !required;
+        thala_store::write::insert_authorization(&connection, &facts.claim.id, &latest).unwrap();
+        tick(&mut repo, &connection, &facts, &config);
+        let replay = thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+        assert_eq!(counts(&connection), (1, 1));
+        assert_eq!(replay.jobs, loaded.jobs);
+    }
+}
+
+#[test]
+fn m7_plan_adoption_rechecks_tightened_authorization_after_decision() {
+    let (mut repo, connection, facts, plan, config) = fixture_with(true, |facts| {
+        facts.authorization.require_plan_review_on_risk = false;
+    });
+    // 模擬免審 decision 已提交，採納交易尚未完成時授權收緊。
+    connection.execute_batch("CREATE TEMP TRIGGER interrupt_adoption BEFORE UPDATE OF adopted_decision_id ON plans BEGIN SELECT RAISE(ABORT, '中斷採納'); END;").unwrap();
+    assert!(
+        crate::harvest::resume_planner_adoptions(&connection, &repo.cli, &facts.claim.id).is_err()
+    );
+    assert_eq!(counts(&connection), (0, 1));
+    connection
+        .execute_batch("DROP TRIGGER interrupt_adoption")
+        .unwrap();
+    let saved = thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+    let decision = saved
+        .decisions
+        .iter()
+        .find(|d| d.id.as_ref().starts_with("core-plan-"))
+        .unwrap();
+    let mut latest = facts.authorization.clone();
+    latest.version += 1;
+    latest.require_plan_review_on_risk = true;
+    thala_store::write::insert_authorization(&connection, &facts.claim.id, &latest).unwrap();
+    let stale = thala_store::write::adopt_plan_with_review(
+        &connection,
+        &plan,
+        &decision.id,
+        None,
+        facts.authorization.version,
+        &|_| true,
+    )
+    .unwrap_err();
+    assert!(stale.to_string().contains("授權已變更"));
+    let error =
+        thala_store::write::adopt_plan(&connection, &plan.id, plan.revision, &decision.id, &|_| {
+            true
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains("PlanReviewMissing"));
+    tick(&mut repo, &connection, &facts, &config);
+    assert_eq!(counts(&connection), (0, 1));
+    let pass = collect_review(&connection, &facts, &plan, "pass");
+    tick(&mut repo, &connection, &facts, &config);
+    let loaded = thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+    assert_eq!(loaded.plan, Some(plan));
+    assert!(loaded.decisions.iter().any(|d| matches!(&d.kind, thala_domain::decision::DecisionKind::PlanAdopted { plan_review: Some(id), .. } if id == &pass.id)));
+    assert!(loaded.jobs.iter().any(|j| j.persona == Persona::Builder));
+}

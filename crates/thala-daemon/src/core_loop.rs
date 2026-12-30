@@ -1786,14 +1786,14 @@ impl<'a> ConflictPreviewHistory<'a> {
                         }) {
                             return None;
                         }
-                        history.query(git.form_ship_candidate_preview_with_conflicts(
+                        history.query(git.conflict_preview_matches(
                             &source,
                             &ship.expected_target.commit,
+                            &ship.result_tree,
+                            ship.conflict.as_ref(),
                         ))
                     })
-                    .is_some_and(|(tree, conflict)| {
-                        tree == ship.result_tree && conflict == ship.conflict
-                    });
+                    .unwrap_or(false);
                 (!valid).then(|| ship.result_tree.clone())
             })
             .collect();
@@ -2017,8 +2017,13 @@ impl thala_domain::ports::GitHistoryPort for ConflictPreviewHistory<'_> {
                 "conflict preview reconstruction did not match persisted facts for tree {auto_merge}"
             ));
         }
-        thala_domain::ports::GitHistoryPort::resolution_diff_checked(self.git, auto_merge, resolved)
-            .inspect_err(|error| self.record_error(GitCliError::History(error.clone())))
+        self.git
+            .resolution_diff_query(auto_merge, resolved)
+            .map_err(|error| {
+                let message = error.to_string();
+                self.record_error(error);
+                message
+            })?
     }
 
     fn changed_paths(
@@ -2026,7 +2031,8 @@ impl thala_domain::ports::GitHistoryPort for ConflictPreviewHistory<'_> {
         base: &thala_domain::ids::CommitId,
         commit: &thala_domain::ids::CommitId,
     ) -> Option<std::collections::BTreeSet<String>> {
-        self.query(self.git.touched_paths(commit, base))
+        self.query(self.git.changed_paths_checked(base, commit))
+            .flatten()
     }
 
     fn reachable(&self, commit: &thala_domain::ids::CommitId) -> Option<bool> {

@@ -61,7 +61,20 @@ fn checked_history_distinguishes_missing_commits_and_branches() {
             .unwrap(),
         None
     );
+    let tree = fixture.cli.tree_id_of(&base).unwrap();
+    assert!(fixture
+        .cli
+        .conflict_preview_matches(&base, &base, &tree, None)
+        .unwrap());
     for (target, source) in [(&absent, &base), (&base, &absent)] {
+        assert_eq!(
+            fixture.cli.changed_paths_checked(target, source).unwrap(),
+            None
+        );
+        assert!(!fixture
+            .cli
+            .conflict_preview_matches(source, target, &tree, None)
+            .unwrap());
         let preview = fixture
             .cli
             .merge_preview_checked(

@@ -16,6 +16,7 @@
 ### Changed
 
 - 已結案的 claim 若只有 evidence 需保留的 candidate ref，且分支清理已完成，Core 不再每輪重讀完整 facts。daemon 按 repo 盤點殘留的分支與 ship ref，仍會重試未完成的清理。
+- 調度策略中的 claude 週額度守門線從 85% 調為 95%，其他訂閱與預留後至少剩 10% 的規則不變。既有安裝需手動切換策略。
 
 ### Fixed
 

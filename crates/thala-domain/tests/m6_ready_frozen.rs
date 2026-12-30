@@ -262,10 +262,19 @@ fn shrunk_subscription_slots_keep_a() {
 
 #[test]
 fn quota_below_guard_line_or_reserve_floor_keeps_a() {
-    // 週剩餘 20% 觸及守門線；週剩餘 12% 低於預留下限（皆不低於 10%）。
-    for weekly in [20, 12] {
-        let setup =
-            setup_rotated(|facts, held| sub_mut(facts, held).weekly_remaining_pct = Some(weekly));
+    // 預留 5% 後，剩餘 10% 觸及這裡設定的守門線，剩餘 7% 則低於共用下限。
+    for weekly in [15, 12] {
+        let setup = setup_rotated(|facts, held| {
+            let scheduling = facts.scheduling.as_mut().unwrap();
+            scheduling
+                .policy
+                .subscriptions
+                .get_mut(&held.harness)
+                .unwrap()
+                .max_used_pct = Some(90);
+            scheduling.policy_digest = scheduling.policy.digest();
+            sub_mut(facts, held).weekly_remaining_pct = Some(weekly);
+        });
         assert_kept(&setup);
     }
 }

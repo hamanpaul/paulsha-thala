@@ -885,7 +885,18 @@ fn unusable_cases() -> Vec<Unusable> {
         Unusable {
             name: "守門線",
             policy_only: true,
-            apply: |f| m1_subscription(f).weekly_remaining_pct = Some(20),
+            apply: |f| {
+                // 以明確設定的守門線驗證改派，不依賴範例策略的 claude 上限。
+                let scheduling = f.scheduling.as_mut().unwrap();
+                scheduling
+                    .policy
+                    .subscriptions
+                    .get_mut("claude")
+                    .unwrap()
+                    .max_used_pct = Some(90);
+                scheduling.policy_digest = scheduling.policy.digest();
+                m1_subscription(f).weekly_remaining_pct = Some(15);
+            },
             kind: Kind::GuardLineReached,
         },
         Unusable {

@@ -47,7 +47,7 @@ fn m7_pi_keeps_its_last_api_reservation_across_ticks_without_a_policy() {
         let outcome = reconcile_pending_ready(&facts, &current, &neutral);
         assert_eq!(
             outcome.keep_pending,
-            [job.r#ref.clone()],
+            std::slice::from_ref(&job.r#ref),
             "{current:?} {outcome:?}"
         );
         assert!(outcome.supersede.is_empty() && outcome.dispatch.is_empty());

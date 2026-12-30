@@ -7,7 +7,7 @@ use std::path::Path;
 
 use common::worktree::{checkout, intent, job, seeded_connection};
 use common::{daemon_config, TestRuntime};
-use thala_daemon::config::{DaemonConfig, RepoConfig};
+use thala_daemon::config::{DaemonConfig, RepoRegistrationRecord};
 use thala_daemon::worktree::{ensure_worktree_created, worktree_reconcile};
 use thala_domain::job::JobIsolation;
 use thala_domain::worktree::WorktreeEvent;
@@ -19,7 +19,7 @@ fn two_repos(alpha: &TestRuntime, beta: &TestRuntime) -> DaemonConfig {
     config.forge = None;
     config.repos = [("org/repo", alpha), ("beta", beta)]
         .into_iter()
-        .map(|(name, runtime)| RepoConfig {
+        .map(|(name, runtime)| RepoRegistrationRecord {
             repo_id: name.to_owned(),
             repo_dir: runtime.repo_dir.to_str().unwrap().into(),
             target_branch: None,

@@ -128,7 +128,7 @@ pub struct MonitorConsumerRecord {
 /// 清單模式中的單一 repo。每筆只宣告該 repo 擁有的設定。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct RepoConfig {
+pub struct RepoRegistrationRecord {
     pub repo_id: String,
     pub repo_dir: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -138,8 +138,10 @@ pub struct RepoConfig {
 }
 
 // 明寫空陣列或 null 不可退回舊版的無識別模式。
-fn registered_repos<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<RepoConfig>, D::Error> {
-    let repos = Vec::<RepoConfig>::deserialize(d)?;
+fn registered_repos<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<RepoRegistrationRecord>, D::Error> {
+    let repos = Vec::<RepoRegistrationRecord>::deserialize(d)?;
     if repos.is_empty() {
         return Err(serde::de::Error::custom("repos 至少要登記一個 repo"));
     }
@@ -310,7 +312,7 @@ pub struct DaemonConfig {
         deserialize_with = "registered_repos",
         skip_serializing_if = "Vec::is_empty"
     )]
-    pub repos: Vec<RepoConfig>,
+    pub repos: Vec<RepoRegistrationRecord>,
     pub harness_tables: Vec<HarnessCommandTable>,
     /// Resolved absolute harness executable paths selected by bin main.
     #[serde(default)]

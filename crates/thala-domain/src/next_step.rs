@@ -4932,6 +4932,21 @@ fn find_producers_inner(
                 continue;
             }
         }
+        if let CriterionVerdict::Failed {
+            evidence,
+            dispositions,
+        } = &evaluation.verdict
+        {
+            if let Some(ask) = dismissed_findings_question(facts, evidence, dispositions) {
+                // 同一份 evidence 可涵蓋多條驗收標準，只問一次。
+                if !producers.contains(&ask) {
+                    producers.push(ask);
+                }
+                integration_failed |= integration;
+                ship_front_missing |= !integration;
+                continue;
+            }
+        }
         if integration {
             match &evaluation.verdict {
                 CriterionVerdict::Failed { evidence, .. } => {
@@ -5300,7 +5315,13 @@ fn find_producers_inner(
             );
         };
         if matches!(reviewer_evidence.verdict, EvidenceVerdict::Fail { .. }) {
-            if let Some(stage) = builder_stage(plan) {
+            if let Some(ask) = dismissed_findings_question(
+                facts,
+                &reviewer_evidence.id,
+                &evidence_dispositions(facts, reviewer_evidence),
+            ) {
+                producers.push(ask);
+            } else if let Some(stage) = builder_stage(plan) {
                 producers.push(Producer::Stage {
                     stage: stage.id.clone(),
                     input: StageInput::ShipCandidate,
@@ -7330,6 +7351,30 @@ pub(crate) fn reviewer_pass_count(
         .collect::<Vec<_>>();
     // §13.8 m2-adv-17 defines Reviews.satisfied as the lowest per-criterion Pass count.
     counts.into_iter().min().unwrap_or_default()
+}
+
+// Fail 仍然有效。套用主 agent 的決定後若已無可修復的 finding，請主 agent
+// 指定第一筆的處置。沒有 finding 的 gate 失敗仍走原有修復流程。
+fn dismissed_findings_question(
+    facts: &ClaimFacts,
+    evidence: &EvidenceId,
+    dispositions: &[FindingDisposition],
+) -> Option<Producer> {
+    if dispositions.is_empty()
+        || !dispositions
+            .iter()
+            .all(|d| matches!(d, FindingDisposition::Dismissed { .. }))
+    {
+        return None;
+    }
+    let failed = facts.evidence.iter().find(|item| &item.id == evidence)?;
+    let EvidenceVerdict::Fail { findings } = &failed.verdict else {
+        return None;
+    };
+    Some(Producer::Ask(Question::FindingDisposition {
+        evidence: evidence.clone(),
+        finding: findings.first()?.id.clone(),
+    }))
 }
 
 fn evidence_dispositions(facts: &ClaimFacts, evidence: &Evidence) -> Vec<FindingDisposition> {

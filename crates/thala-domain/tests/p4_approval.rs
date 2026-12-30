@@ -575,6 +575,35 @@ fn p4_resolution_surface_cross_file() {
 }
 
 #[test]
+fn dismissed_conflict_review_asks_instead_of_retrying_the_builder() {
+    let fixture = conflict_fixture(
+        ResolutionDiff {
+            regions: vec![DiffRegion {
+                file: "src/lib.rs".into(),
+                start: 2,
+                end: 5,
+            }],
+        },
+        EvidenceVerdict::Fail {
+            findings: vec![Finding {
+                id: "scope".into(),
+                disposition: FindingDisposition::Dismissed {
+                    reason: thala_domain::ids::NonEmptyString::new("交主 agent 確認").unwrap(),
+                },
+            }],
+        },
+    );
+    let derivation = assert_paths(&fixture.facts, &fixture.git, &JudgmentStub::unavailable());
+    assert_eq!(
+        continue_step(&derivation).actions(),
+        &[NextAction::AskMainAgent(Question::FindingDisposition {
+            evidence: EvidenceId::from("conflict-review-evidence"),
+            finding: "scope".into(),
+        })]
+    );
+}
+
+#[test]
 fn p4_conflict_scope_judgment_branches() {
     let resolution = ResolutionDiff {
         regions: vec![DiffRegion {

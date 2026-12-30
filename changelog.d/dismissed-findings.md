@@ -1,0 +1,1 @@
+- 審查失敗且所有 finding 都已標為 `dismissed` 時，Core 請主 agent 指定處置，避免無可修復的內容仍反覆派 builder。仍有有效 finding 時保留原處理方式。

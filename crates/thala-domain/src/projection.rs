@@ -893,7 +893,7 @@ pub struct ThalaRefResidueRecord {
     pub residual: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DoctorView {
     pub orphan_worktrees: u32,

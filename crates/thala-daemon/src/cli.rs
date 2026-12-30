@@ -406,6 +406,12 @@ pub(crate) fn run_with_output(
                 | Commands::Status { .. }
                 | Commands::DecisionQueue { .. }
                 | Commands::NextStep { .. }
+                | Commands::Doctor {
+                    subcommand: None,
+                    exit_gate: false,
+                    confirm_absent: None,
+                    ..
+                }
         )
     {
         let _ = writeln!(stderr, "這個命令尚未支援多 repo");
@@ -618,14 +624,17 @@ fn handle_command(
                     reject_strict_doctor_file(config)?;
                 }
                 let mut doctor = doctor_view(config)?;
-                if strict && doctor_has_error_detail(&doctor.entries) {
-                    return Err(CliError::Rejected("doctor --strict 發現 error 項目"));
+                if strict {
+                    reject_doctor_errors(config, &doctor.entries)?;
                 }
-                add_live_doctor_counts(config, environment, &mut doctor)?;
+                let repos = add_live_doctor_counts(config, environment, &mut doctor)?;
                 if strict {
                     if let Some(error) = strict_worktree_scan_error(&doctor.entries) {
                         return Err(error);
                     }
+                }
+                if !repos.rows.is_empty() {
+                    return repos.render(&doctor, output.text);
                 }
                 if output.text {
                     Ok(render_doctor_text(&doctor))
@@ -1406,10 +1415,26 @@ fn status_fallback(
     }
 }
 
-fn doctor_has_error_detail(entries: &[DoctorEntry]) -> bool {
-    entries
+fn reject_doctor_errors(config: &DaemonConfig, entries: &[DoctorEntry]) -> Result<(), CliError> {
+    let mut errors = entries
         .iter()
-        .any(|entry| entry.detail.starts_with("error:"))
+        .filter(|entry| entry.detail.starts_with("error:"))
+        .peekable();
+    if errors.peek().is_none() {
+        return Ok(());
+    }
+    const MESSAGE: &str = "doctor --strict 發現 error 項目";
+    if !config.repos.is_empty() {
+        let connection = read_only_store(config)?;
+        for claim in errors.filter_map(|entry| entry.claim.as_ref()) {
+            if let Some(repo) = claim_repo(&connection, claim)? {
+                return Err(CliError::ConfigRejected(format!(
+                    "{MESSAGE}（repo {repo}，claim {claim}）"
+                )));
+            }
+        }
+    }
+    Err(CliError::Rejected(MESSAGE))
 }
 
 fn strict_worktree_scan_error(entries: &[DoctorEntry]) -> Option<CliError> {
@@ -1436,10 +1461,7 @@ fn reject_strict_doctor_file(config: &DaemonConfig) -> Result<(), CliError> {
     let bytes = fs::read(&path).map_err(io_at("讀取 daemon-doctor.json"))?;
     let entries: Vec<DoctorEntry> = serde_json::from_slice(&bytes)
         .map_err(|_| CliError::Rejected("doctor --strict 無法讀取 daemon-doctor.json"))?;
-    if doctor_has_error_detail(&entries) {
-        return Err(CliError::Rejected("doctor --strict 發現 error 項目"));
-    }
-    Ok(())
+    reject_doctor_errors(config, &entries)
 }
 
 fn doctor_view(config: &DaemonConfig) -> Result<DoctorView, CliError> {
@@ -1572,25 +1594,122 @@ fn doctor_ops_actions(environment: &BTreeMap<String, String>) -> Option<Vec<Oper
     Some(load_ops_actions(Path::new(path)).unwrap_or_default())
 }
 
+#[derive(Serialize)]
+struct RepoDoctor {
+    repo: RepoId,
+    orphan_worktrees: u32,
+    residual_local_branches: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+// 額外資訊只用於 CLI，保留舊版 DoctorView 與 daemon-doctor.json 的結構。
+#[derive(Default)]
+pub(crate) struct DoctorRepos {
+    rows: Vec<RepoDoctor>,
+    entries: Vec<Option<RepoId>>,
+}
+
+impl DoctorRepos {
+    fn render(&self, doctor: &DoctorView, text: bool) -> Result<String, CliError> {
+        if text {
+            return Ok(render_doctor_text_with_repos(doctor, self));
+        }
+        let mut view = serde_json::to_value(doctor).map_err(|_| CliError::Store)?;
+        view["repos"] = serde_json::to_value(&self.rows).map_err(|_| CliError::Store)?;
+        for (index, repo) in self.entries.iter().enumerate() {
+            if let Some(repo) = repo {
+                view["entries"][index]["repo"] = serde_json::json!(repo);
+            }
+        }
+        json_output(&view)
+    }
+}
+
 pub(crate) fn add_live_doctor_counts(
     config: &DaemonConfig,
     environment: &BTreeMap<String, String>,
     doctor: &mut DoctorView,
-) -> Result<(), CliError> {
-    let connection = thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
-        .map_err(|_| CliError::Store)?;
+) -> Result<DoctorRepos, CliError> {
+    let connection = read_only_store(config)?;
     let ops_actions = doctor_ops_actions(environment);
     doctor.entries.extend(
         store_doctor_entries(&connection, ops_actions.as_deref()).map_err(|_| CliError::Store)?,
     );
+    let mut report = DoctorRepos::default();
+    if config.repos.is_empty() {
+        scan_checkout(&connection, config, None, doctor)?;
+        return Ok(report);
+    }
+    for entry in &doctor.entries {
+        report.entries.push(match &entry.claim {
+            Some(claim) => claim_repo(&connection, claim)?,
+            None => None,
+        });
+    }
+    doctor.orphan_worktrees = 0;
+    doctor.residual_local_branches = 0;
+    for repo in &config.repos {
+        let id = repo.repo_id.as_str();
+        let mut local = DoctorView::default();
+        let scan = config
+            .for_repo(id)
+            .map_err(io_at("檢查 repo 路徑"))
+            .and_then(|scoped| scan_checkout(&connection, &scoped, Some(id), &mut local));
+        // 只有個別 checkout 的錯誤可以隔離。共用資料庫發生錯誤時維持失敗。
+        match scan {
+            Ok(()) => {}
+            Err(CliError::IoAt { stage, detail }) => local.entries.push(DoctorEntry {
+                kind: DoctorKind::WorktreeIsolated,
+                claim: None,
+                job: None,
+                detail: format!("error: worktree scan: {stage}: {detail}"),
+            }),
+            Err(error) => return Err(error),
+        }
+        let mut error = None;
+        for entry in &mut local.entries {
+            if let Some(detail) = entry.detail.strip_prefix("error: worktree scan: ") {
+                error = Some(detail.to_owned());
+                entry.detail = format!("error: worktree scan: repo {id}：{detail}");
+            }
+        }
+        doctor.orphan_worktrees = doctor
+            .orphan_worktrees
+            .saturating_add(local.orphan_worktrees);
+        doctor.residual_local_branches = doctor
+            .residual_local_branches
+            .saturating_add(local.residual_local_branches);
+        doctor.entries.extend(local.entries);
+        report.entries.resize(doctor.entries.len(), Some(id.into()));
+        report.rows.push(RepoDoctor {
+            repo: id.into(),
+            orphan_worktrees: local.orphan_worktrees,
+            residual_local_branches: local.residual_local_branches,
+            error,
+        });
+    }
+    Ok(report)
+}
+
+fn scan_checkout(
+    connection: &Connection,
+    config: &DaemonConfig,
+    repo: Option<&str>,
+    doctor: &mut DoctorView,
+) -> Result<(), CliError> {
     let mut registered_paths = BTreeSet::new();
     let mut registered_branches = BTreeSet::new();
     {
         let mut statement = connection
-            .prepare("SELECT path, branch FROM worktrees WHERE deleted_seq IS NULL")
+            .prepare(
+                "SELECT w.path, w.branch FROM worktrees w
+                      LEFT JOIN claims c ON c.claim_id = w.claim_id
+                      WHERE w.deleted_seq IS NULL AND (?1 IS NULL OR c.repo = ?1)",
+            )
             .map_err(|_| CliError::Store)?;
         let rows = statement
-            .query_map([], |row| {
+            .query_map([repo], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
             })
             .map_err(|_| CliError::Store)?;
@@ -2404,6 +2523,10 @@ fn render_status_text(status: &StatusView, show_repo: bool) -> String {
 }
 
 fn render_doctor_text(doctor: &DoctorView) -> String {
+    render_doctor_text_with_repos(doctor, &DoctorRepos::default())
+}
+
+fn render_doctor_text_with_repos(doctor: &DoctorView, repos: &DoctorRepos) -> String {
     let mut lines = vec![
         "系統診斷".to_owned(),
         format!("孤兒 worktree：{}", doctor.orphan_worktrees),
@@ -2411,8 +2534,19 @@ fn render_doctor_text(doctor: &DoctorView) -> String {
         format!("暫存 ref：{}", doctor.temporary_refs),
         format!("candidate ref：{}", doctor.candidate_refs),
     ];
-    for entry in &doctor.entries {
+    for repo in &repos.rows {
+        if repo.error.is_none() {
+            lines.push(format!(
+                "repo {}：孤兒 worktree：{}，殘留本地分支：{}",
+                repo.repo, repo.orphan_worktrees, repo.residual_local_branches
+            ));
+        }
+    }
+    for (index, entry) in doctor.entries.iter().enumerate() {
         let mut line = format!("- {}", doctor_kind_label(entry.kind));
+        if let Some(Some(repo)) = repos.entries.get(index) {
+            line.push_str(&format!("，repo {repo}"));
+        }
         if let Some(claim) = &entry.claim {
             line.push_str(&format!("，claim {claim}"));
         }

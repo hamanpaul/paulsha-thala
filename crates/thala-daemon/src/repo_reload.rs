@@ -30,18 +30,21 @@ impl RepoConfigRecord {
     }
 }
 
+pub const DAEMON_REPOS: &str = "daemon-repos.json";
+pub const CORE_REPOS: &str = "core-repos.json";
+
 #[derive(Serialize, Deserialize)]
-pub struct RepoReportRecord<T> {
-    #[serde(flatten)]
-    pub status: T,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub repo_config: Option<RepoConfigRecord>,
+pub(crate) struct RepoReportRecord {
+    pub pid: u32,
+    pub process_start_time: u64,
+    pub repo_config: RepoConfigRecord,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RepoReloadRecord {
     path: PathBuf,
     applied: RepoConfigRecord,
+    report_pending: bool,
     seen: Option<(u64, std::time::SystemTime)>,
     error: Option<String>,
 }
@@ -75,14 +78,32 @@ impl DaemonConfig {
                 path: path.to_owned(),
                 // 首輪再確認一次，避免漏掉啟動讀檔至開始監看之間的換檔。
                 seen: None,
+                report_pending: true,
                 error: None,
             });
         }
         Ok(())
     }
 
-    pub fn applied_repos(&self) -> Option<RepoConfigRecord> {
-        self.repo_reload.as_ref().map(|watch| watch.applied.clone())
+    /// 保持 daemon-ready 與 core-tick 原格式。回報失敗時下輪重試，不中斷既有工作。
+    pub fn report_repos(&mut self, name: &str) {
+        let Some(watch) = self.repo_reload.as_mut().filter(|w| w.report_pending) else {
+            return;
+        };
+        let pid = std::process::id();
+        let Ok(process_start_time) = crate::platform::process_start_time(pid) else {
+            return;
+        };
+        let report = RepoReportRecord {
+            pid,
+            process_start_time,
+            repo_config: watch.applied.clone(),
+        };
+        watch.report_pending = crate::envelope_io::write_json_atomic(
+            Path::new(&self.paths.state_dir).join(name),
+            &report,
+        )
+        .is_err();
     }
 
     pub fn reload_repos(&mut self) -> bool {
@@ -133,6 +154,7 @@ impl DaemonConfig {
                     return false;
                 }
                 watch.applied = summary;
+                watch.report_pending = true;
                 self.repo_dir = next.repo_dir;
                 self.repo_id = next.repo_id;
                 self.forge = next.forge;

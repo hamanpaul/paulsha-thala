@@ -2,7 +2,7 @@ use super::*;
 use crate::cli::{io_at, sync_target::lock_directory};
 use crate::config::{load_runtime_config, RepoRegistrationRecord};
 use crate::envelope_io::{read_json, read_runtime_document, rename_json_temporary};
-use crate::repo_reload::RepoConfigRecord;
+use crate::repo_reload::{RepoConfigRecord, RepoReportRecord, CORE_REPOS, DAEMON_REPOS};
 use std::fs::{self, File};
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
@@ -34,24 +34,23 @@ fn database(config: &DaemonConfig) -> Result<StoreConnectionReceipt, CliError> {
     .map_err(|_| CliError::Store)
 }
 
-#[derive(serde::Deserialize)]
-struct Applied {
-    repo_config: RepoConfigRecord,
-}
-
 #[allow(clippy::incompatible_msrv)]
 fn applied(config: &DaemonConfig) -> Result<[RepoConfigRecord; 2], CliError> {
     let dir = Path::new(&config.paths.state_dir);
     let read = |name: &str, lock: &str| {
         const OFFLINE: &str = "請先確認 daemon 與 Core 正在執行，若已變更全域設定請先重啟服務";
-        // 沒有回報時不碰單例鎖，避免恰好擋住服務啟動。舊 tick 仍須核對程序存活。
-        let applied = read_json::<Applied>(dir.join(name)).map_err(|error| {
+        // 沒有回報時不碰單例鎖，避免恰好擋住服務啟動。重啟後不能採信上一個程序的回報。
+        let applied = read_json::<RepoReportRecord>(dir.join(name)).map_err(|error| {
             CliError::Rejected(if error.kind() == std::io::ErrorKind::NotFound {
                 OFFLINE
             } else {
                 "尚未取得 daemon 與 Core 的 repo 登記，請確認服務版本與啟動狀態"
             })
         })?;
+        if crate::platform::process_start_time(applied.pid).ok() != Some(applied.process_start_time)
+        {
+            return Err(CliError::Rejected(OFFLINE));
+        }
         let file = File::open(dir.join(lock)).map_err(|_| CliError::Rejected(OFFLINE))?;
         if !matches!(
             file.try_lock_shared(),
@@ -62,8 +61,8 @@ fn applied(config: &DaemonConfig) -> Result<[RepoConfigRecord; 2], CliError> {
         Ok(applied.repo_config)
     };
     Ok([
-        read("daemon-ready.json", "daemon.lock")?,
-        read("core-tick.json", "core.lock")?,
+        read(DAEMON_REPOS, "daemon.lock")?,
+        read(CORE_REPOS, "core.lock")?,
     ])
 }
 

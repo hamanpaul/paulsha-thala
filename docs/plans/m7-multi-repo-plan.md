@@ -63,7 +63,7 @@
 - `thala-ctl repo add --repo ID [--target-branch BRANCH] <來源>` 先用現有[設定檢查](../../crates/thala-daemon/src/config.rs)核對識別、路徑、分支及物件庫隔離。沿用 [seed-repo](../../scripts/container/thala-ctl.d/seed-repo.py) 在同檔案系統的私有暫存目錄種入，只處理新 repo。可用 `--forge-config FILE` 帶入單一 `forge` 物件。比對來源 HEAD、分支 refs、指定目標並通過 `git fsck` 後，才將 checkout 放到 `git/<repo_id>` 並公布設定。省略目標時沿用 claim 的分支。
 - 首次新增依[手冊第 3、4 節](../m7-multi-repo-upgrade.md)核對全部歷史，再把頂層 `repo_id`、`repo_dir`、可選的 `forge` 原值移到第一筆，保留其餘欄位。舊識別為空時，只採用能與原 checkout 核對的唯一非空歷史識別。無歷史須先由管理者明定原識別，歸屬有疑義就保留原設定。原 repo 不搬、不重種、不釘新分支。舊 job 按原登記路徑收取與清理，新 worktree 才走 `.repos/<repo_id>`。
 - `thala-ctl repo remove --repo ID` 只取消登記。鎖內核對該 repo 的未結案 claim、未完成 git 操作及存留 worktree（SQLite 登記、Git 清單與實體目錄，含舊路徑，排除主 checkout）。任一存在就列出識別或路徑並拒絕，無法查明也拒絕。保留 checkout 及全部歷史。清單剩一筆仍用清單，拒絕移除最後一筆，以符合非空約束。
-- `thala-ctl repo list` 列出每個已登記 repo 的目標分支或「依 claim」、狀態、可否派工與阻擋原因。daemon 與 Core 在既有的 `daemon-ready.json` 和 `core-tick.json` 各自回報已套用的登記摘要。任一方尚未套用的新 repo 顯示「待載入」，兩方均套用後再依服務、派工閘門、checkout 及同步狀態判斷可否派工。實際名額和 budget 仍由派工時檢查。
+- `thala-ctl repo list` 列出每個已登記 repo 的目標分支或「依 claim」、狀態、可否派工與阻擋原因。daemon 與 Core 啟動及登記變動後，分別原子寫入 `daemon-repos.json` 和 `core-repos.json`，只回報已套用的摘要與程序身分。CLI 核對 PID、啟動時間與單例鎖，避免採信前一次執行的回報。既有 `daemon-ready.json` 和 `core-tick.json` 的嚴格格式維持不變。任一方尚未套用的新 repo 顯示「待載入」，兩方均套用後再依服務、派工閘門、checkout 及同步狀態判斷可否派工。實際名額和 budget 仍由派工時檢查。
 
 ### 一致性與重試
 

@@ -1995,6 +1995,51 @@ fn c4_1302_actual_is_runtime_pin_rejected() {
 }
 
 #[test]
+fn m7_baseline_measurement_failure_is_history_only_and_never_retried() {
+    let mut facts = development_facts();
+    ensure_claim_budget(&mut facts);
+    let (mut job, mut result) = gate_job_result(
+        &facts,
+        "unit-gate",
+        "m7-measurement-failed",
+        Some(BuildId::of_candidate(&candidate(&facts).identity)),
+        None,
+        JobOutcome::Failed(thala_domain::job::FailureClass::ExecutorConfig),
+        Some(0),
+    );
+    job.agent_model = AgentModel::local_gate();
+    result.binding.resolved_agent_model = job.agent_model.clone();
+    facts.evidence.retain(|evidence| {
+        !evidence
+            .criteria
+            .contains(&AcceptanceCriterionId::from("AC-1"))
+    });
+    facts.jobs.push(job.clone());
+    facts.pending_results.push(result);
+    let derivation = assert_both_paths(&facts, &DeterministicFallback);
+    let step = continue_step(&derivation);
+    assert!(step
+        .trace
+        .reconciled
+        .history_only
+        .contains(&(job.r#ref.clone(), vec![BindingMismatch::BuildId],)));
+    assert!(!step.trace.reconciled.retry_counts.contains_key(&job.stage));
+    assert!(!step.actions().iter().any(|action| matches!(
+        action,
+        NextAction::ReadyJob(ready) if ready.stage == job.stage
+    )));
+    let status = thala_domain::projection::next_step_view(step);
+    assert!(
+        status
+            .actions
+            .iter()
+            .any(|label| label.contains("baseline.json") && label.contains("BuildId")),
+        "{:?}",
+        status.actions
+    );
+}
+
+#[test]
 fn c4_1302_actual_missing_rejected() {
     let mut facts = development_facts();
     ensure_claim_budget(&mut facts);

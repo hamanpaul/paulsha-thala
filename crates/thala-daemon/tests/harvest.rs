@@ -28,6 +28,67 @@ fn pin_baseline(
 }
 
 #[test]
+fn m7_baseline_rejected_by_core_blocks_review_and_gate_even_without_terminal() {
+    use thala_domain::job::{FailureClass, JobOutcome};
+    for gate in [false, true] {
+        let fixture = if gate {
+            common::harvest::CoreHarvestFixture::measured_gate(
+                "m7-unreadable-gate",
+                thala_domain::agent::GateRunnerKind::WorktreeExec,
+            )
+        } else {
+            common::harvest::CoreHarvestFixture::reviewer("m7-tampered-review")
+        };
+        let path = pin_baseline(&fixture, &[]);
+        if gate {
+            // gate runner 在讀檔時失敗，尚未寫出 terminal。
+            fixture.remove_terminal();
+        } else {
+            // 即使 wrapper 報告成功，Core 仍須獨立檢查 digest。
+            fs::write(
+                path,
+                serde_json::to_vec(&[thala_domain::job::TrackedFileBaseline {
+                    path: "unexpected".into(),
+                    mode: 0o100644,
+                    digest: thala_domain::digest::Digest::of("other"),
+                }])
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        common::wp10_harvest::confirm_synthetic_exit(&fixture);
+        fixture.collect_with_real_core();
+        let result = fixture.result();
+        let stored = thala_store::facts::load_job_result_acceptances(
+            &fixture.connection,
+            &fixture.job.claim,
+        )
+        .unwrap();
+        assert!(
+            stored
+                .iter()
+                .any(|(job, _, applied, mismatch)| job == &fixture.job.r#ref
+                    && !*applied
+                    && mismatch.as_deref() == Some(r#"["build_id"]"#)),
+            "{stored:?}"
+        );
+        assert_eq!(
+            result.outcome,
+            JobOutcome::Failed(FailureClass::ExecutorConfig)
+        );
+        assert!(fixture.evidence().is_none());
+        assert_eq!(
+            thala_store::facts::load_jobs(&fixture.connection, &fixture.job.claim)
+                .unwrap()
+                .iter()
+                .filter(|job| job.stage == fixture.job.stage)
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
 fn m7_large_baseline_reviewer_evidence_is_applied() {
     use thala_daemon::envelope_io::{read_json, write_json_atomic, MAX_ENVELOPE_BYTES};
     use thala_domain::job::TrackedFileBaseline;

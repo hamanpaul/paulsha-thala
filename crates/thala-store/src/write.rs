@@ -58,6 +58,7 @@ use thala_domain::worktree::{
 };
 
 use crate::connection::StoreError;
+use crate::facts::gate_scope;
 use crate::merge_queue;
 
 mod m5;
@@ -2612,6 +2613,23 @@ pub fn insert_gate(
     connection: &rusqlite::Connection,
     record: &GateRecord,
 ) -> Result<(), StoreError> {
+    insert_gate_in_repo(connection, None, record)
+}
+
+/// 在指定 repo 登記 gate。舊版同 repo 已寫入的 revision 仍受原本的不可變檢查。
+pub fn insert_repo_gate(
+    connection: &rusqlite::Connection,
+    repo: &RepoId,
+    record: &GateRecord,
+) -> Result<(), StoreError> {
+    insert_gate_in_repo(connection, Some(repo), record)
+}
+
+fn insert_gate_in_repo(
+    connection: &rusqlite::Connection,
+    repo: Option<&RepoId>,
+    record: &GateRecord,
+) -> Result<(), StoreError> {
     immediate(connection, |tx| {
         record
             .gate
@@ -2621,10 +2639,22 @@ pub fn insert_gate(
         if digest != record.content_digest {
             return Err(StoreError::InvalidData("gate content_digest 不一致".into()));
         }
+        let id = record.gate.id.as_ref();
+        if id.starts_with('/') {
+            return Err(StoreError::InvalidData("gate 識別不可從斜線開始".into()));
+        }
+        let (key, legacy) = match repo {
+            Some(repo) => {
+                let key = gate_scope::prefix(repo) + id;
+                let inherited = gate_scope::legacy_owner(tx)?.as_ref() == Some(repo);
+                (key, inherited.then_some(id))
+            }
+            None => (id.to_owned(), None),
+        };
         let existing: Option<String> = tx
             .query_row(
-                "SELECT content_digest FROM gates WHERE gate_id = ?1 AND revision = ?2",
-                params![record.gate.id.as_ref(), record.gate.revision.0],
+                "SELECT content_digest FROM gates WHERE gate_id IN (?1, ?3) AND revision = ?2",
+                params![key, record.gate.revision.0, legacy],
                 |row| row.get(0),
             )
             .optional()?;
@@ -2637,10 +2667,20 @@ pub fn insert_gate(
                 record.gate.id, record.gate.revision.0
             )));
         }
+        if repo.is_none()
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM gates WHERE gate_id GLOB '/*')
+                 OR (SELECT count(DISTINCT repo) > 1 FROM claims)",
+                [],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Err(StoreError::InvalidData("登記 gate 需要指定 repo".into()));
+        }
         bump_sequence(tx, record.created_seq)?;
         witness_bump(tx, "gates", tx.execute(
             "INSERT INTO gates(gate_id, revision, how_to_execute, required_environment, evidence_surfaces_json, ship_required, implementation_paths_json, source_commit, content_digest, created_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![record.gate.id.as_ref(), record.gate.revision.0, record.gate.how_to_execute, record.gate.required_environment, json(&record.gate.evidence_surfaces)?, i64::from(record.gate.ship_required), json(&record.gate.implementation_paths)?, record.source_commit.to_string(), record.content_digest.to_string(), sqlite_seq(record.created_seq)?],
+            params![key, record.gate.revision.0, record.gate.how_to_execute, record.gate.required_environment, json(&record.gate.evidence_surfaces)?, i64::from(record.gate.ship_required), json(&record.gate.implementation_paths)?, record.source_commit.to_string(), record.content_digest.to_string(), sqlite_seq(record.created_seq)?],
         )?)?;
         insert_notification_tx(
             tx,
@@ -3112,7 +3152,8 @@ fn validate_plan_for_adoption_tx(
             return Err(StoreError::InvalidData(format!("plan 無效：{errors:?}")))
         }
     }
-    let (gates, sources) = crate::facts::load_plan_gates(tx)?;
+    let repo = gate_scope::claim_repo(tx, &plan.claim)?;
+    let (gates, sources) = crate::facts::load_plan_gates(tx, &repo)?;
     let skill_digest: Option<String> = tx
         .query_row(
             "SELECT s.body_digest FROM snapshots s
@@ -6413,6 +6454,18 @@ pub fn record_forge_response(
             window_secs,
             response,
         )?;
+        let can_serve = !matches!(
+            response,
+            thala_domain::forge::ForgeResponseKind::Transport
+                | thala_domain::forge::ForgeResponseKind::Forbidden { .. }
+                | thala_domain::forge::ForgeResponseKind::TooManyRequests { .. }
+        ) && (!matches!(
+            response,
+            thala_domain::forge::ForgeResponseKind::NotModified
+        ) || preserve_cached_snapshot);
+        if !can_serve || matches!(response, thala_domain::forge::ForgeResponseKind::Malformed) {
+            crate::forge::preserve_provider_success(tx, key)?;
+        }
         tx.execute(
             "INSERT INTO forge_etags(object_key, etag, last_response, fetched_unix, snapshot_id)
              VALUES (?1, ?2, ?3, ?4, ?5)
@@ -6430,15 +6483,6 @@ pub fn record_forge_response(
                 preserve_cached_snapshot,
             ],
         )?;
-        let can_serve = !matches!(
-            response,
-            thala_domain::forge::ForgeResponseKind::Transport
-                | thala_domain::forge::ForgeResponseKind::Forbidden { .. }
-                | thala_domain::forge::ForgeResponseKind::TooManyRequests { .. }
-        ) && (!matches!(
-            response,
-            thala_domain::forge::ForgeResponseKind::NotModified
-        ) || preserve_cached_snapshot);
         if can_serve {
             tx.execute(
                 "UPDATE forge_refresh_requests SET served_seq = ?1, outcome = ?2
@@ -7636,7 +7680,8 @@ fn check_evidence_admission_tx(
         return Ok(Err("evidence origin job 不存在".into()));
     };
     let paired_results = evidence_origin_results_tx(tx, evidence)?;
-    let gate = crate::facts::load_evidence_gate(tx, &evidence.producer)?;
+    let repo = gate_scope::claim_repo(tx, &evidence.claim)?;
+    let gate = crate::facts::load_repo_evidence_gate(tx, &repo, &evidence.producer)?;
     let candidates =
         crate::facts::load_matching_candidates(
             tx,
@@ -9087,17 +9132,21 @@ pub fn close_claim_with_retention(
     closure_unix: i64,
     retention_secs: i64,
 ) -> Result<(), StoreError> {
+    let retain_until = candidate_ref_deadline(closure_unix, retention_secs)?;
+    immediate(connection, |tx| {
+        close_claim_tx(tx, claim, closure, closure_unix, retain_until)
+    })
+}
+
+fn candidate_ref_deadline(closure_unix: i64, retention_secs: i64) -> Result<i64, StoreError> {
     if retention_secs < 0 {
         return Err(StoreError::InvalidData(
             "candidate ref retention_secs 不可為負值".into(),
         ));
     }
-    let retain_until = closure_unix
+    closure_unix
         .checked_add(retention_secs)
-        .ok_or_else(|| StoreError::InvalidData("candidate ref retain_until_unix 溢位".into()))?;
-    immediate(connection, |tx| {
-        close_claim_tx(tx, claim, closure, closure_unix, retain_until)
-    })
+        .ok_or_else(|| StoreError::InvalidData("candidate ref retain_until_unix 溢位".into()))
 }
 
 fn close_claim_tx(
@@ -9221,14 +9270,7 @@ pub fn cancel_claim(
 ) -> Result<(), StoreError> {
     let reason =
         NonEmptyString::new(reason).map_err(|error| StoreError::InvalidData(error.to_string()))?;
-    if retention_secs < 0 {
-        return Err(StoreError::InvalidData(
-            "candidate ref retention_secs 不可為負值".into(),
-        ));
-    }
-    let retain_until = now_unix
-        .checked_add(retention_secs)
-        .ok_or_else(|| StoreError::InvalidData("candidate ref retain_until_unix 溢位".into()))?;
+    let retain_until = candidate_ref_deadline(now_unix, retention_secs)?;
     immediate(connection, |tx| {
         require_no_release_switch(tx)?;
         let seq = allocate_seq(tx)?;
@@ -9473,6 +9515,27 @@ pub fn apply_answer_request_with_child_allowance_cap(
     step: &thala_domain::next_step::NextStep,
     child_allowance_cap: Option<&thala_domain::child_claim::ChildClaimAllowanceRecord>,
 ) -> Result<(), StoreError> {
+    // 未提供 daemon 設定的入口沿用重構計畫 §17F.7 的 90 天保留期。
+    apply_answer_request_for_tick(
+        connection,
+        request_id,
+        step,
+        child_allowance_cap,
+        current_unix_seconds(),
+        90 * 86_400,
+    )
+    .map(|_| ())
+}
+
+/// 依本輪下一步套用回答。回傳 true 表示此交易已將最終核准的拒絕決策與結案一起寫入。
+pub fn apply_answer_request_for_tick(
+    connection: &rusqlite::Connection,
+    request_id: &str,
+    step: &thala_domain::next_step::NextStep,
+    child_allowance_cap: Option<&thala_domain::child_claim::ChildClaimAllowanceRecord>,
+    now: u64,
+    retention_secs: u64,
+) -> Result<bool, StoreError> {
     immediate(connection, |tx| {
         let row: (String, String, String, String, Option<String>) = tx.query_row(
             "SELECT claim_id, question_json, answer_json, origin, outcome
@@ -9490,7 +9553,7 @@ pub fn apply_answer_request_with_child_allowance_cap(
         )?;
         let (claim_text, question_json, answer_json, origin_text, prior_outcome) = row;
         if prior_outcome.is_some() {
-            return Ok(());
+            return Ok(false);
         }
         let claim = ClaimId::from(claim_text);
         let origin: DecisionOrigin =
@@ -9499,6 +9562,7 @@ pub fn apply_answer_request_with_child_allowance_cap(
             serde_json::from_slice(question_json.as_bytes())?;
         let answer: AnswerRecord = serde_json::from_str(&answer_json)?;
         let facts = crate::facts::load_claim_facts_in_transaction(tx, &claim)?;
+        let mut final_rejection = None;
         let computed_outcome = if facts.claim.closure.is_some() {
             "claim_closed"
         } else if origin == DecisionOrigin::ManualRecovery {
@@ -9552,6 +9616,17 @@ pub fn apply_answer_request_with_child_allowance_cap(
                                 &decision,
                                 Some(&enum_tag(&origin)?),
                             )?;
+                            // 只有通過本輪 admission 的回答能結案。歷史 reject 決策沒有題目身分。
+                            if let (
+                                thala_domain::next_step::Question::FinalApproval(_),
+                                DecisionKind::Reject { reason },
+                            ) = (&question, decision.kind)
+                            {
+                                final_rejection = Some(Closure::Reject {
+                                    reason,
+                                    decided_by: decision.id,
+                                });
+                            }
                             if let Some(name) = approved_child {
                                 m5::supplement_child_allowance_tx(
                                     tx,
@@ -9589,7 +9664,32 @@ pub fn apply_answer_request_with_child_allowance_cap(
                 "answer request 已處理或不存在".into(),
             ));
         }
-        Ok(())
+        // 先保留這筆回答的 applied。結案會把同一 claim 其他待處理回答標成 claim_closed。
+        if let Some(closure) = final_rejection {
+            let closure_unix = sqlite_units(now, "結案時間")?;
+            let retain_until = candidate_ref_deadline(
+                closure_unix,
+                sqlite_units(retention_secs, "候選保留秒數")?,
+            )?;
+            close_claim_tx(tx, &claim, &closure, closure_unix, retain_until)?;
+            return Ok(true);
+        }
+        if computed_outcome == "applied"
+            && matches!(
+                question,
+                thala_domain::next_step::Question::FinalApproval(_)
+            )
+        {
+            // 核准與同題其餘回答的失效必須一起提交。Core 即使已讀入這批回答，
+            // 逐筆查回 outcome 時也不會拿舊的下一步再套用一次。其他問題照常處理。
+            tx.execute(
+                "UPDATE answer_requests SET outcome = 'question_not_open', processed_seq = ?1
+                 WHERE claim_id = ?2 AND question_json = ?3 AND outcome IS NULL
+                   AND origin <> 'manual_recovery'",
+                params![sqlite_seq(processed_seq)?, claim.as_ref(), question_json],
+            )?;
+        }
+        Ok(false)
     })
 }
 

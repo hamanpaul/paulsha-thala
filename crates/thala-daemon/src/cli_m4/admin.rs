@@ -63,6 +63,11 @@ pub(crate) fn run(
         AdminCommand::CheckConfig => {
             let mut errors = Vec::new();
             let mut warnings = Vec::new();
+            for repo in &config.repos {
+                if let Err(error) = config.scoped_repo(repo, true) {
+                    errors.push(format!("repo={}：{error}", repo.repo_id));
+                }
+            }
             for table in &config.harness_tables {
                 if crate::agents::harness_table_free_commands_valid(table) {
                     continue;
@@ -86,14 +91,18 @@ pub(crate) fn run(
                 return Err(CliError::ConfigRejected(errors.join("\n")));
             }
             let mut output = "OK 設定可載入".to_owned();
+            for repo in &config.repos {
+                output.push_str(&format!("\nrepo={}", repo.repo_id));
+            }
             for warning in warnings {
                 output.push('\n');
                 output.push_str(&warning);
             }
             Ok(output)
         }
-        AdminCommand::InitLayout { repair } => init_layout(config, *repair),
         AdminCommand::Claims => claims(config),
+        _ if !config.repos.is_empty() => Err(CliError::Rejected("這個管理命令需要指定單一 repo")),
+        AdminCommand::InitLayout { repair } => init_layout(config, *repair),
         AdminCommand::RetireInventory => super::retire_inventory::run(config),
         AdminCommand::PostInstallFacts { target_branch } => {
             super::post_install_facts::run(config, target_branch)

@@ -8,14 +8,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::cli_m5::ops::{audit_ops_receipts_scoped, load_ops_actions};
-use crate::config::{load_config, DaemonConfig};
+use crate::config::{load_runtime_config, DaemonConfig};
 use clap::{Args, Parser, Subcommand};
 use rusqlite::OptionalExtension;
 use thala_domain::authorization::{ApiFallback, Authorization, IndependenceRequirement};
 use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
 use thala_domain::decision::{decision_for_answer, AnswerRecord, AnswerRequest, DecisionOrigin};
-use thala_domain::forge::{ForgeObjectKey, ForgeRefreshIntent, ForgeRefreshReason};
-use thala_domain::ids::{AcceptanceCriterionId, BudgetId, ClaimId, JobId, Seq, SpecId};
+use thala_domain::ids::{AcceptanceCriterionId, BudgetId, ClaimId, JobId, RepoId, Seq, SpecId};
 use thala_domain::intervention::{
     InterventionKind, InterventionSourceKind, OperatorActionRecord, WitnessVerdict,
 };
@@ -190,10 +189,13 @@ enum Commands {
         output: OutputOptions,
     },
     #[command(
-        about = "以 JSON 讀取待判斷問題佇列（claim 與問題）",
-        long_about = "以 JSON 陣列讀取 monitor decision queue；每項為 [claim, question]。\n\nHost：thala-ctl exec decision-queue"
+        about = "讀取待判斷問題佇列",
+        long_about = "預設輸出 JSON 陣列。舊版設定每項為 [claim, question]，使用 repos 清單時每項含 repo、claim 與 question。可用 --text 顯示問題。\n\nHost：thala-ctl exec decision-queue"
     )]
-    DecisionQueue,
+    DecisionQueue {
+        #[command(flatten)]
+        output: OutputOptions,
+    },
     #[command(
         about = "以 JSON 讀取指定 claim 的下一步 view",
         long_about = "以 JSON 讀取 monitor 下一步 view：claim、facts_seq、rendered、questions、progress、closed、derived_unix。\n\nHost：thala-ctl exec next-step --claim <CLAIM>"
@@ -387,13 +389,50 @@ pub(crate) fn run_with_output(
         let _ = writeln!(stderr, "缺少 --config 或 THALA_CONFIG");
         return 2;
     };
-    let config = match load_config(config_path) {
-        Ok(config) if config.validate().is_ok() => config,
-        _ => {
+    let config = match load_runtime_config(config_path) {
+        Ok(config) => config,
+        Err(_) => {
             let _ = writeln!(stderr, "設定檔無法讀取或內容無效");
             return 4;
         }
     };
+    // 需要單一 checkout 的安裝、試跑與驗收命令不可使用清單的空 repo_dir。
+    use crate::cli_m4::M4Command;
+    use crate::cli_m5::M5Command;
+    if !config.repos.is_empty()
+        && !matches!(
+            cli.command,
+            Commands::Submit { .. }
+                | Commands::M4(
+                    M4Command::Admin(_)
+                        | M4Command::Drain(_)
+                        | M4Command::Intake(_)
+                        | M4Command::Budget(_)
+                        | M4Command::Retention(_)
+                        | M4Command::Forge(_)
+                        | M4Command::Health(_)
+                        | M4Command::Release(_)
+                )
+                | Commands::M5(M5Command::Ops(_))
+                | Commands::M6(_)
+                | Commands::Inspect { .. }
+                | Commands::Decide { .. }
+                | Commands::Cancel { .. }
+                | Commands::Refresh { .. }
+                | Commands::Status { .. }
+                | Commands::DecisionQueue { .. }
+                | Commands::NextStep { .. }
+                | Commands::Doctor {
+                    subcommand: None,
+                    exit_gate: false,
+                    confirm_absent: None,
+                    ..
+                }
+        )
+    {
+        let _ = writeln!(stderr, "這個命令尚未支援多 repo");
+        return 3;
+    }
     match handle_command(&config, cli.command, &environment) {
         Ok(output) => {
             let _ = writeln!(stdout, "{output}");
@@ -483,7 +522,32 @@ fn handle_command(
                 validate_claim_id(claim)?;
             }
             let claim = claim.map(ClaimId::from);
-            let status = status_view(config, claim.as_ref())?;
+            let mut status = status_view(config, claim.as_ref())?;
+            let show_repo = !config.repos.is_empty();
+            if show_repo {
+                if status.claims.iter().any(|claim| claim.repo.is_none()) {
+                    let connection = read_only_store(config)?;
+                    for claim in status
+                        .claims
+                        .iter_mut()
+                        .filter(|claim| claim.repo.is_none())
+                    {
+                        claim.repo = claim_repo(&connection, &claim.claim)?;
+                    }
+                }
+                for repo in &config.repos {
+                    status
+                        .runtime
+                        .active_claims_per_repo
+                        .entry(repo.repo_id.clone())
+                        .or_default();
+                    status
+                        .runtime
+                        .active_jobs_per_repo
+                        .entry(repo.repo_id.clone())
+                        .or_default();
+                }
+            }
             if runtime {
                 let core_path = Path::new(&config.paths.state_dir).join("core-runtime.json");
                 let core = crate::envelope_io::read_limited_nofollow(
@@ -495,7 +559,7 @@ fn handle_command(
                 if output.text {
                     return Ok(format!(
                         "{}\nCore：{}\ngates：{}\nrelease：{}",
-                        render_status_text(&status),
+                        render_status_text(&status, show_repo),
                         core.as_ref().map_or_else(
                             || "未知".to_owned(),
                             |v| serde_json::to_string(v).unwrap_or_else(|_| "未知".to_owned())
@@ -513,12 +577,14 @@ fn handle_command(
                 return json_output(&view);
             }
             if output.text {
-                Ok(render_status_text(&status))
+                Ok(render_status_text(&status, show_repo))
             } else {
                 json_output(&status)
             }
         }
-        Commands::DecisionQueue => monitor_projection(config, MonitorQuery::DecisionQueue),
+        Commands::DecisionQueue { output } => {
+            monitor_projection(config, MonitorQuery::DecisionQueue, output.text)
+        }
         Commands::NextStep { claim } => {
             validate_claim_id(&claim)?;
             monitor_projection(
@@ -526,6 +592,7 @@ fn handle_command(
                 MonitorQuery::NextStep {
                     claim: ClaimId::from(claim),
                 },
+                false,
             )
         }
         Commands::Inspect { claim, job, output } => inspect_job(config, &claim, &job, output.text),
@@ -573,14 +640,17 @@ fn handle_command(
                     reject_strict_doctor_file(config)?;
                 }
                 let mut doctor = doctor_view(config)?;
-                if strict && doctor_has_error_detail(&doctor.entries) {
-                    return Err(CliError::Rejected("doctor --strict 發現 error 項目"));
+                if strict {
+                    reject_doctor_errors(config, &doctor.entries)?;
                 }
-                add_live_doctor_counts(config, environment, &mut doctor)?;
+                let repos = add_live_doctor_counts(config, environment, &mut doctor)?;
                 if strict {
                     if let Some(error) = strict_worktree_scan_error(&doctor.entries) {
                         return Err(error);
                     }
+                }
+                if !repos.rows.is_empty() {
+                    return repos.render(&doctor, output.text);
                 }
                 if output.text {
                     Ok(render_doctor_text(&doctor))
@@ -612,7 +682,8 @@ fn handle_command(
                 0
             };
             let forge_count = if forge {
-                request_manual_forge_refresh(&connection)?
+                crate::github::request_manual_refresh(&connection, config)
+                    .map_err(map_business_write_error)?
             } else {
                 0
             };
@@ -668,7 +739,17 @@ pub(crate) fn validate_submit_record(record: &SubmitRecord) -> Result<(), CliErr
 }
 
 fn builtin_smoke_record(config: &DaemonConfig, claim: &str) -> Result<SubmitRecord, CliError> {
-    smoke_submit_record(&config.repo_id, claim, false)
+    match config.repos.as_slice() {
+        [] => smoke_submit_record(&config.repo_id, claim, false),
+        [repo] => {
+            let mut record = smoke_submit_record(&repo.repo_id, claim, false)?;
+            if let Some(branch) = &repo.target_branch {
+                record.target_branch.clone_from(branch);
+            }
+            Ok(record)
+        }
+        _ => Err(CliError::Input("多 repo 的 smoke 需要 --file 指定 repo")),
+    }
 }
 
 pub(crate) fn smoke_submit_record(
@@ -813,7 +894,10 @@ fn submit(
     let input = read_json_file(&file)?;
     let record: SubmitRecord =
         serde_json::from_value(input).map_err(|_| CliError::Input("SubmitRecord 格式錯誤"))?;
-    if !config.repo_id.is_empty() && record.repo != config.repo_id {
+    if !config.accepts_target(&record.repo, &record.target_branch) {
+        if !config.repos.is_empty() {
+            return Err(CliError::Input("claim 的 repo 或目標分支未登記"));
+        }
         return Err(CliError::Input("claim 的 repo 與 daemon 的 repo id 不符"));
     }
     validate_claim_id(record.claim.as_ref())?;
@@ -1129,7 +1213,36 @@ fn cancel(
     }
 }
 
-fn monitor_projection(config: &DaemonConfig, query: MonitorQuery) -> Result<String, CliError> {
+fn read_only_store(config: &DaemonConfig) -> Result<StoreConnectionReceipt, CliError> {
+    thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
+        .map_err(|_| CliError::Store)
+}
+
+// monitor v3 保留原有格式。只有清單模式的 CLI 才從 claim 補回舊投影未記錄的 repo。
+fn claim_repo(connection: &Connection, claim: &ClaimId) -> Result<Option<RepoId>, CliError> {
+    connection
+        .prepare_cached("SELECT repo FROM claims WHERE claim_id = ?1")
+        .and_then(|mut statement| {
+            statement.query_row([claim.as_ref()], |row| row.get::<_, String>(0))
+        })
+        .optional()
+        .map(|repo| repo.map(RepoId::from))
+        .map_err(|_| CliError::Store)
+}
+
+fn repo_prefix(show_repo: bool, repo: Option<&RepoId>) -> String {
+    if show_repo {
+        format!("repo {}，", repo.map_or("未知", AsRef::as_ref))
+    } else {
+        String::new()
+    }
+}
+
+fn monitor_projection(
+    config: &DaemonConfig,
+    query: MonitorQuery,
+    text: bool,
+) -> Result<String, CliError> {
     let request = MonitorRequest {
         protocol: MonitorProtocolVersion(3),
         query: query.clone(),
@@ -1137,9 +1250,7 @@ fn monitor_projection(config: &DaemonConfig, query: MonitorQuery) -> Result<Stri
     let reply = match crate::monitor::client::request(&config.paths.monitor_endpoint, &request) {
         Ok(reply) => reply,
         Err(_) => {
-            let connection =
-                thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
-                    .map_err(|_| CliError::Store)?;
+            let connection = read_only_store(config)?;
             crate::monitor::server::query(
                 &connection,
                 &query,
@@ -1149,8 +1260,42 @@ fn monitor_projection(config: &DaemonConfig, query: MonitorQuery) -> Result<Stri
         }
     };
     match reply {
-        MonitorReply::DecisionQueue(view) => json_output(&view),
-        MonitorReply::NextStep(view) => json_output(&view),
+        MonitorReply::DecisionQueue(view) => {
+            let show_repo = !config.repos.is_empty();
+            if !show_repo && !text {
+                return json_output(&view);
+            }
+            let connection = show_repo.then(|| read_only_store(config)).transpose()?;
+            let mut lines = Vec::new();
+            let mut rows = Vec::new();
+            for (claim, question) in view {
+                let repo = match &connection {
+                    Some(connection) => claim_repo(connection, &claim)?,
+                    None => None,
+                };
+                if text {
+                    let prefix = repo_prefix(show_repo, repo.as_ref());
+                    let label = thala_domain::projection::question_label(&question);
+                    lines.push(format!("{prefix}claim {claim}：{label}"));
+                } else {
+                    rows.push(
+                        serde_json::json!({"repo": repo, "claim": claim, "question": question}),
+                    );
+                }
+            }
+            if text {
+                Ok(lines.join("\n"))
+            } else {
+                json_output(&rows)
+            }
+        }
+        MonitorReply::NextStep(mut view) => {
+            if !config.repos.is_empty() && view.repo.is_none() {
+                let connection = read_only_store(config)?;
+                view.repo = claim_repo(&connection, &view.claim)?;
+            }
+            json_output(&view)
+        }
         MonitorReply::Error(MonitorError::NotFound) => {
             Err(CliError::Rejected("找不到指定 claim 或下一步"))
         }
@@ -1188,9 +1333,7 @@ pub(crate) fn inspect_job(
     let reply = match crate::monitor::client::request(&config.paths.monitor_endpoint, &request) {
         Ok(reply) => reply,
         Err(_) => {
-            let connection =
-                thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
-                    .map_err(|_| CliError::Store)?;
+            let connection = read_only_store(config)?;
             crate::monitor::server::query(
                 &connection,
                 &query,
@@ -1268,8 +1411,8 @@ fn status_fallback(
     requested_claim: Option<&ClaimId>,
 ) -> Result<StatusView, CliError> {
     crate::monitor::m4::api_budget::configure(config);
-    let connection = thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
-        .map_err(|_| CliError::Store)?;
+    crate::monitor::m4::forge::configure(config);
+    let connection = read_only_store(config)?;
     let request = MonitorQuery::Status {
         claim: requested_claim.cloned(),
     };
@@ -1290,10 +1433,26 @@ fn status_fallback(
     }
 }
 
-fn doctor_has_error_detail(entries: &[DoctorEntry]) -> bool {
-    entries
+fn reject_doctor_errors(config: &DaemonConfig, entries: &[DoctorEntry]) -> Result<(), CliError> {
+    let mut errors = entries
         .iter()
-        .any(|entry| entry.detail.starts_with("error:"))
+        .filter(|entry| entry.detail.starts_with("error:"))
+        .peekable();
+    if errors.peek().is_none() {
+        return Ok(());
+    }
+    const MESSAGE: &str = "doctor --strict 發現 error 項目";
+    if !config.repos.is_empty() {
+        let connection = read_only_store(config)?;
+        for claim in errors.filter_map(|entry| entry.claim.as_ref()) {
+            if let Some(repo) = claim_repo(&connection, claim)? {
+                return Err(CliError::ConfigRejected(format!(
+                    "{MESSAGE}（repo {repo}，claim {claim}）"
+                )));
+            }
+        }
+    }
+    Err(CliError::Rejected(MESSAGE))
 }
 
 fn strict_worktree_scan_error(entries: &[DoctorEntry]) -> Option<CliError> {
@@ -1320,10 +1479,7 @@ fn reject_strict_doctor_file(config: &DaemonConfig) -> Result<(), CliError> {
     let bytes = fs::read(&path).map_err(io_at("讀取 daemon-doctor.json"))?;
     let entries: Vec<DoctorEntry> = serde_json::from_slice(&bytes)
         .map_err(|_| CliError::Rejected("doctor --strict 無法讀取 daemon-doctor.json"))?;
-    if doctor_has_error_detail(&entries) {
-        return Err(CliError::Rejected("doctor --strict 發現 error 項目"));
-    }
-    Ok(())
+    reject_doctor_errors(config, &entries)
 }
 
 fn doctor_view(config: &DaemonConfig) -> Result<DoctorView, CliError> {
@@ -1335,9 +1491,8 @@ fn doctor_view(config: &DaemonConfig) -> Result<DoctorView, CliError> {
         Ok(MonitorReply::Doctor(view)) => Ok(view),
         _ => {
             crate::monitor::m4::api_budget::configure(config);
-            let connection =
-                thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
-                    .map_err(|_| CliError::Store)?;
+            crate::monitor::m4::forge::configure(config);
+            let connection = read_only_store(config)?;
             match crate::monitor::server::query(
                 &connection,
                 &MonitorQuery::Doctor,
@@ -1458,25 +1613,122 @@ fn doctor_ops_actions(environment: &BTreeMap<String, String>) -> Option<Vec<Oper
     Some(load_ops_actions(Path::new(path)).unwrap_or_default())
 }
 
+#[derive(Serialize)]
+struct RepoDoctor {
+    repo: RepoId,
+    orphan_worktrees: u32,
+    residual_local_branches: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+// 額外資訊只用於 CLI，保留舊版 DoctorView 與 daemon-doctor.json 的結構。
+#[derive(Default)]
+pub(crate) struct DoctorRepos {
+    rows: Vec<RepoDoctor>,
+    entries: Vec<Option<RepoId>>,
+}
+
+impl DoctorRepos {
+    fn render(&self, doctor: &DoctorView, text: bool) -> Result<String, CliError> {
+        if text {
+            return Ok(render_doctor_text_with_repos(doctor, self));
+        }
+        let mut view = serde_json::to_value(doctor).map_err(|_| CliError::Store)?;
+        view["repos"] = serde_json::to_value(&self.rows).map_err(|_| CliError::Store)?;
+        for (index, repo) in self.entries.iter().enumerate() {
+            if let Some(repo) = repo {
+                view["entries"][index]["repo"] = serde_json::json!(repo);
+            }
+        }
+        json_output(&view)
+    }
+}
+
 pub(crate) fn add_live_doctor_counts(
     config: &DaemonConfig,
     environment: &BTreeMap<String, String>,
     doctor: &mut DoctorView,
-) -> Result<(), CliError> {
-    let connection = thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
-        .map_err(|_| CliError::Store)?;
+) -> Result<DoctorRepos, CliError> {
+    let connection = read_only_store(config)?;
     let ops_actions = doctor_ops_actions(environment);
     doctor.entries.extend(
         store_doctor_entries(&connection, ops_actions.as_deref()).map_err(|_| CliError::Store)?,
     );
+    let mut report = DoctorRepos::default();
+    if config.repos.is_empty() {
+        scan_checkout(&connection, config, None, doctor)?;
+        return Ok(report);
+    }
+    for entry in &doctor.entries {
+        report.entries.push(match &entry.claim {
+            Some(claim) => claim_repo(&connection, claim)?,
+            None => None,
+        });
+    }
+    doctor.orphan_worktrees = 0;
+    doctor.residual_local_branches = 0;
+    for repo in &config.repos {
+        let id = repo.repo_id.as_str();
+        let mut local = DoctorView::default();
+        let scan = config
+            .for_repo(id)
+            .map_err(io_at("檢查 repo 路徑"))
+            .and_then(|scoped| scan_checkout(&connection, &scoped, Some(id), &mut local));
+        // 只有個別 checkout 的錯誤可以隔離。共用資料庫發生錯誤時維持失敗。
+        match scan {
+            Ok(()) => {}
+            Err(CliError::IoAt { stage, detail }) => local.entries.push(DoctorEntry {
+                kind: DoctorKind::WorktreeIsolated,
+                claim: None,
+                job: None,
+                detail: format!("error: worktree scan: {stage}: {detail}"),
+            }),
+            Err(error) => return Err(error),
+        }
+        let mut error = None;
+        for entry in &mut local.entries {
+            if let Some(detail) = entry.detail.strip_prefix("error: worktree scan: ") {
+                error = Some(detail.to_owned());
+                entry.detail = format!("error: worktree scan: repo {id}：{detail}");
+            }
+        }
+        doctor.orphan_worktrees = doctor
+            .orphan_worktrees
+            .saturating_add(local.orphan_worktrees);
+        doctor.residual_local_branches = doctor
+            .residual_local_branches
+            .saturating_add(local.residual_local_branches);
+        doctor.entries.extend(local.entries);
+        report.entries.resize(doctor.entries.len(), Some(id.into()));
+        report.rows.push(RepoDoctor {
+            repo: id.into(),
+            orphan_worktrees: local.orphan_worktrees,
+            residual_local_branches: local.residual_local_branches,
+            error,
+        });
+    }
+    Ok(report)
+}
+
+fn scan_checkout(
+    connection: &Connection,
+    config: &DaemonConfig,
+    repo: Option<&str>,
+    doctor: &mut DoctorView,
+) -> Result<(), CliError> {
     let mut registered_paths = BTreeSet::new();
     let mut registered_branches = BTreeSet::new();
     {
         let mut statement = connection
-            .prepare("SELECT path, branch FROM worktrees WHERE deleted_seq IS NULL")
+            .prepare(
+                "SELECT w.path, w.branch FROM worktrees w
+                      LEFT JOIN claims c ON c.claim_id = w.claim_id
+                      WHERE w.deleted_seq IS NULL AND (?1 IS NULL OR c.repo = ?1)",
+            )
             .map_err(|_| CliError::Store)?;
         let rows = statement
-            .query_map([], |row| {
+            .query_map([repo], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
             })
             .map_err(|_| CliError::Store)?;
@@ -2085,22 +2337,6 @@ fn refresh_skill_snapshot(
     Ok(count)
 }
 
-/// `thala refresh --forge` is a Core-UID write of intent only.  The daemon-owned forge worker
-/// later performs the conditional request and is the sole holder of the forge credential.
-fn request_manual_forge_refresh(connection: &Connection) -> Result<usize, CliError> {
-    thala_store::write::request_forge_refresh(
-        connection,
-        &ForgeRefreshIntent {
-            key: ForgeObjectKey("provider:github".into()),
-            reason: ForgeRefreshReason::Manual,
-            claim: None,
-            requested_seq: Seq(0),
-        },
-    )
-    .map(usize::from)
-    .map_err(map_business_write_error)
-}
-
 fn status_budget_lines(
     cost: Option<&thala_domain::budget::CostView>,
     fallback: Option<&thala_domain::resource::FallbackTrace>,
@@ -2164,14 +2400,15 @@ fn availability_label(decision: &thala_domain::resource::AvailabilityDecision) -
     }
 }
 
-fn render_status_text(status: &StatusView) -> String {
+fn render_status_text(status: &StatusView, show_repo: bool) -> String {
     let mut lines = vec!["工作狀態".to_owned()];
     if status.degraded {
         lines.push("monitor 暫不可用，已降級讀取唯讀快照".to_owned());
     }
     for claim in &status.claims {
+        let prefix = repo_prefix(show_repo, claim.repo.as_ref());
         lines.push(format!(
-            "claim {}：{}，{}",
+            "{prefix}claim {}：{}，{}",
             claim.claim,
             if claim.closed {
                 "已結案"
@@ -2289,6 +2526,10 @@ fn render_status_text(status: &StatusView) -> String {
 }
 
 fn render_doctor_text(doctor: &DoctorView) -> String {
+    render_doctor_text_with_repos(doctor, &DoctorRepos::default())
+}
+
+fn render_doctor_text_with_repos(doctor: &DoctorView, repos: &DoctorRepos) -> String {
     let mut lines = vec![
         "系統診斷".to_owned(),
         format!("孤兒 worktree：{}", doctor.orphan_worktrees),
@@ -2296,8 +2537,19 @@ fn render_doctor_text(doctor: &DoctorView) -> String {
         format!("暫存 ref：{}", doctor.temporary_refs),
         format!("candidate ref：{}", doctor.candidate_refs),
     ];
-    for entry in &doctor.entries {
+    for repo in &repos.rows {
+        if repo.error.is_none() {
+            lines.push(format!(
+                "repo {}：孤兒 worktree：{}，殘留本地分支：{}",
+                repo.repo, repo.orphan_worktrees, repo.residual_local_branches
+            ));
+        }
+    }
+    for (index, entry) in doctor.entries.iter().enumerate() {
         let mut line = format!("- {}", doctor_kind_label(entry.kind));
+        if let Some(Some(repo)) = repos.entries.get(index) {
+            line.push_str(&format!("，repo {repo}"));
+        }
         if let Some(claim) = &entry.claim {
             line.push_str(&format!("，claim {claim}"));
         }
@@ -2346,6 +2598,7 @@ fn doctor_detail_text(detail: &str) -> String {
 fn doctor_kind_label(kind: DoctorKind) -> &'static str {
     match kind {
         DoctorKind::SkillInvalid => "skill 無效",
+        DoctorKind::GateInvalid => "gate 無效",
         DoctorKind::AgentUnavailable => "agent 不可用",
         DoctorKind::WorktreeKept => "worktree 保留",
         DoctorKind::WorktreeIsolated => "worktree 已隔離",

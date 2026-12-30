@@ -21,6 +21,14 @@ use thala_domain::trial::{ProviderKind, ProviderThrottleRecord};
 
 use crate::config::{DaemonConfig, ForgeAccessRecord};
 
+mod repos;
+pub use repos::{doctor_entries, request_manual_refresh};
+pub(crate) use repos::{enabled as forge_enabled, route as forge_route};
+
+#[cfg(test)]
+#[path = "../tests/m7_repo_forge/requests.rs"]
+mod m7_repo_forge;
+
 pub trait ForgePort {
     fn fetch(
         &self,
@@ -239,9 +247,9 @@ fn service_configured_pending_with_clock<F>(
 where
     F: FnMut() -> u64,
 {
-    let Some(access) = config.forge.as_ref() else {
+    if config.forge_hourly_limit().is_none() {
         return Ok(());
-    };
+    }
     // A release switch holds all forge effects.  Do this before creating periodic intents too,
     // so the hold cannot turn into a post-restore request backlog created by this daemon.
     if connection
@@ -251,6 +259,14 @@ where
     {
         return Ok(());
     }
+    if !config.repos.is_empty() {
+        return repos::service(connection, config, now_unix, |access| {
+            GhCli::from_config(config, access)
+        });
+    }
+    let Some(access) = config.forge.as_ref() else {
+        return Ok(());
+    };
     let mut now_unix = now_unix;
     // Creating a durable periodic intent is deliberately independent from reading the token.
     // A credential outage must be visible as a pending forge dependency plus ForgeDegraded,
@@ -281,7 +297,7 @@ pub fn tick(connection: &rusqlite::Connection, config: &DaemonConfig) -> io::Res
 /// opens its own SQLite connection so it can perform network I/O without borrowing the daemon
 /// loop's connection or blocking the next launch pass.
 pub fn tick_background(config: &DaemonConfig) -> io::Result<()> {
-    if config.forge.is_none()
+    if config.forge_hourly_limit().is_none()
         || crate::release::maintenance_requested(Path::new(&config.paths.state_db))
     {
         return Ok(());
@@ -381,6 +397,15 @@ pub(crate) fn forge_doctor_from_store(
     access: &ForgeAccessRecord,
     now_unix: u64,
 ) -> Option<thala_domain::projection::DoctorEntry> {
+    forge_doctor_for(connection, access.hourly_request_limit, now_unix, |_| true)
+}
+
+fn forge_doctor_for(
+    connection: &rusqlite::Connection,
+    limit: u32,
+    now_unix: u64,
+    applies: impl Fn(&ForgeObjectKey) -> bool,
+) -> Option<thala_domain::projection::DoctorEntry> {
     let degraded = |detail: String| thala_domain::projection::DoctorEntry {
         kind: thala_domain::projection::DoctorKind::ForgeDegraded,
         claim: None,
@@ -391,13 +416,13 @@ pub(crate) fn forge_doctor_from_store(
         Ok(pending) => pending,
         Err(error) => return Some(degraded(format!("forge state unavailable: {error}"))),
     };
-    if pending.is_empty() {
+    if !pending.iter().any(|request| applies(&request.key)) {
         return None;
     }
     let budget = match thala_store::facts::load_external_api_budget(
         connection,
         now_unix,
-        access.hourly_request_limit,
+        limit,
         FORGE_WINDOW_SECS,
     ) {
         Ok(budget) => budget,
@@ -435,7 +460,20 @@ fn service_pending_with_clock<F>(
     connection: &rusqlite::Connection,
     access: &ForgeAccessRecord,
     port: &dyn ForgePort,
+    now_unix: F,
+) -> io::Result<()>
+where
+    F: FnMut() -> u64,
+{
+    service_selected_pending(connection, now_unix, |key| {
+        key.repo_object().is_none().then_some((access, port))
+    })
+}
+
+fn service_selected_pending<'a, F>(
+    connection: &rusqlite::Connection,
     mut now_unix: F,
+    select: impl Fn(&ForgeObjectKey) -> Option<(&'a ForgeAccessRecord, &'a dyn ForgePort)>,
 ) -> io::Result<()>
 where
     F: FnMut() -> u64,
@@ -449,6 +487,9 @@ where
     let requests =
         thala_store::facts::load_forge_refresh_requests(connection, true).map_err(store_error)?;
     for request in requests {
+        let Some((access, port)) = select(&request.key) else {
+            continue;
+        };
         if connection
             .path()
             .is_some_and(|path| crate::release::maintenance_requested(Path::new(path)))
@@ -533,11 +574,24 @@ fn schedule_periodic_requests(
     access: &ForgeAccessRecord,
     now_unix: u64,
 ) -> io::Result<()> {
+    schedule_periodic_for(connection, access, None, now_unix)
+}
+
+fn schedule_periodic_for(
+    connection: &rusqlite::Connection,
+    access: &ForgeAccessRecord,
+    repo_id: Option<&str>,
+    now_unix: u64,
+) -> io::Result<()> {
     if access.periodic_secs == 0 {
         return Ok(());
     }
     let records = thala_store::facts::load_forge_etags(connection).map_err(store_error)?;
     let provider = ForgeObjectKey("provider:github".into());
+    let provider = match repo_id {
+        Some(repo_id) => provider.for_repo(repo_id),
+        None => provider,
+    };
     let mut keys = records
         .iter()
         .filter(|record| record.key == provider)
@@ -549,9 +603,12 @@ fn schedule_periodic_requests(
     }
     // Coalescing keeps one pending request, while actual PR references retain every live claim's
     // dependency. Periodic responses never extend retention after the last claim closes.
-    let active_dependency_keys =
-        thala_store::facts::load_active_forge_dependency_keys(connection, &access.repo_slug)
-            .map_err(store_error)?;
+    let active_dependency_keys = thala_store::forge::load_active_forge_dependency_keys(
+        connection,
+        &access.repo_slug,
+        repo_id,
+    )
+    .map_err(store_error)?;
     keys.extend(
         active_dependency_keys
             .into_iter()
@@ -672,8 +729,11 @@ where
         // already committed charge is conservative and is never refunded (D-30).
         return Ok(RequestDisposition::Finished);
     }
+    let remote = key
+        .repo_object()
+        .map(|(_, object)| ForgeObjectKey(object.to_owned()));
     let fetched = port.fetch(
-        key,
+        remote.as_ref().unwrap_or(key),
         has_snapshot
             .then(|| previous.as_ref().and_then(|record| record.etag.as_deref()))
             .flatten(),

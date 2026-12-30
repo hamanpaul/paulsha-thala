@@ -125,12 +125,285 @@ pub struct MonitorConsumerRecord {
     pub gid: u32,
 }
 
+/// 清單模式中的單一 repo。每筆只宣告該 repo 擁有的設定。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepoRegistrationRecord {
+    pub repo_id: String,
+    pub repo_dir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forge: Option<ForgeAccessRecord>,
+}
+
+// 明寫空陣列或 null 不可退回舊版的無識別模式。
+fn registered_repos<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<RepoRegistrationRecord>, D::Error> {
+    let repos = Vec::<RepoRegistrationRecord>::deserialize(d)?;
+    if repos.is_empty() {
+        return Err(serde::de::Error::custom("repos 至少要登記一個 repo"));
+    }
+    Ok(repos)
+}
+
+fn valid_repo_id(id: &str) -> bool {
+    id.split('/').count() <= 2
+        && id.split('/').all(|part| {
+            !matches!(part, "" | "." | ".." | ".git")
+                && !part.ends_with('.')
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        })
+}
+
+fn overlap(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+// 拒絕 .git 指標、共用的連結目錄與隱含跳脫。工作目錄可由派工流程稍後建立。
+pub(crate) fn check_directory_chain(path: &Path, allow_missing: bool) -> io::Result<()> {
+    for parent in path.ancestors() {
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        check_directory(parent, allow_missing)?;
+    }
+    Ok(())
+}
+
+fn check_directory(path: &Path, allow_missing: bool) -> io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(info) if info.is_dir() && !info.file_type().is_symlink() => Ok(()),
+        Ok(_) => Err(invalid_config("repo 或工作目錄經過連結或非目錄")),
+        Err(error) if allow_missing && error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+// 尚未種入或啟動時，只有部分上層目錄存在。先解析連結，再依登記規則忽略大小寫。
+fn resolved_repo_path(path: &Path) -> io::Result<PathBuf> {
+    let resolved = crate::worktree::canonicalize_allow_missing(&std::path::absolute(path)?)?;
+    #[cfg(windows)]
+    let resolved = PathBuf::from(strip_verbatim_prefix(&resolved.to_string_lossy()));
+    Ok(PathBuf::from(resolved.to_string_lossy().to_lowercase()))
+}
+
+impl DaemonConfig {
+    // 與 seed-repo.py 同步。清單裡任何一筆 checkout 都不得占用全域可寫資料。
+    fn managed_paths(&self) -> io::Result<BTreeSet<PathBuf>> {
+        let paths = &self.paths;
+        let mut roots = vec![
+            &paths.state_dir,
+            &paths.state_db,
+            &paths.runtime_root,
+            &paths.worktree_root,
+            &paths.isolation_root,
+            &paths.job_home_root,
+            &paths.skill_mount_root,
+            &paths.skill_cache_root,
+            &paths.release_root,
+            &paths.credential_cache_dir,
+            &paths.candidate_test_root,
+            &paths.job_tmp_root,
+            &paths.attempt_objects_root,
+            &paths.release_probe_root,
+            &paths.import_quarantine_root,
+        ];
+        // 受管部署會建立憑證來源目錄。舊 Local 設定可直接讀取 home，不能保留整個 home。
+        if self.seeds_builtin_release()
+            || paths.credential_source_dir != paths.credential_source_home
+        {
+            roots.push(&paths.credential_source_dir);
+        }
+        #[cfg(unix)]
+        {
+            roots.push(&paths.monitor_endpoint);
+            if let Some(consumer) = &self.monitor_consumer {
+                roots.push(&consumer.endpoint);
+            }
+        }
+        let mut reserved = BTreeSet::new();
+        for root in roots {
+            if root.trim().is_empty() {
+                return Err(invalid_config("受管路徑不得為空"));
+            }
+            reserved.insert(PathBuf::from(root.to_lowercase()));
+            reserved.insert(resolved_repo_path(Path::new(root))?);
+        }
+        Ok(reserved)
+    }
+
+    fn validate_repos(&self) -> io::Result<()> {
+        if self.repos.is_empty() {
+            if self.repo_dir.trim().is_empty() {
+                return Err(invalid_config("repo_dir must not be empty"));
+            }
+            return Ok(());
+        }
+        if !self.repo_dir.is_empty() || !self.repo_id.is_empty() || self.forge.is_some() {
+            return Err(invalid_config(
+                "repos 不可與頂層 repo_id、repo_dir 或 forge 混用",
+            ));
+        }
+        let reserved = self.managed_paths()?;
+        let mut seen: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for repo in &self.repos {
+            let id = repo.repo_id.to_ascii_lowercase();
+            let dir = Path::new(&repo.repo_dir);
+            if !valid_repo_id(&id)
+                || !dir.is_absolute()
+                || repo.repo_dir.contains(['\0', '\n', '\r'])
+                || repo.repo_dir.starts_with("//")
+                || dir.parent().is_none()
+                || dir
+                    .components()
+                    .any(|c| c == std::path::Component::ParentDir)
+                || repo
+                    .target_branch
+                    .as_deref()
+                    .is_some_and(|branch| branch.trim().is_empty())
+            {
+                return Err(invalid_config(
+                    "repos 的 repo_id、repo_dir 或 target_branch 無效",
+                ));
+            }
+            // 讀不到的 checkout 由 scoped_repo 單獨拒絕，不能中斷其他 repo。
+            let resolved = resolved_repo_path(dir).ok();
+            let id = PathBuf::from(id);
+            let dir = PathBuf::from(repo.repo_dir.to_lowercase());
+            if reserved.iter().any(|root| {
+                overlap(&dir, root) || resolved.as_ref().is_some_and(|path| overlap(path, root))
+            }) {
+                return Err(invalid_config(format!(
+                    "repo={} 的目錄不得與受管路徑重疊",
+                    repo.repo_id
+                )));
+            }
+            if seen
+                .iter()
+                .any(|(other_id, other_dir)| overlap(&id, other_id) || overlap(&dir, other_dir))
+            {
+                return Err(invalid_config("repos 的識別或目錄重複或互相包含"));
+            }
+            seen.push((id, dir));
+        }
+        Ok(())
+    }
+
+    /// 先以登記清單查找，再建立該 repo 的執行設定。舊版直接借用原設定。
+    pub fn for_repo(&self, repo_id: &str) -> io::Result<std::borrow::Cow<'_, Self>> {
+        if self.repos.is_empty() {
+            if !self.repo_id.is_empty() && self.repo_id != repo_id {
+                return Err(invalid_config("未登記的 repo"));
+            }
+            return Ok(std::borrow::Cow::Borrowed(self));
+        }
+        let repo = self
+            .repos
+            .iter()
+            .find(|entry| entry.repo_id == repo_id)
+            .ok_or_else(|| invalid_config("未登記的 repo"))?;
+        self.scoped_repo(repo, false).map(std::borrow::Cow::Owned)
+    }
+
+    /// 種入前可尚無 checkout，已存在的每層目錄仍須與啟動時通過相同檢查。
+    pub(crate) fn scoped_repo(
+        &self,
+        repo: &RepoRegistrationRecord,
+        allow_missing: bool,
+    ) -> io::Result<Self> {
+        let git = Path::new(&repo.repo_dir).join(".git");
+        check_directory_chain(&git.join("objects"), allow_missing)?;
+        // Git 依需要建立這些目錄。按父子順序各檢查一次，避免 ref、reflog 或 worktree 寫到別處。
+        for relative in [
+            "objects/info",
+            "objects/pack",
+            "worktrees",
+            "refs",
+            "refs/heads",
+            "refs/heads/thala",
+            "refs/thala",
+            "refs/thala/candidates",
+            "refs/thala/ship",
+            "logs",
+            "logs/refs",
+            "logs/refs/heads",
+            "logs/refs/heads/thala",
+            "logs/refs/thala",
+            "logs/refs/thala/candidates",
+            "logs/refs/thala/ship",
+        ] {
+            check_directory(&git.join(relative), true)?;
+        }
+        for relative in ["commondir", "objects/info/alternates"] {
+            match std::fs::symlink_metadata(git.join(relative)) {
+                Ok(_) => return Err(invalid_config("多 repo 需要各自獨立的 Git 物件庫")),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let mut scoped = self.clone();
+        scoped.repos.clear();
+        scoped.repo_id.clone_from(&repo.repo_id);
+        scoped.repo_dir.clone_from(&repo.repo_dir);
+        scoped.forge.clone_from(&repo.forge);
+        for path in [
+            &mut scoped.paths.worktree_root,
+            &mut scoped.paths.isolation_root,
+        ] {
+            let target = Path::new(path).join(REPO_SUBDIR).join(&repo.repo_id);
+            check_directory_chain(&target, true)?;
+            *path = target.to_string_lossy().into_owned();
+        }
+        Ok(scoped)
+    }
+
+    /// 舊版沒有 repo_id 的設定維持既有行為。清單模式一律核對完整識別。
+    pub fn accepts_target(&self, repo_id: &str, branch: &str) -> bool {
+        if self.repos.is_empty() {
+            self.repo_id.is_empty() || repo_id == self.repo_id
+        } else {
+            self.repos.iter().any(|repo| {
+                repo.repo_id == repo_id
+                    && repo
+                        .target_branch
+                        .as_deref()
+                        .map_or(true, |target| target == branch)
+            })
+        }
+    }
+}
+
+/// 舊版 claim 識別不能以點開頭，因此清單目錄不會與舊 claim 撞名。
+pub(crate) const REPO_SUBDIR: &str = ".repos";
+
+/// 清單執行入口只支援同 UID 直接部署，容器仍走原單 repo 的 UID 隔離。
+pub fn load_runtime_config(path: impl AsRef<Path>) -> io::Result<DaemonConfig> {
+    let config = load_config(path)?;
+    if !config.repos.is_empty()
+        && (config.deployment != DeploymentKind::Local || !config.same_uid_execution_enabled)
+    {
+        return Err(invalid_config("多 repo 僅支援同 UID 直接部署"));
+    }
+    Ok(config)
+}
+
 /// Fully injected daemon settings. Environment discovery belongs to bin main.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DaemonConfig {
     pub paths: RuntimePaths,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub repo_dir: String,
+    #[serde(
+        default,
+        deserialize_with = "registered_repos",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub repos: Vec<RepoRegistrationRecord>,
     pub harness_tables: Vec<HarnessCommandTable>,
     /// Resolved absolute harness executable paths selected by bin main.
     #[serde(default)]
@@ -591,9 +864,7 @@ impl DaemonConfig {
         if self.job_task_limit == Some(0) {
             return Err(invalid_config("job_task_limit must be positive"));
         }
-        if self.repo_dir.trim().is_empty() {
-            return Err(invalid_config("repo_dir must not be empty"));
-        }
+        self.validate_repos()?;
         for (harness, executable) in &self.harness_executables {
             if !Path::new(executable).is_absolute() {
                 return Err(invalid_config(format!(
@@ -1026,6 +1297,264 @@ mod tests {
             "inherited_env": {},
             "toolchain_executables": {}
         })
+    }
+
+    #[test]
+    fn m7_repo_config_upgrade_and_two_repo_submit() {
+        use crate::cli::{run_with_output, smoke_submit_record};
+        use std::fs;
+        use std::process::Command;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let paths = runtime_paths_from(root, root);
+        let config = root.join("daemon.json");
+        let input = root.join("claim.json");
+        let alpha = root.join("git/repo");
+        let beta = root.join("git/team/beta");
+        for checkout in [&alpha, &beta] {
+            fs::create_dir_all(checkout).unwrap();
+            assert!(Command::new("git")
+                .args(["init", "-q", "-b", "main"])
+                .current_dir(checkout)
+                .env("HOME", root)
+                .env("XDG_CONFIG_HOME", root)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .status()
+                .unwrap()
+                .success());
+        }
+        fs::create_dir_all(&paths.state_dir).unwrap();
+        let db = thala_store::connection::open_path(Path::new(&paths.state_db)).unwrap();
+        let mut raw = legacy_config_json();
+        raw["paths"] = json!(paths);
+        raw["same_uid_execution_enabled"] = json!(true);
+        raw["repo_id"] = json!("alpha");
+        raw["repo_dir"] = json!(alpha);
+        let submit = |id: &str, repo: &str, branch: &str| {
+            let mut record = smoke_submit_record(repo, id, true).unwrap();
+            record.spec.id = id.into();
+            record.budget.id = id.into();
+            record.target_branch = branch.to_owned();
+            fs::write(&input, serde_json::to_vec(&record).unwrap()).unwrap();
+            run_with_output(
+                [
+                    "submit".into(),
+                    "--file".into(),
+                    input.clone().into_os_string(),
+                ],
+                Some(config.clone().into_os_string()),
+                BTreeMap::new(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+            )
+        };
+        fs::write(&config, raw.to_string()).unwrap();
+        assert_eq!(submit("before", "alpha", "stable"), 0);
+        assert_eq!(submit("unknown", "team/beta", "main"), 2);
+        let old = load_config(&config).unwrap();
+        assert_eq!(Path::new(&old.repo_dir), alpha);
+        assert!(serde_json::to_value(old).unwrap().get("repos").is_none());
+        raw.as_object_mut().unwrap().remove("repo_id");
+        raw.as_object_mut().unwrap().remove("repo_dir");
+        raw["repos"] = json!([
+            {"repo_id":"alpha", "repo_dir":alpha},
+            {"repo_id":"team/beta", "repo_dir":beta, "target_branch":"main"}
+        ]);
+        fs::write(&config, raw.to_string()).unwrap();
+        let mut output = Vec::new();
+        assert_eq!(
+            run_with_output(
+                ["admin".into(), "check-config".into()],
+                Some(config.clone().into_os_string()),
+                BTreeMap::new(),
+                &mut output,
+                &mut Vec::new(),
+            ),
+            0
+        );
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "OK 設定可載入\nrepo=alpha\nrepo=team/beta\n"
+        );
+        assert_eq!(submit("after", "alpha", "stable"), 0);
+        assert_eq!(submit("other", "team/beta", "main"), 0);
+        assert_eq!(submit("wrong", "team/beta", "stable"), 2);
+        assert_eq!(submit("unknown", "missing", "main"), 2);
+        assert_eq!(submit("alias", "TEAM/BETA", "main"), 2);
+        let stored: Vec<(String, String, String)> = db
+            .prepare("SELECT claim_id, repo, target_branch FROM claims ORDER BY created_seq")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            stored,
+            vec![
+                ("before".into(), "alpha".into(), "stable".into()),
+                ("after".into(), "alpha".into(), "stable".into()),
+                ("other".into(), "team/beta".into(), "main".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn m7_repo_config_rejects_ambiguous_or_unsafe_registration() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let config = root.join("daemon.json");
+        let mut raw = legacy_config_json();
+        raw["paths"] = json!(runtime_paths_from(root, root));
+        raw.as_object_mut().unwrap().remove("repo_dir");
+        let a = json!({"repo_id":"alpha", "repo_dir":root.join("a")});
+        let b = json!({"repo_id":"beta", "repo_dir":root.join("b")});
+        raw["repos"] = json!([a, b]);
+        let load = |data: &Value| {
+            std::fs::write(&config, data.to_string()).unwrap();
+            load_config(&config)
+        };
+        assert!(load(&raw).is_ok());
+        for invalid in [json!(null), json!([]), json!([a, a])] {
+            let mut bad = raw.clone();
+            bad["repos"] = invalid;
+            assert!(load(&bad).is_err());
+        }
+        for id in [
+            "",
+            "alpha",
+            "Alpha",
+            "alpha/child",
+            ".",
+            "../b",
+            "a//b",
+            "a/b/c",
+            "b\\a",
+        ] {
+            let mut bad = raw.clone();
+            bad["repos"][1]["repo_id"] = json!(id);
+            assert!(load(&bad).is_err(), "{id}");
+        }
+        for path in [
+            root.join("a"),
+            root.join("a/b"),
+            root.join("../b"),
+            PathBuf::from("b"),
+        ] {
+            let mut bad = raw.clone();
+            bad["repos"][1]["repo_dir"] = json!(path);
+            assert!(load(&bad).is_err(), "{path:?}");
+        }
+        for key in ["repo_id", "repo_dir"] {
+            let mut bad = raw.clone();
+            bad[key] = json!("alpha");
+            assert!(load(&bad).is_err(), "{key}");
+        }
+        raw["repos"][1]["unknown"] = json!(true);
+        assert!(load(&raw).is_err());
+    }
+
+    fn listed_roots(root: &Path) -> Value {
+        let mut raw = legacy_config_json();
+        raw["paths"] = json!(runtime_paths_from(root, root));
+        raw["same_uid_execution_enabled"] = json!(true);
+        raw.as_object_mut().unwrap().remove("repo_dir");
+        raw["repos"] = json!([
+            {"repo_id": "alpha", "repo_dir": root.join("git/repo")},
+            {"repo_id": "beta", "repo_dir": root.join("git/team/beta")},
+        ]);
+        raw
+    }
+
+    #[test]
+    fn m7_repo_config_rejects_overlapping_managed_paths_before_seed() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let checkout = root.join("git/team/beta");
+        let mut raw = listed_roots(root);
+        let config = root.join("daemon.json");
+        let load = |data: &Value| {
+            std::fs::write(&config, data.to_string()).unwrap();
+            load_config(&config)
+        };
+        // 舊 Local 設定的憑證來源 home 可以是整個資料目錄，受管目錄與 repo 是相鄰目錄。
+        assert!(load(&raw).is_ok());
+        for key in [
+            "state_dir",
+            "state_db",
+            "runtime_root",
+            "worktree_root",
+            "isolation_root",
+            "job_home_root",
+            "skill_mount_root",
+            "skill_cache_root",
+            "release_root",
+            "credential_source_dir",
+            "credential_cache_dir",
+            "candidate_test_root",
+            "job_tmp_root",
+            "attempt_objects_root",
+            "release_probe_root",
+            "import_quarantine_root",
+            #[cfg(unix)]
+            "monitor_endpoint",
+        ] {
+            let mut data = raw.clone();
+            for path in [
+                checkout.clone(),
+                checkout.parent().unwrap().to_owned(),
+                checkout.join("child"),
+                checkout.with_file_name("BETA"),
+            ] {
+                data["paths"][key] = json!(path);
+                assert!(load(&data).is_err(), "{key}: {path:?}");
+            }
+            data["paths"][key] = json!(checkout.with_file_name("beta-data"));
+            load(&data).unwrap();
+        }
+        // 受管直接部署的兩個憑證來源欄位都指向獨立目錄，不能當作舊版 home 略過。
+        let mut managed = raw.clone();
+        managed["managed_release"] = json!(true);
+        for key in ["credential_source_dir", "credential_source_home"] {
+            managed["paths"][key] = json!(root.join("credential-source"));
+        }
+        load(&managed).unwrap();
+        managed["repos"][1]["repo_dir"] = json!(root.join("credential-source/beta"));
+        assert!(load(&managed).is_err());
+        assert!(!root.join("git").exists());
+        // 舊單 repo 不套用清單的登記隔離規則。
+        raw.as_object_mut().unwrap().remove("repos");
+        raw["repo_dir"] = json!(checkout);
+        raw["paths"]["state_dir"] = json!(checkout);
+        load(&raw).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn m7_repo_config_rejects_managed_aliases_in_both_directions() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let dir = root.join("git/team");
+        std::fs::create_dir_all(&dir).unwrap();
+        let alias = root.join("alias");
+        symlink(&dir, &alias).unwrap();
+        let check = |data: Value| {
+            let config: DaemonConfig = serde_json::from_value(data).unwrap();
+            assert!(config.validate().is_err());
+        };
+        let mut raw = listed_roots(root);
+        raw["paths"]["state_db"] = json!(alias.join("beta/store.sqlite"));
+        check(raw);
+        let mut raw = listed_roots(root);
+        raw["repos"][1]["repo_dir"] = json!(alias.join("cache/new"));
+        raw["paths"]["credential_cache_dir"] = json!(dir.join("cache"));
+        check(raw);
+        let mut raw = listed_roots(root);
+        raw["monitor_consumer"] = json!({"endpoint": alias.join("beta/consumer.sock"), "gid": 33});
+        check(raw);
+        assert!(!dir.join("beta").exists());
     }
 
     fn parse_with_limits(limits: Value) -> DaemonConfig {

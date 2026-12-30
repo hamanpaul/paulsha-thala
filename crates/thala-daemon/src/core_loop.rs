@@ -30,7 +30,7 @@ use thala_domain::projection::TickStatsView;
 use thala_domain::ship_candidate::{ShipCandidate, TargetTip};
 use thala_domain::skill::SkillListSnapshot;
 use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
-use thala_git::cli::GitCli;
+use thala_git::cli::{GitCli, GitCliError};
 use thala_store::connection::{Connection, StoreConnectionReceipt};
 use thala_store::write::DispatchRecord;
 
@@ -89,8 +89,10 @@ pub fn run_core(
     {
         eprintln!("{}", entry.detail);
     }
-    let git =
-        GitCli::open(&config.repo_dir).map_err(|error| io::Error::other(error.to_string()))?;
+    if !config.repos.is_empty() && isolation != JobIsolation::SameUidOptIn {
+        return Err(io::Error::other("多 repo 僅支援同 UID 直接部署"));
+    }
+    let git = single_git(&config)?;
 
     let mut nonce_bytes = [0_u8; 16];
     getrandom::fill(&mut nonce_bytes).map_err(|error| io::Error::other(error.to_string()))?;
@@ -129,8 +131,9 @@ pub(crate) fn run_loop(
     runtime_instance_id: String,
     isolation: JobIsolation,
     connection: StoreConnectionReceipt,
-    mut git: GitCli,
+    git: impl Into<Option<GitCli>>,
 ) -> io::Result<()> {
+    let mut git = git.into();
     let interval = Duration::from_millis(config.tick_interval_ms.max(1));
     let state_dir = PathBuf::from(&config.paths.state_dir);
     let tick_path = state_dir.join("core-tick.json");
@@ -178,7 +181,7 @@ pub(crate) fn run_loop(
             &config,
             &runtime_instance_id,
             isolation,
-            &mut git,
+            git.as_mut(),
             &mut target_tips,
             &slowest_claim_ms,
         );
@@ -407,12 +410,71 @@ fn restore_expired_authorizations(connection: &Connection, now: u64) -> io::Resu
     Ok(())
 }
 
-fn run_tick_with_timing(
+/// 舊設定沿用同一個 checkout。清單每輪重開一次，讓修復後的 repo 自動恢復。
+/// claim 仍照 SQLite 的全域順序走訪，失聯的 repo 不會改用其他 checkout。
+enum TickGit<'a> {
+    Single(&'a mut GitCli),
+    Repos(BTreeMap<&'a str, (Option<&'a str>, GitCli)>),
+}
+
+fn single_git(config: &DaemonConfig) -> io::Result<Option<GitCli>> {
+    config
+        .repos
+        .is_empty()
+        .then(|| GitCli::open(&config.repo_dir).map_err(io::Error::other))
+        .transpose()
+}
+
+impl<'a> TickGit<'a> {
+    fn open(config: &'a DaemonConfig, single: Option<&'a mut GitCli>) -> io::Result<Self> {
+        if config.repos.is_empty() {
+            return single
+                .map(Self::Single)
+                .ok_or_else(|| io::Error::other("缺少單 repo 的 Git checkout"));
+        }
+        let mut repos = BTreeMap::new();
+        for repo in &config.repos {
+            let id = repo.repo_id.as_str();
+            match config
+                .for_repo(id)
+                .and_then(|scoped| GitCli::open(&scoped.repo_dir).map_err(io::Error::other))
+            {
+                Ok(git) => {
+                    repos.insert(id, (repo.target_branch.as_deref(), git));
+                }
+                Err(error) => eprintln!("repo={id} 無法開啟 checkout，暫停處理：{error}"),
+            }
+        }
+        Ok(Self::Repos(repos))
+    }
+
+    fn for_claim(&mut self, claim: &thala_domain::claim::Claim) -> Option<&mut GitCli> {
+        match self {
+            Self::Single(git) => Some(git),
+            Self::Repos(repos) => {
+                let (branch, git) = repos.get_mut(claim.repo.as_ref())?;
+                if branch.is_some_and(|expected| expected != claim.target_branch.as_ref()) {
+                    return None;
+                }
+                Some(git)
+            }
+        }
+    }
+
+    fn single(&self) -> Option<&GitCli> {
+        match self {
+            Self::Single(git) => Some(git),
+            Self::Repos(_) => None,
+        }
+    }
+}
+
+fn run_tick_with_timing<'a>(
     connection: &Connection,
     config: &DaemonConfig,
     runtime_instance_id: &str,
     isolation: JobIsolation,
-    git: &mut GitCli,
+    git: impl Into<Option<&'a mut GitCli>>,
     target_tips: &mut TargetTipWatch,
     slowest_claim_ms: &Cell<u64>,
 ) -> io::Result<()> {
@@ -424,6 +486,7 @@ fn run_tick_with_timing(
     crate::harvest::suspend_after_throttle(connection, config, now).map_err(store_error)?;
     restore_expired_authorizations(connection, now)?;
     let open_claims = thala_store::facts::load_open_claims(connection).map_err(store_error)?;
+    let mut checkouts = TickGit::open(config, git.into())?;
     // A claim that closed no longer needs its unreadable-tip state; dropping it here keeps the
     // set bounded by open claims and lets a reopened-then-unreadable claim print again.
     target_tips
@@ -441,13 +504,33 @@ fn run_tick_with_timing(
             );
             continue;
         }
+        let Some(git) = checkouts.for_claim(claim) else {
+            eprintln!(
+                "repo={} claim {} 的目標未登記或 checkout 暫時無法讀取",
+                claim.repo, claim.id
+            );
+            continue;
+        };
         // The tip sync must precede every loader of this claim's facts (bootstrap_gates included),
         // so facts and launch read the tip as of this tick.
         if let Err(error) = sync_target_tip(connection, git, claim, now, target_tips) {
             eprintln!("目標分支 tip 同步失敗，claim {}：{error}", claim.id);
+            if !config.repos.is_empty() {
+                continue;
+            }
         }
-        if let Err(error) = bootstrap_gates(connection, git, &claim.id) {
-            eprintln!("gate bootstrap failed for {}: {error}", claim.id);
+        let listed = !config.repos.is_empty();
+        if listed && target_tips.unreadable.contains(&claim.id) {
+            continue;
+        }
+        if let Err(error) = bootstrap_gates(connection, git, &claim.id, listed) {
+            eprintln!(
+                "repo={} claim {} 無法載入 gate：{error}",
+                claim.repo, claim.id
+            );
+            if listed {
+                continue;
+            }
         }
         if let Err(error) = process_claim(
             connection,
@@ -492,18 +575,21 @@ fn run_tick_with_timing(
         connection,
         config,
         runtime_instance_id,
-        git,
+        checkouts.single(),
         &process_tree,
         now,
     )?;
     // owner R62：candidate ref 到期回收是 Core 每個 tick 的獨立清理步驟，不屬 worktree 清理；
     // 它逐 ref 記錄錯誤、不回傳 Err，所以與下方 `cleanup::run` 互不阻擋。
-    cleanup::recycle_expired_candidate_refs(connection, git, now);
-    cleanup::run(connection, config)?;
+    cleanup::recycle_for_repos(connection, &mut checkouts, now);
+    cleanup::run(connection, config, &mut checkouts)?;
     for claim in &open_claims {
         if stop_requested(&config.paths.state_dir) {
             return Ok(());
         }
+        let Some(git) = checkouts.for_claim(claim) else {
+            continue;
+        };
         if let Err(error) = crate::harvest::resume_planner_adoptions(connection, git, &claim.id) {
             match error {
                 crate::harvest::PlannerResumeError::Facts(error) => {
@@ -769,14 +855,19 @@ fn process_claim(
     }
     let git_reconciliation_path =
         Path::new(&config.paths.state_dir).join("core-git-operation-reconciliation.json");
-    if reconcile_pending_git_operations_with_state(
+    let Some(changed) = reconcile_pending_git_operations_for_tick(
         connection,
         git,
         &facts,
         Some(&git_reconciliation_path),
         now,
         120,
-    )? {
+    )?
+    else {
+        // 合併結果尚無法驗證，不得以未完成的查詢繼續本輪推導或再次執行。
+        return Ok(());
+    };
+    if changed {
         facts = match load_claim_facts_for_tick(connection, claim, runtime_instance_id, now, config)
         {
             Ok(facts) => facts,
@@ -959,6 +1050,20 @@ fn process_claim(
             &effective_step.trace,
             &forge.repo_slug,
         )?;
+    } else if let Some(repo) = config
+        .repos
+        .iter()
+        .find(|repo| repo.repo_id == facts.claim.repo.as_ref())
+    {
+        if let Some(forge) = repo.forge.as_ref() {
+            forge_intent::request_for_repo(
+                connection,
+                &facts,
+                &effective_step.trace,
+                &forge.repo_slug,
+                Some(&repo.repo_id),
+            )?;
+        }
     }
     let mut view =
         thala_domain::projection::derived_view_for(&effective_step, &facts, &facts.workflow, now);
@@ -1072,13 +1177,19 @@ fn process_claim(
     for (request_id, _) in
         thala_store::facts::load_pending_answer_requests(connection, claim).map_err(store_error)?
     {
-        thala_store::write::apply_answer_request_with_child_allowance_cap(
+        if thala_store::write::apply_answer_request_for_tick(
             connection,
             &request_id,
             &effective_step,
             config.child_allowance_cap.as_ref(),
+            now,
+            config.retention_secs,
         )
-        .map_err(store_error)?;
+        .map_err(store_error)?
+        {
+            persist_terminal_view(connection, claim, now)?;
+            break;
+        }
     }
     Ok(())
 }
@@ -1103,11 +1214,9 @@ fn admit_merged_queue(connection: &Connection, facts: &ClaimFacts, git: &GitCli)
     else {
         return Ok(());
     };
-    let reconciliation = reconcile_merge(
-        operation,
-        ship,
-        &ConflictPreviewHistory::new(facts, git, Some(connection)),
-    );
+    let history = ConflictPreviewHistory::for_merge(facts, git, Some(connection), Some(operation));
+    let reconciliation = reconcile_merge(operation, ship, &history);
+    history.check_queries()?;
     let key = thala_store::merge_queue::key_for(
         facts.claim.repo.clone(),
         facts.claim.target_branch.clone(),
@@ -1336,23 +1445,19 @@ fn derive_core_step_for_tick_once(
                 .retain(|model| model.harness != "pi" || !excluded.contains_key(model));
         }
     }
-    let derive = |facts: &ClaimFacts, git: &mut GitCli| {
-        derive_core_step_with_gate(
-            Some(connection),
-            facts,
-            git,
-            &config.harness_tables,
-            &config.inherited_env,
-        )
-    };
+    // 冷卻只改變選模條件，各次推導都要能完成同一個 claim 的 Git 查詢。
+    let mut history = ConflictPreviewHistory::new(facts, git, Some(connection));
+    history.scrub_environment = Some(&config.inherited_env);
+    let derive =
+        |facts: &ClaimFacts| derive_core_step_with_history(facts, &history, &config.harness_tables);
     let mut derivation = if overlays.is_empty() {
-        derive(&available_facts, git)
+        derive(&available_facts)
     } else {
-        let kept_cooling = matches!(derive(&available_facts, git), Derivation::Continue(step)
+        let kept_cooling = matches!(derive(&available_facts), Derivation::Continue(step)
             if thala_domain::next_step::repair_kept_model(&available_facts, &step)
                 .is_some_and(|model| overlays.iter().any(|(cooling, _, _)| *cooling == model)));
         let mut overlaid = available_facts.into_owned();
-        let mut derive_overlaid = |overlaid: &mut ClaimFacts, retry_after_wait: bool| {
+        let derive_overlaid = |overlaid: &mut ClaimFacts, retry_after_wait: bool| {
             // The domain treats an allowed model without a subscription row as
             // available when it is the first candidate, but only picks a row
             // that says so as the alternative for an unavailable one. Mirror
@@ -1428,13 +1533,20 @@ fn derive_core_step_for_tick_once(
                 } else {
                     // A harvested Retry-After would make the domain answer
                     // WaitingOnly before it ever tries an alternative model.
+                    // 保留先改選、無替代才等待的判斷。只有本輪合成的排除
+                    // 才記成限流，原本已耗盡的 5 小時額度仍保留真實原因。
+                    if !row.five_hour_exhausted {
+                        if let Some(policy) = &mut overlaid.scheduling {
+                            policy.provider_cooldowns.insert(model.clone());
+                        }
+                    }
                     row.rate_limited_retry_after_secs = None;
                     row.five_hour_exhausted = true;
                     row.five_hour_reset_unix =
                         Some(row.five_hour_reset_unix.map_or(*until, |v| v.max(*until)));
                 }
             }
-            derive(overlaid, git)
+            derive(overlaid)
         };
         let first = derive_overlaid(&mut overlaid, kept_cooling);
         let needs_wait = !kept_cooling
@@ -1445,7 +1557,10 @@ fn derive_core_step_for_tick_once(
                     | NextAction::AskMainAgent(_)
             )));
         if needs_wait {
-            // 第二次推導沿用縮小後的授權，只需還原第一次覆寫的訂閱列。
+            // 第二次推導沿用縮小後的授權，還原第一次改選用的訂閱列和冷卻標記。
+            if let Some(policy) = &mut overlaid.scheduling {
+                policy.provider_cooldowns.clear();
+            }
             overlaid
                 .resources
                 .subscriptions
@@ -1455,6 +1570,8 @@ fn derive_core_step_for_tick_once(
             first
         }
     };
+    // GitHistoryPort 的空值無法區分查無資料與查詢失敗。後者不得據以寫入，留給下一輪重新推導。
+    history.check_queries()?;
     if let Derivation::Continue(step) = &mut derivation {
         for trace in step.selection_traces.values_mut() {
             trace.excluded.extend(
@@ -1476,6 +1593,7 @@ fn derive_core_step(
     derive_core_step_with_gate(None, facts, git, harness_tables, &BTreeMap::new())
 }
 
+#[cfg(test)]
 fn derive_core_step_with_gate(
     connection: Option<&Connection>,
     facts: &ClaimFacts,
@@ -1485,8 +1603,15 @@ fn derive_core_step_with_gate(
 ) -> Derivation {
     let mut history = ConflictPreviewHistory::new(facts, git, connection);
     history.scrub_environment = Some(environment);
-    let initial =
-        thala_domain::next_step::derive_next_step(facts, &history, &DeterministicFallback);
+    derive_core_step_with_history(facts, &history, harness_tables)
+}
+
+fn derive_core_step_with_history(
+    facts: &ClaimFacts,
+    history: &dyn thala_domain::ports::GitHistoryPort,
+    harness_tables: &[HarnessCommandTable],
+) -> Derivation {
+    let initial = thala_domain::next_step::derive_next_step(facts, history, &DeterministicFallback);
     let Derivation::Continue(step) = initial else {
         return initial;
     };
@@ -1566,7 +1691,7 @@ fn derive_core_step_with_gate(
             })
         });
     }
-    thala_domain::next_step::derive_next_step(&eligible_facts, &history, &DeterministicFallback)
+    thala_domain::next_step::derive_next_step(&eligible_facts, history, &DeterministicFallback)
 }
 
 /// How often a persistent, identical lookup failure is summarized on stderr.
@@ -1709,6 +1834,7 @@ static LOOKUP_FAILURES: std::sync::Mutex<LookupFailureLog> =
 
 struct ConflictPreviewHistory<'a> {
     git: &'a GitCli,
+    query_error: Cell<Option<GitCliError>>,
     scrub_environment: Option<&'a BTreeMap<String, String>>,
     connection: Option<&'a Connection>,
     merge_intent: io::Result<Option<thala_domain::merge_queue::MergeIntentRecord>>,
@@ -1731,13 +1857,7 @@ impl<'a> ConflictPreviewHistory<'a> {
             .iter()
             .filter(|operation| operation.kind == GitOperationKind::Merge)
             .max_by(|a, b| (a.requested_seq, &a.id).cmp(&(b.requested_seq, &b.id)));
-        let merge_intent = match (connection, operation) {
-            (Some(connection), Some(operation)) => {
-                thala_store::facts::load_merge_intent(connection, &operation.id)
-                    .map_err(store_error)
-            }
-            _ => Ok(None),
-        };
+        let mut history = Self::for_merge(facts, git, connection, operation);
         let resolution_ship_ids = facts
             .candidates
             .iter()
@@ -1746,7 +1866,7 @@ impl<'a> ConflictPreviewHistory<'a> {
                 _ => None,
             })
             .collect::<std::collections::BTreeSet<_>>();
-        let unverified_conflict_trees = facts
+        history.unverified_conflict_trees = facts
             .ship_candidates
             .iter()
             .filter(|ship| ship.conflict.is_some() && resolution_ship_ids.contains(&ship.id))
@@ -1756,10 +1876,9 @@ impl<'a> ConflictPreviewHistory<'a> {
                     .iter()
                     .find(|candidate| candidate.id == ship.source)
                     .and_then(|candidate| {
-                        <GitCli as thala_domain::ports::GitHistoryPort>::commit_of_candidate(
-                            git,
-                            &candidate.identity,
-                        )
+                        history
+                            .query(git.candidate_commit_query(&candidate.identity))
+                            .flatten()
                     })
                     .and_then(|source| {
                         if connection.is_some_and(|connection| {
@@ -1767,24 +1886,40 @@ impl<'a> ConflictPreviewHistory<'a> {
                         }) {
                             return None;
                         }
-                        git.form_ship_candidate_preview_with_conflicts(
+                        history.query(git.conflict_preview_matches(
                             &source,
                             &ship.expected_target.commit,
-                        )
-                        .ok()
+                            &ship.result_tree,
+                            ship.conflict.as_ref(),
+                        ))
                     })
-                    .is_some_and(|(tree, conflict)| {
-                        tree == ship.result_tree && conflict == ship.conflict
-                    });
+                    .unwrap_or(false);
                 (!valid).then(|| ship.result_tree.clone())
             })
             .collect();
+        history
+    }
+
+    fn for_merge(
+        facts: &ClaimFacts,
+        git: &'a GitCli,
+        connection: Option<&'a Connection>,
+        operation: Option<&GitOperation>,
+    ) -> Self {
+        let merge_intent = match (connection, operation) {
+            (Some(connection), Some(operation)) => {
+                thala_store::facts::load_merge_intent(connection, &operation.id)
+                    .map_err(store_error)
+            }
+            _ => Ok(None),
+        };
         Self {
             git,
+            query_error: Cell::new(None),
             scrub_environment: None,
             connection,
             merge_intent,
-            unverified_conflict_trees,
+            unverified_conflict_trees: BTreeSet::new(),
             claim: facts.claim.id.clone(),
             candidate_ids: facts
                 .candidates
@@ -1793,35 +1928,60 @@ impl<'a> ConflictPreviewHistory<'a> {
                 .collect(),
         }
     }
+
+    fn record_error(&self, error: GitCliError) {
+        self.query_error
+            .set(self.query_error.take().or(Some(error)));
+    }
+
+    fn query<T>(&self, result: Result<T, GitCliError>) -> Option<T> {
+        result.map_err(|error| self.record_error(error)).ok()
+    }
+
+    fn check_queries(&self) -> io::Result<()> {
+        if let Err(error) = &self.merge_intent {
+            return Err(io::Error::other(error.to_string()));
+        }
+        self.query_error
+            .take()
+            .map_or(Ok(()), |error| Err(git_error(error)))
+    }
 }
 
 impl thala_domain::ports::GitHistoryPort for ConflictPreviewHistory<'_> {
     fn tip(
         &self,
-        repo: &thala_domain::ids::RepoId,
+        _repo: &thala_domain::ids::RepoId,
         branch: &thala_domain::ids::BranchName,
     ) -> thala_domain::ids::CommitId {
-        thala_domain::ports::GitHistoryPort::tip(self.git, repo, branch)
+        self.query(self.git.branch_tip(branch))
+            .unwrap_or_else(|| thala_domain::ids::CommitId::from(""))
     }
 
     fn contains(
         &self,
-        repo: &thala_domain::ids::RepoId,
+        _repo: &thala_domain::ids::RepoId,
         branch: &thala_domain::ids::BranchName,
         commit: &thala_domain::ids::CommitId,
     ) -> bool {
-        thala_domain::ports::GitHistoryPort::contains(self.git, repo, branch, commit)
+        self.query(self.git.branch_contains(branch, commit))
+            .unwrap_or(false)
     }
 
     fn tree_of(&self, commit: &thala_domain::ids::CommitId) -> Option<thala_domain::ids::TreeId> {
-        thala_domain::ports::GitHistoryPort::tree_of(self.git, commit)
+        // reconcile_merge 在 contains 成功後要求一定有 tree。查詢失敗時以空值維持
+        // 該契約，check_queries 會在寫入前捨棄整次推導。
+        Some(
+            self.query(self.git.tree_id_of(commit))
+                .unwrap_or_else(|| thala_domain::ids::TreeId::from("")),
+        )
     }
 
     fn parents(
         &self,
         commit: &thala_domain::ids::CommitId,
     ) -> Option<Vec<thala_domain::ids::CommitId>> {
-        thala_domain::ports::GitHistoryPort::parents(self.git, commit)
+        self.query(self.git.parents_checked(commit)).flatten()
     }
 
     fn relation_to_tip(
@@ -1830,7 +1990,14 @@ impl thala_domain::ports::GitHistoryPort for ConflictPreviewHistory<'_> {
         branch: &thala_domain::ids::BranchName,
         commit: &thala_domain::ids::CommitId,
     ) -> thala_domain::ports::Relation {
-        thala_domain::ports::GitHistoryPort::relation_to_tip(self.git, repo, branch, commit)
+        use thala_domain::ports::Relation;
+        if self.tip(repo, branch) == *commit {
+            Relation::IsTip
+        } else if self.contains(repo, branch, commit) {
+            Relation::Ancestor
+        } else {
+            Relation::NotInHistory
+        }
     }
 
     fn merge_preview(
@@ -1839,21 +2006,23 @@ impl thala_domain::ports::GitHistoryPort for ConflictPreviewHistory<'_> {
         source: &thala_domain::ids::CommitId,
         strategy: thala_domain::ship_candidate::MergeStrategy,
     ) -> thala_domain::ports::MergePreview {
+        let empty = || thala_domain::ports::MergePreview {
+            result_tree: thala_domain::ids::TreeId::from(""),
+            conflicts: Vec::new(),
+        };
         if self
             .connection
             .is_some_and(|connection| !crate::gates::git_effects_open(connection).unwrap_or(false))
         {
-            return thala_domain::ports::MergePreview {
-                result_tree: thala_domain::ids::TreeId::from(""),
-                conflicts: Vec::new(),
-            };
+            return empty();
         }
-        thala_domain::ports::GitHistoryPort::merge_preview(self.git, target, source, strategy)
+        self.query(self.git.merge_preview_checked(target, source, strategy))
+            .unwrap_or_else(empty)
     }
 
     fn find_by_expected_result(
         &self,
-        repo: &thala_domain::ids::RepoId,
+        _repo: &thala_domain::ids::RepoId,
         branch: &thala_domain::ids::BranchName,
         expected_target: &thala_domain::ids::CommitId,
         expected_source: Option<&thala_domain::ids::CommitId>,
@@ -1867,30 +2036,36 @@ impl thala_domain::ports::GitHistoryPort for ConflictPreviewHistory<'_> {
             .ok()?
             .as_ref()
             .map(|intent| ExpectedResult::MergeCommit(intent.planned_commit.clone()));
-        thala_domain::ports::GitHistoryPort::find_by_expected_result(
-            self.git,
-            repo,
+        self.query(self.git.find_by_expected_result_checked(
             branch,
             expected_target,
             expected_source,
             strategy,
             intent_result.as_ref().unwrap_or(expected),
-        )
+        ))
+        .flatten()
     }
 
     fn commit_of_candidate(
         &self,
         candidate: &thala_domain::candidate::CandidateIdentity,
     ) -> Option<thala_domain::ids::CommitId> {
-        thala_domain::ports::GitHistoryPort::commit_of_candidate(self.git, candidate)
+        self.query(self.git.candidate_commit_query(candidate))
+            .flatten()
     }
 
     fn commit_of_candidate_checked(
         &self,
         candidate: &thala_domain::candidate::CandidateIdentity,
     ) -> Result<Option<thala_domain::ids::CommitId>, String> {
-        let result =
-            thala_domain::ports::GitHistoryPort::commit_of_candidate_checked(self.git, candidate);
+        // R102-F20 已把正常啟動後的掃描錯誤轉為 Waiting 診斷。程序無法啟動則中止整輪。
+        let result = self.git.candidate_commit_query(candidate).map_err(|error| {
+            let message = error.to_string();
+            if matches!(error, GitCliError::Start { .. }) {
+                self.record_error(error);
+            }
+            message
+        });
         let candidate_id = self
             .candidate_ids
             .iter()
@@ -1922,7 +2097,14 @@ impl thala_domain::ports::GitHistoryPort for ConflictPreviewHistory<'_> {
         auto_merge: &thala_domain::ids::TreeId,
         resolved: &thala_domain::ids::TreeId,
     ) -> thala_domain::ship_candidate::ResolutionDiff {
-        thala_domain::ports::GitHistoryPort::resolution_diff(self.git, auto_merge, resolved)
+        self.resolution_diff_checked(auto_merge, resolved)
+            .unwrap_or_else(|_| thala_domain::ship_candidate::ResolutionDiff {
+                regions: vec![thala_domain::ship_candidate::DiffRegion {
+                    file: String::new(),
+                    start: 0,
+                    end: 0,
+                }],
+            })
     }
 
     fn resolution_diff_checked(
@@ -1935,7 +2117,13 @@ impl thala_domain::ports::GitHistoryPort for ConflictPreviewHistory<'_> {
                 "conflict preview reconstruction did not match persisted facts for tree {auto_merge}"
             ));
         }
-        thala_domain::ports::GitHistoryPort::resolution_diff_checked(self.git, auto_merge, resolved)
+        self.git
+            .resolution_diff_query(auto_merge, resolved)
+            .map_err(|error| {
+                let message = error.to_string();
+                self.record_error(error);
+                message
+            })?
     }
 
     fn changed_paths(
@@ -1943,11 +2131,12 @@ impl thala_domain::ports::GitHistoryPort for ConflictPreviewHistory<'_> {
         base: &thala_domain::ids::CommitId,
         commit: &thala_domain::ids::CommitId,
     ) -> Option<std::collections::BTreeSet<String>> {
-        thala_domain::ports::GitHistoryPort::changed_paths(self.git, base, commit)
+        self.query(self.git.changed_paths_checked(base, commit))
+            .flatten()
     }
 
     fn reachable(&self, commit: &thala_domain::ids::CommitId) -> Option<bool> {
-        thala_domain::ports::GitHistoryPort::reachable(self.git, commit)
+        self.query(self.git.reachable_checked(commit))
     }
 }
 
@@ -2952,6 +3141,8 @@ fn operation_ref_is_missing(
     Ok(Some(commit_at_ref(git, &reference)?.is_none()))
 }
 
+// 獨立復原只回報是否寫入結果。查詢失敗時保留原先的 pending 狀態。
+#[cfg(test)]
 fn reconcile_pending_git_operations_with_state(
     connection: &Connection,
     git: &GitCli,
@@ -2960,8 +3151,23 @@ fn reconcile_pending_git_operations_with_state(
     now: u64,
     grace_secs: u64,
 ) -> io::Result<bool> {
+    Ok(reconcile_pending_git_operations_for_tick(
+        connection, git, facts, state_path, now, grace_secs,
+    )?
+    .unwrap_or(false))
+}
+
+/// None 表示 Git 查詢未完成，整輪應等待下一次 tick。
+fn reconcile_pending_git_operations_for_tick(
+    connection: &Connection,
+    git: &GitCli,
+    facts: &ClaimFacts,
+    state_path: Option<&Path>,
+    now: u64,
+    grace_secs: u64,
+) -> io::Result<Option<bool>> {
     if !crate::gates::git_effects_open(connection)? {
-        return Ok(false);
+        return Ok(Some(false));
     }
     let mut changed = false;
     for operation in &facts.git_operations {
@@ -2991,14 +3197,14 @@ fn reconcile_pending_git_operations_with_state(
             // A durable intent identifies the exact CAS commit. A different commit with
             // the same tree and parents cannot settle it (D-15 / m4-wp9-r10 (a)). Keep
             // M1's expected-tree recovery only for operations without an M4 intent.
-            let mut reconciliation_operation = operation.clone();
-            if let Some(intent) = thala_store::facts::load_merge_intent(connection, &operation.id)
-                .map_err(store_error)?
-            {
-                reconciliation_operation.expected_result =
-                    Some(ExpectedResult::MergeCommit(intent.planned_commit));
+            let history =
+                ConflictPreviewHistory::for_merge(facts, git, Some(connection), Some(operation));
+            let reconciliation = reconcile_merge(operation, ship, &history);
+            if history.query_error.take().is_some() {
+                return Ok(None);
             }
-            let result = match reconcile_merge(&reconciliation_operation, ship, git) {
+            history.check_queries()?;
+            let result = match reconciliation {
                 MergeReconciliation::Done { .. }
                 | MergeReconciliation::ReceiptMissingRecovered { .. } => {
                     // Keep the missing-receipt V8 path observable, while settling the requested
@@ -3115,7 +3321,7 @@ fn reconcile_pending_git_operations_with_state(
         }
         changed = true;
     }
-    Ok(changed)
+    Ok(Some(changed))
 }
 
 fn repair_succeeded_candidate_ref(
@@ -3644,66 +3850,99 @@ fn bootstrap_gates(
     connection: &Connection,
     git: &GitCli,
     claim: &thala_domain::ids::ClaimId,
+    listed: bool,
 ) -> io::Result<()> {
-    let claim_facts =
-        thala_store::facts::load_claim_facts(connection, claim).map_err(store_error)?;
-    let base = thala_domain::ports::GitHistoryPort::tip(
-        git,
-        &claim_facts.claim.repo,
-        &claim_facts.claim.target_branch,
-    );
-    let paths = git
-        .list_tree_at(&base, ".thala/gates")
-        .map_err(|error| io::Error::other(error.to_string()))?;
-    for path in paths {
-        let Some(filename) = path.strip_prefix(".thala/gates/") else {
-            continue;
-        };
-        if filename.contains('/') || !filename.ends_with(".json") {
-            continue;
-        }
-        let expected_id = filename.trim_end_matches(".json");
-        let Some(bytes) = git
-            .read_blob_at(&base, &path)
-            .map_err(|error| io::Error::other(error.to_string()))?
-        else {
-            continue;
-        };
-        let gate: Gate = match serde_json::from_slice(&bytes) {
-            Ok(gate) => gate,
-            Err(error) => {
-                eprintln!("invalid gate definition at {path}: {error}");
-                continue;
-            }
-        };
-        if gate.id.as_ref() != expected_id || gate.validate().is_err() {
-            eprintln!("gate definition rejected at {path}: file id or gate contract invalid");
-            continue;
-        }
-        if gate
-            .required_environment
-            .lines()
-            .any(|line| line.trim() == "runner=cargo-test")
-            && crate::gate_runner::validate_cargo_test_definition(
-                &gate.how_to_execute,
-                &gate.required_environment,
-            )
-            .is_err()
-        {
-            eprintln!("gate 命令無法由 runner 忠實執行：{path}");
-            continue;
-        }
+    let facts = thala_store::facts::load_claim_facts(connection, claim).map_err(store_error)?;
+    let (base, gates) = target_gates(git, &facts, listed)?;
+    for gate in gates {
         let record = GateRecord {
             content_digest: Digest::of(&gate),
             gate,
             source_commit: base.clone(),
             created_seq: next_facts_seq(connection)?,
         };
-        if let Err(error) = thala_store::write::insert_gate(connection, &record) {
-            eprintln!("gate bootstrap rejected {path}: {error}");
+        if listed {
+            thala_store::write::insert_repo_gate(connection, &facts.claim.repo, &record)
+                .map_err(store_error)?;
+        } else if let Err(error) = thala_store::write::insert_gate(connection, &record) {
+            eprintln!(
+                "gate bootstrap rejected .thala/gates/{}.json: {error}",
+                record.gate.id
+            );
         }
     }
     Ok(())
+}
+
+/// Core 在寫入前核對同一份目標歷史。daemon 在啟動已派工的 job 前重讀，
+/// 避免沿用已被同版改寫的 gate。合法的新版本不更改舊 plan 的 pin。
+pub(crate) fn target_gates(
+    git: &GitCli,
+    facts: &ClaimFacts,
+    listed: bool,
+) -> io::Result<(thala_domain::ids::CommitId, Vec<Gate>)> {
+    let base = git
+        .branch_tip(&facts.claim.target_branch)
+        .map_err(git_error)?;
+    if base.as_ref().is_empty() {
+        return Err(io::Error::other(format!(
+            "目標分支 {} 不存在",
+            facts.claim.target_branch
+        )));
+    }
+    let mut gates = Vec::new();
+    for path in git.list_tree_at(&base, ".thala/gates").map_err(git_error)? {
+        let Some(filename) = path.strip_prefix(".thala/gates/") else {
+            continue;
+        };
+        if filename.contains('/') || !filename.ends_with(".json") {
+            continue;
+        }
+        let Some(bytes) = git.read_blob_at(&base, &path).map_err(git_error)? else {
+            if listed {
+                return Err(io::Error::other(format!("無法讀取 gate {path}")));
+            }
+            continue;
+        };
+        let parsed = parse_gate_definition(filename.trim_end_matches(".json"), &bytes);
+        let gate = match parsed {
+            Ok(gate) => gate,
+            Err(error) if listed => return Err(io::Error::other(format!("{path}：{error}"))),
+            Err(error) => {
+                eprintln!("{path}：{error}");
+                continue;
+            }
+        };
+        if listed
+            && facts.gates.iter().any(|original| {
+                original.id == gate.id && original.revision == gate.revision && original != &gate
+            })
+        {
+            return Err(io::Error::other(format!("{path} 的內容與已登記的版本不符")));
+        }
+        gates.push(gate);
+    }
+    Ok((base, gates))
+}
+
+fn parse_gate_definition(expected_id: &str, bytes: &[u8]) -> io::Result<Gate> {
+    let gate: Gate = serde_json::from_slice(bytes).map_err(io::Error::other)?;
+    if gate.id.as_ref() != expected_id || gate.validate().is_err() {
+        return Err(io::Error::other("gate 識別或定義不符"));
+    }
+    if gate
+        .required_environment
+        .lines()
+        .any(|line| line.trim() == "runner=cargo-test")
+        && crate::gate_runner::validate_cargo_test_definition(
+            &gate.how_to_execute,
+            &gate.required_environment,
+        )
+        .is_err()
+    {
+        return Err(io::Error::other("gate 命令無法由 runner 忠實執行"));
+    }
+    Ok(gate)
 }
 
 /// Remembers, per claim, whether the last tick could not read the target-branch tip. The
@@ -9965,7 +10204,7 @@ mod tests {
 mod cleanup {
     use std::fs;
     use std::io;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
     use thala_domain::digest::Digest;
     use thala_domain::git_operation::{
@@ -9977,8 +10216,9 @@ mod cleanup {
     use thala_git::cli::GitCli;
     use thala_store::connection::Connection;
 
+    use super::TickGit;
     use crate::config::DaemonConfig;
-    use crate::worktree::safe_managed_worktree_path;
+    use crate::worktree::WorktreeRoots;
 
     const DELETE_BRANCH_RETRYABLE_CODE: &str = "delete-branch-retryable";
 
@@ -9990,11 +10230,20 @@ mod cleanup {
         _now_unix: u64,
     ) -> io::Result<()> {
         // 保留舊簽章只為不動既有測試呼叫端；清理已不需要 runtime 資源。
-        run(connection, config)
+        let mut single = super::single_git(config)?;
+        run(
+            connection,
+            config,
+            &mut TickGit::open(config, single.as_mut())?,
+        )
     }
 
     /// Apply Core-owned Git operations after the daemon has durably retired and removed a worktree.
-    pub(super) fn run(connection: &Connection, config: &DaemonConfig) -> io::Result<()> {
+    pub(super) fn run(
+        connection: &Connection,
+        config: &DaemonConfig,
+        checkouts: &mut TickGit,
+    ) -> io::Result<()> {
         let claims = {
             let mut statement = connection
                 .prepare(
@@ -10007,9 +10256,7 @@ mod cleanup {
             rows.collect::<Result<Vec<_>, _>>()
                 .map_err(|error| io::Error::other(error.to_string()))?
         };
-        let mut git = GitCli::open(PathBuf::from(&config.repo_dir))
-            .map_err(|error| io::Error::other(error.to_string()))?;
-        reconcile_pending_candidate_refs(connection, &mut git)?;
+        reconcile_pending_candidate_refs(connection, checkouts)?;
         for claim in claims {
             let claim = thala_domain::ids::ClaimId::from(claim);
             let facts = match thala_store::facts::load_claim_facts(connection, &claim) {
@@ -10019,23 +10266,28 @@ mod cleanup {
                     continue;
                 }
             };
+            let Some(git) = checkouts.for_claim(&facts.claim) else {
+                continue;
+            };
+            let scoped = if config.repos.is_empty() {
+                std::borrow::Cow::Borrowed(config)
+            } else {
+                let Ok(scoped) = config.for_repo(facts.claim.repo.as_ref()) else {
+                    continue;
+                };
+                scoped
+            };
+            let roots = WorktreeRoots {
+                current: Path::new(&scoped.paths.worktree_root),
+                legacy: (!config.repos.is_empty()).then(|| Path::new(&config.paths.worktree_root)),
+            };
             for record in &facts.worktrees {
                 if !record.is_deleted() {
                     continue;
                 }
-                if safe_managed_worktree_path(
-                    Path::new(&config.paths.worktree_root),
-                    &record.intent.path,
-                )
-                .is_err()
-                {
+                let Ok(path) = roots.registered(&record.intent) else {
                     continue;
-                }
-                let path = safe_managed_worktree_path(
-                    Path::new(&config.paths.worktree_root),
-                    &record.intent.path,
-                )
-                .map_err(|error| io::Error::other(error.to_string()))?;
+                };
                 if !matches!(fs::symlink_metadata(&path), Err(error) if error.kind() == io::ErrorKind::NotFound)
                 {
                     continue;
@@ -10099,7 +10351,7 @@ mod cleanup {
                         continue;
                     }
                     if operation.result.is_none() {
-                        execute_delete_branch(connection, &mut git, (*operation).clone())?;
+                        execute_delete_branch(connection, git, (*operation).clone())?;
                         continue;
                     }
                 }
@@ -10138,7 +10390,7 @@ mod cleanup {
                 };
                 thala_store::write::insert_git_operation(connection, &operation)
                     .map_err(store_error)?;
-                execute_delete_branch(connection, &mut git, operation)?;
+                execute_delete_branch(connection, git, operation)?;
             }
         }
         Ok(())
@@ -10149,7 +10401,7 @@ mod cleanup {
     /// at the expected source commit, so replay never creates a second ref.
     fn reconcile_pending_candidate_refs(
         connection: &Connection,
-        git: &mut GitCli,
+        checkouts: &mut TickGit,
     ) -> io::Result<()> {
         let claims = {
             let mut statement = connection
@@ -10166,8 +10418,16 @@ mod cleanup {
         };
         for claim in claims {
             let claim = thala_domain::ids::ClaimId::from(claim);
-            let facts =
-                thala_store::facts::load_claim_facts(connection, &claim).map_err(store_error)?;
+            let facts = match thala_store::facts::load_claim_facts(connection, &claim) {
+                Ok(facts) => facts,
+                Err(error) => {
+                    eprintln!("claim {claim} 無法讀取 candidate ref 清理資料：{error}");
+                    continue;
+                }
+            };
+            let Some(git) = checkouts.for_claim(&facts.claim) else {
+                continue;
+            };
             for operation in facts.git_operations.iter().filter(|operation| {
                 operation.kind == GitOperationKind::CreateCandidateRef && operation.result.is_none()
             }) {
@@ -10291,9 +10551,9 @@ mod cleanup {
     /// 以同一個 `now` 重新判定）。中斷後重啟從三種中間狀態接續、不新增操作。單一 ref 的錯誤只記 log，
     /// 不影響其他 ref 與 claim。每個 tick 只對「結案、未回收、已到期」的 ref 所屬 claim 與有未完成
     /// 回收操作的 claim 載入 facts。
-    pub(super) fn recycle_expired_candidate_refs(
+    pub(super) fn recycle_for_repos(
         connection: &Connection,
-        git: &mut GitCli,
+        checkouts: &mut TickGit,
         now_unix: u64,
     ) {
         let now = i64::try_from(now_unix).unwrap_or(i64::MAX);
@@ -10313,10 +10573,19 @@ mod cleanup {
             }
         };
         for claim in claims {
-            if let Err(error) = recycle_claim_candidate_refs(connection, git, &claim, now) {
+            if let Err(error) = recycle_claim_candidate_refs(connection, checkouts, &claim, now) {
                 eprintln!("Core 無法回收 claim {claim} 的到期 candidate ref：{error}");
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn recycle_expired_candidate_refs(
+        connection: &Connection,
+        git: &mut GitCli,
+        now_unix: u64,
+    ) {
+        recycle_for_repos(connection, &mut TickGit::Single(git), now_unix)
     }
 
     fn expired_candidate_ref_claims(
@@ -10344,13 +10613,16 @@ mod cleanup {
 
     fn recycle_claim_candidate_refs(
         connection: &Connection,
-        git: &mut GitCli,
+        checkouts: &mut TickGit,
         claim: &thala_domain::ids::ClaimId,
         now: i64,
     ) -> io::Result<()> {
         // 與 `write::recycle_candidate_ref` 交易內的判定使用同一組輸入：store facts、claims 表的
         // 父 claim 結案狀態與同一個 now。判定較寬會先刪掉 store 拒絕登記的 ref。
         let facts = thala_store::facts::load_claim_facts(connection, claim).map_err(store_error)?;
+        let Some(git) = checkouts.for_claim(&facts.claim) else {
+            return Ok(());
+        };
         let parent_closed = match facts.claim.parent.as_ref() {
             Some(parent) => Some(
                 connection
@@ -11470,9 +11742,24 @@ mod forge_intent {
         trace: &DerivationTrace,
         repo_slug: &str,
     ) -> io::Result<usize> {
+        request_for_repo(connection, facts, trace, repo_slug, None)
+    }
+
+    pub(super) fn request_for_repo(
+        connection: &thala_store::connection::Connection,
+        facts: &ClaimFacts,
+        trace: &DerivationTrace,
+        repo_slug: &str,
+        repo_id: Option<&str>,
+    ) -> io::Result<usize> {
         let keys = thala_domain::forge::forge_refresh_needed(facts, trace, repo_slug, 0);
         let mut requested = 0;
         for key in keys {
+            let key = if let Some(id) = repo_id {
+                key.for_repo(id)
+            } else {
+                key
+            };
             if thala_store::write::request_forge_refresh(
                 connection,
                 &ForgeRefreshIntent {
@@ -12195,8 +12482,16 @@ mod m5_exit_p10b_tests;
 mod m5_r102_f20_tests;
 
 #[cfg(test)]
+#[path = "../tests/m7_git_retry/core_loop_tests.rs"]
+mod m7_git_retry_tests;
+
+#[cfg(test)]
 #[path = "../tests/m5_v8_merge_queue/core_loop_tests.rs"]
 mod m5_v8_merge_queue_tests;
+
+#[cfg(test)]
+#[path = "../tests/m7_final_reject/core_loop_tests.rs"]
+mod m7_final_reject_tests;
 
 /// #111：任何 persona 的 stage 在 current job 結果尚未收集時都只等待，不建立新 attempt。
 #[cfg(test)]
@@ -13006,3 +13301,7 @@ mod authorization_restore_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/m7_repo_routing/core_loop_tests.rs"]
+mod m7_repo_routing_tests;

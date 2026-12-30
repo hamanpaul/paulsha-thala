@@ -151,6 +151,32 @@ pub fn build_input_kind(input: &InputManifest) -> BuildInputKind {
     }
 }
 
+/// 啟動、收取與中斷後的隔離共用同一筆 claim 登記。不要用工作目錄或 wrapper 輸入推斷 repo。
+pub(crate) fn job_repo_config<'a>(
+    connection: &Connection,
+    config: &'a crate::config::DaemonConfig,
+    job: &Job,
+) -> io::Result<std::borrow::Cow<'a, crate::config::DaemonConfig>> {
+    if config.repos.is_empty() {
+        return Ok(std::borrow::Cow::Borrowed(config));
+    }
+    let (repo, target): (String, String) = connection
+        .query_row(
+            "SELECT repo, target_branch FROM claims WHERE claim_id = ?1",
+            [job.claim.as_ref()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(store_io)?;
+    if !config.accepts_target(&repo, &target) {
+        return Err(invalid_data(format!(
+            "repo={repo} 或目標分支 {target} 未登記"
+        )));
+    }
+    config
+        .for_repo(&repo)
+        .map_err(|error| io::Error::new(error.kind(), format!("repo={repo} 目錄無法使用：{error}")))
+}
+
 /// Launch current Ready jobs after their durable facts, pinned inputs, and quota freshness have
 /// been rechecked. Harnesses whose quota observation is stale are returned for an async refresh.
 #[allow(clippy::too_many_arguments)]
@@ -216,6 +242,20 @@ pub fn launch_ready_jobs_with_runtime_timeout(
         if daemon_shutdown_requested() {
             break;
         }
+        let scoped = match job_repo_config(connection, config, &job) {
+            Ok(scoped) => scoped,
+            Err(error) => {
+                doctor_entries.push(DoctorEntry {
+                    kind: thala_domain::projection::DoctorKind::WorktreeAddFailed,
+                    claim: Some(job.claim.clone()),
+                    job: Some(job.r#ref.clone()),
+                    detail: error.to_string(),
+                });
+                continue;
+            }
+        };
+        let listed = !config.repos.is_empty();
+        let config = scoped.as_ref();
         #[cfg(windows)]
         if job.shell == thala_domain::job::Shell::PowerShell {
             if let Err(error) = check_powershell_supported(config) {
@@ -260,6 +300,23 @@ pub fn launch_ready_jobs_with_runtime_timeout(
                 continue;
             }
         };
+        if listed {
+            let checked = thala_git::cli::GitCli::open(&config.repo_dir)
+                .map_err(io::Error::other)
+                .and_then(|git| crate::core_loop::target_gates(&git, &facts, true));
+            if let Err(error) = checked {
+                doctor_entries.push(DoctorEntry {
+                    kind: thala_domain::projection::DoctorKind::GateInvalid,
+                    claim: Some(job.claim.clone()),
+                    job: Some(job.r#ref.clone()),
+                    detail: format!(
+                        "error: repo={} 無法核對目標分支的 gate：{error}",
+                        config.repo_id
+                    ),
+                });
+                continue;
+            }
+        }
         let gate_job = job.agent_model.is_local_gate();
         let harness = if gate_job {
             None
@@ -3387,8 +3444,9 @@ fn isolate_unlaunched(
         isolated.retain(|path| !path.starts_with(&candidate));
         isolated.push(&candidate);
     }
+    let scoped = job_repo_config(connection, config, job)?;
     isolate_paths(
-        config,
+        &scoped,
         &format!("launch-abandoned-{}@{}", job.r#ref.job, job.r#ref.attempt),
         &isolated,
     )

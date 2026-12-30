@@ -117,7 +117,7 @@ impl GitCli {
         BuildId::of_candidate(identity)
     }
 
-    pub(crate) fn tree_id_of(&self, commit: &CommitId) -> Result<TreeId, GitCliError> {
+    pub fn tree_id_of(&self, commit: &CommitId) -> Result<TreeId, GitCliError> {
         let revision = OsString::from(format!("{}^{{tree}}", commit.as_ref()));
         let output = self.run([
             OsString::from("rev-parse"),

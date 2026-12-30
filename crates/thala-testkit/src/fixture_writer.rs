@@ -50,6 +50,13 @@ pub fn write_claim_facts_fixture_with_gate_records(
     for budget in &materialized.budgets {
         thala_store::write::insert_budget(connection, budget)?;
     }
+    // 沿用資料庫的序號。先前已有紀錄時，從 1 重新編號會讓舊 gate 早於首張 claim。
+    let before_gates = persisted_sequence(connection)?.0;
+    let multiple_repos: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM claims WHERE repo <> ?1)",
+        [materialized.claim.repo.as_ref()],
+        |row| row.get(0),
+    )?;
     let mut explicit_gate_records = gate_records
         .iter()
         .map(|record| (record.gate.identity(), record.clone()))
@@ -66,7 +73,7 @@ pub fn write_claim_facts_fixture_with_gate_records(
                     .cloned()
                     .unwrap_or_else(|| materialized.merge_queue.current_tip.clone()),
                 content_digest: thala_domain::digest::Digest::of(gate),
-                created_seq: Seq(index as u64 + 1),
+                created_seq: Seq(before_gates + index as u64 + 1),
             });
         if record.gate != *gate {
             return Err(StoreError::InvalidData(format!(
@@ -74,7 +81,11 @@ pub fn write_claim_facts_fixture_with_gate_records(
                 gate.id, gate.revision.0
             )));
         }
-        thala_store::write::insert_gate(connection, &record)?;
+        if multiple_repos {
+            thala_store::write::insert_repo_gate(connection, &materialized.claim.repo, &record)?;
+        } else {
+            thala_store::write::insert_gate(connection, &record)?;
+        }
     }
     if !explicit_gate_records.is_empty() {
         return Err(StoreError::InvalidData(

@@ -180,6 +180,96 @@ fn listing_requires_an_exact_repo_and_rejects_divergence_without_touching_either
 }
 
 #[test]
+fn unsafe_object_directories_are_listed_before_fetch_or_pending() {
+    let site = TestRuntime::new().unwrap();
+    let config = common::daemon_config(&site).unwrap();
+    let (source, new) = upstream(&site);
+    let old = checkout(&site);
+    let git = GitCli::open(&site.repo_dir).unwrap();
+    let fanout = &old.as_ref()[..2];
+    let bad_dirs = [
+        ".git/objects",
+        ".git/objects/pack",
+        &format!(".git/objects/{fanout}"),
+    ];
+    for path in bad_dirs {
+        fs::set_permissions(site.repo_dir.join(path), fs::Permissions::from_mode(0o775)).unwrap();
+    }
+    let info = site.repo_dir.join(".git/objects/info");
+    fs::set_permissions(&info, fs::Permissions::from_mode(0o2750)).unwrap();
+    let output = common::cli::run(&site, &config, &["sync-target", &source]).unwrap();
+    let pending = site.repo_dir.join(".git/thala-sync-target.pending");
+    let fetched = git.commit_object_exists(&new).unwrap();
+    assert_eq!(
+        checkout(&site),
+        old,
+        "{output:?} fetched={fetched} pending={}",
+        pending.exists()
+    );
+    assert!(!fetched && !pending.exists());
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let text = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
+    assert_eq!(
+        fs::metadata(&info).unwrap().permissions().mode() & 0o7777,
+        0o2750
+    );
+    for name in bad_dirs {
+        assert!(
+            text.contains(&format!("{name:?}（目前 0775，請設為 0755）")),
+            "{text}"
+        );
+        let path = site.repo_dir.join(name);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+            0o775
+        );
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    invoke(&site, &config, &[&source], 0);
+    assert_eq!(checkout(&site), new);
+    let help = invoke(&site, &config, &["--help"], 0);
+    assert!(
+        help.contains("0 表示只試一次") && help.contains("共享鎖"),
+        "{help}"
+    );
+}
+
+#[test]
+fn object_permissions_are_still_checked_after_the_ref_moves() {
+    let site = TestRuntime::new().unwrap();
+    let mut config = common::daemon_config(&site).unwrap();
+    let (source, new) = upstream(&site);
+    let wrapper = site.root.path().join("git-change-mode");
+    common::executable::write_script(
+        &wrapper,
+        r#"#!/bin/sh
+set -eu
+for arg do
+    if [ "$arg" = fsck ]; then chmod 0775 .git/objects/pack; fi
+done
+exec git "$@"
+"#,
+    );
+    config
+        .inherited_env
+        .insert("THALA_GIT_BIN".into(), wrapper.to_str().unwrap().into());
+    assert!(invoke(&site, &config, &[&source], 4).contains("物件權限"));
+    assert_eq!(checkout(&site), new);
+    let marker = site.repo_dir.join(".git/thala-sync-target.pending");
+    assert!(marker.exists());
+    config.inherited_env.remove("THALA_GIT_BIN");
+    assert!(invoke(&site, &config, &[&source], 3).contains(".git/objects/pack"));
+    assert!(marker.exists());
+    fs::set_permissions(
+        site.repo_dir.join(".git/objects/pack"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    invoke(&site, &config, &[&source], 0);
+    assert!(!marker.exists());
+}
+
+#[test]
 fn failed_fsck_after_cas_blocks_only_that_repo_until_the_same_command_retries() {
     let alpha = TestRuntime::new().unwrap();
     let mut config = common::daemon_config(&alpha).unwrap();

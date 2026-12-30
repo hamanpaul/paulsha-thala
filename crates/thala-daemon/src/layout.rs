@@ -377,6 +377,16 @@ fn is_core_git_lock_file(path: &Path, metadata: &fs::Metadata, core: (u32, u32))
     }
 }
 
+#[cfg(unix)]
+fn shared_object_modes(directory: bool) -> (u32, u32) {
+    // 正規化後的權限與允許自動修正的範圍。
+    if directory {
+        (0o755, 0o2755)
+    } else {
+        (0o444, 0o444)
+    }
+}
+
 /// R105-F8: Core's own Git writes follow the repository's `core.sharedRepository=0640`
 /// and leave fanout directories 2750 and objects 0440. A Core-owned directory or regular
 /// file whose permission bits stay within the contract (setgid allowed on directories)
@@ -398,11 +408,7 @@ fn reconcile_shared_object_mode(
         if metadata.uid() != core.0 || metadata.gid() != core.1 {
             return Ok(Some(metadata));
         }
-        let (expected, allowed) = if file_type.is_dir() {
-            (0o755, 0o2755)
-        } else {
-            (0o444, 0o444)
-        };
+        let (expected, allowed) = shared_object_modes(file_type.is_dir());
         let mode = metadata.permissions().mode() & 0o7777;
         if mode == expected || mode & !allowed != 0 {
             return Ok(Some(metadata));
@@ -450,7 +456,7 @@ fn reject_shared_object_node(
             ));
         }
         let mode = metadata.permissions().mode() & 0o7777;
-        let expected = if metadata.is_dir() { 0o755 } else { 0o444 };
+        let (expected, _) = shared_object_modes(metadata.is_dir());
         if !metadata.is_dir() && !metadata.is_file() {
             return Err(layout_error(path, "is not a regular object or directory"));
         }
@@ -1359,6 +1365,72 @@ mod tests {
     }
 }
 
+/// 唯讀走訪，不跟隨連結。回傳 false 可略過無法進入的目錄。
+#[cfg(unix)]
+fn visit_object_store(
+    root: &Path,
+    mut visit: impl FnMut(&Path, &fs::Metadata) -> bool,
+) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(root)?;
+    if !metadata.file_type().is_dir() {
+        return Err(layout_error(root, "objects 不是一般目錄"));
+    }
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if path != root && error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if visit(&path, &metadata) && metadata.is_dir() {
+            let entries = match fs::read_dir(&path) {
+                Ok(entries) => entries,
+                Err(error) if path != root && error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            for entry in entries {
+                match entry {
+                    Ok(entry) => pending.push(entry.path()),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 同步前唯讀核對，容許 Git 產生的 2750 目錄與 0440 物件。同步後仍由 ensure_shared_objects 修正。
+#[cfg(target_os = "linux")]
+pub(crate) fn sync_object_violations(git_dir: &Path, core: (u32, u32)) -> io::Result<Vec<String>> {
+    use std::os::unix::fs::MetadataExt;
+    let mut violations = Vec::new();
+    visit_object_store(&git_dir.join("objects"), |path, metadata| {
+        let mode = metadata.mode() & 0o7777;
+        let (expected, allowed) = shared_object_modes(metadata.is_dir());
+        let inaccessible = mode & 0o400 == 0 || (metadata.is_dir() && mode & 0o100 == 0);
+        let reason = if !metadata.is_dir() && !metadata.is_file() {
+            "不是一般目錄或檔案".to_owned()
+        } else if (metadata.uid(), metadata.gid()) != core {
+            "擁有者或群組與 .git 不符".to_owned()
+        } else if (inaccessible || mode & !allowed != 0)
+            && !is_core_git_lock_file(path, metadata, core)
+        {
+            format!("目前 {mode:04o}，請設為 {expected:04o}")
+        } else {
+            return true;
+        };
+        let relative = path.strip_prefix(git_dir).expect("objects 位於 .git 下");
+        violations.push(format!(
+            "{:?}（{reason}）",
+            Path::new(".git").join(relative)
+        ));
+        !inaccessible && metadata.uid() == core.0
+    })?;
+    violations.sort();
+    Ok(violations)
+}
+
 /// 唯讀檢查 objects，回傳檢查數與完整違規清單。
 #[cfg(unix)]
 pub(crate) fn inspect_object_store(
@@ -1367,21 +1439,11 @@ pub(crate) fn inspect_object_store(
     container: bool,
 ) -> io::Result<(usize, Vec<(String, String)>)> {
     use std::os::unix::fs::MetadataExt;
-    let metadata = fs::symlink_metadata(root)?;
-    if !metadata.file_type().is_dir() {
-        return Err(layout_error(root, "objects 不是一般目錄"));
-    }
-    let mut pending = vec![root.to_path_buf()];
     let mut checked = 0;
     let mut violations = Vec::new();
-    while let Some(path) = pending.pop() {
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) if path != root && error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
-        };
-        if container && is_core_git_lock_file(&path, &metadata, core) {
-            continue;
+    visit_object_store(root, |path, metadata| {
+        if container && is_core_git_lock_file(path, metadata, core) {
+            return true;
         }
         checked += 1;
         let kind = metadata.file_type();
@@ -1394,7 +1456,7 @@ pub(crate) fn inspect_object_store(
             Some("群組或其他人可寫入")
         } else if mode & 0o400 == 0 || (kind.is_dir() && mode & 0o100 == 0) {
             Some("擁有者缺少讀取或目錄執行權限")
-        } else if container && mode & !(if kind.is_dir() { 0o2755 } else { 0o444 }) != 0 {
+        } else if container && mode & !shared_object_modes(kind.is_dir()).1 != 0 {
             Some("超出容器權限範圍")
         } else {
             None
@@ -1410,21 +1472,8 @@ pub(crate) fn inspect_object_store(
                 reason.to_owned(),
             ));
         }
-        if kind.is_dir() {
-            let entries = match fs::read_dir(&path) {
-                Ok(entries) => entries,
-                Err(error) if path != root && error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
-            };
-            for entry in entries {
-                match entry {
-                    Ok(entry) => pending.push(entry.path()),
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                    Err(error) => return Err(error),
-                }
-            }
-        }
-    }
+        true
+    })?;
     violations.sort_by(|a, b| a.0.cmp(&b.0));
     Ok((checked, violations))
 }
@@ -1462,6 +1511,22 @@ mod post_install_facts_tests {
             container.iter().map(|v| v.0.as_str()).collect::<Vec<_>>(),
             ["bad", "write"]
         );
+        #[cfg(target_os = "linux")]
+        {
+            let hidden = objects.join("hidden");
+            fs::create_dir(&hidden).unwrap();
+            fs::set_permissions(&hidden, fs::Permissions::from_mode(0o000)).unwrap();
+            symlink(root.path(), objects.join("link")).unwrap();
+            assert_eq!(
+                super::sync_object_violations(root.path(), core).unwrap(),
+                [
+                    r#"".git/objects/bad"（目前 0646，請設為 0444）"#,
+                    r#"".git/objects/hidden"（目前 0000，請設為 0755）"#,
+                    r#"".git/objects/link"（不是一般目錄或檔案）"#,
+                    r#"".git/objects/write"（目前 0644，請設為 0444）"#,
+                ]
+            );
+        }
         assert_eq!(
             fs::metadata(objects.join("write"))
                 .unwrap()

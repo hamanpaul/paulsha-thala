@@ -31,35 +31,59 @@ fn database(config: &DaemonConfig) -> Result<StoreConnectionReceipt, CliError> {
 }
 
 #[allow(clippy::incompatible_msrv)]
-fn applied(config: &DaemonConfig) -> Result<[RepoConfigRecord; 2], CliError> {
+fn read_applied(
+    config: &DaemonConfig,
+    name: &str,
+    lock: &str,
+) -> Result<RepoConfigRecord, CliError> {
     let dir = Path::new(&config.paths.state_dir);
-    let read = |name: &str, lock: &str| {
-        const OFFLINE: &str = "請先確認 daemon 與 Core 正在執行，若已變更全域設定請先重啟服務";
-        // 沒有回報時不碰單例鎖，避免恰好擋住服務啟動。重啟後不能採信上一個程序的回報。
-        let applied = read_json::<RepoReportRecord>(dir.join(name)).map_err(|error| {
-            CliError::Rejected(if error.kind() == std::io::ErrorKind::NotFound {
-                OFFLINE
-            } else {
-                "尚未取得 daemon 與 Core 的 repo 登記，請確認服務版本與啟動狀態"
-            })
-        })?;
-        if crate::platform::process_start_time(applied.pid).ok() != Some(applied.process_start_time)
-        {
-            return Err(CliError::Rejected(OFFLINE));
-        }
-        let file = File::open(dir.join(lock)).map_err(|_| CliError::Rejected(OFFLINE))?;
-        if !matches!(
-            file.try_lock_shared(),
-            Err(std::fs::TryLockError::WouldBlock)
-        ) {
-            return Err(CliError::Rejected(OFFLINE));
-        }
-        Ok(applied.repo_config)
-    };
+    const OFFLINE: &str = "請先確認 daemon 與 Core 正在執行，若已變更全域設定請先重啟服務";
+    // 沒有回報時不碰單例鎖，避免恰好擋住服務啟動。重啟後不能採信上一個程序的回報。
+    let applied = read_json::<RepoReportRecord>(dir.join(name)).map_err(|error| {
+        CliError::Rejected(if error.kind() == std::io::ErrorKind::NotFound {
+            OFFLINE
+        } else {
+            "尚未取得 daemon 與 Core 的 repo 登記，請確認服務版本與啟動狀態"
+        })
+    })?;
+    if crate::platform::process_start_time(applied.pid).ok() != Some(applied.process_start_time) {
+        return Err(CliError::Rejected(OFFLINE));
+    }
+    let file = File::open(dir.join(lock)).map_err(|_| CliError::Rejected(OFFLINE))?;
+    if !matches!(
+        file.try_lock_shared(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ) {
+        return Err(CliError::Rejected(OFFLINE));
+    }
+    Ok(applied.repo_config)
+}
+
+fn daemon_report(config: &DaemonConfig) -> Result<RepoConfigRecord, CliError> {
+    read_applied(config, DAEMON_REPOS, "daemon.lock")
+}
+
+fn applied(config: &DaemonConfig) -> Result<[RepoConfigRecord; 2], CliError> {
     Ok([
-        read(DAEMON_REPOS, "daemon.lock")?,
-        read(CORE_REPOS, "core.lock")?,
+        daemon_report(config)?,
+        read_applied(config, CORE_REPOS, "core.lock")?,
     ])
+}
+
+pub(crate) fn offline_message(config: &DaemonConfig) -> Option<&'static str> {
+    // 受管直接部署一定要有本次啟動的回報。未受管 Local 也允許只用 CLI 查閱既有資料庫。
+    if !crate::gates::supports_sync(config) {
+        return None;
+    }
+    let report = Path::new(&config.paths.state_dir).join(DAEMON_REPOS);
+    if !config.managed_release && matches!(report.try_exists(), Ok(false)) {
+        return None;
+    }
+    Some(if daemon_report(config).is_ok() {
+        "daemon 正在執行，但 monitor 無法回應，目前為離線讀取。"
+    } else {
+        "無法確認 daemon 正在執行，目前為離線讀取。"
+    })
 }
 
 fn check_active(config: &DaemonConfig, path: &Path) -> Result<(), CliError> {

@@ -472,7 +472,7 @@ pub(crate) fn run_with_output(
         let _ = writeln!(stderr, "這個命令尚未支援多 repo");
         return 3;
     }
-    match handle_command(&config, &config_path, cli.command, &environment) {
+    match handle_command(&config, &config_path, cli.command, &environment, stderr) {
         Ok(output) => {
             let _ = writeln!(stdout, "{output}");
             0
@@ -575,6 +575,7 @@ fn handle_command(
     config_path: &Path,
     command: Commands,
     environment: &BTreeMap<String, String>,
+    stderr: &mut impl Write,
 ) -> Result<String, CliError> {
     // 正式送件在設定目錄共享鎖內重讀，持有至 SQLite 提交。預覽不取鎖，也不開資料庫。
     #[cfg(target_os = "linux")]
@@ -629,6 +630,9 @@ fn handle_command(
             }
             let claim = claim.map(ClaimId::from);
             let mut status = status_view(config, claim.as_ref())?;
+            if status.degraded {
+                report_offline(config, false, stderr)?;
+            }
             let show_repo = !config.repos.is_empty();
             if show_repo {
                 if status.claims.iter().any(|claim| claim.repo.is_none()) {
@@ -745,9 +749,12 @@ fn handle_command(
                 if strict {
                     reject_strict_doctor_file(config)?;
                 }
-                let mut doctor = doctor_view(config)?;
+                let (mut doctor, offline) = doctor_view(config)?;
                 if strict {
                     reject_doctor_errors(config, &doctor.entries)?;
+                }
+                if offline {
+                    report_offline(config, strict, stderr)?;
                 }
                 let repos = add_live_doctor_counts(config, environment, &mut doctor)?;
                 if strict {
@@ -1690,13 +1697,27 @@ fn reject_strict_doctor_file(config: &DaemonConfig) -> Result<(), CliError> {
     reject_doctor_errors(config, &entries)
 }
 
-fn doctor_view(config: &DaemonConfig) -> Result<DoctorView, CliError> {
+fn report_offline(
+    config: &DaemonConfig,
+    strict: bool,
+    stderr: &mut impl Write,
+) -> Result<(), CliError> {
+    if let Some(message) = repo::offline_message(config) {
+        if strict {
+            return Err(CliError::Rejected(message));
+        }
+        let _ = writeln!(stderr, "{message}");
+    }
+    Ok(())
+}
+
+fn doctor_view(config: &DaemonConfig) -> Result<(DoctorView, bool), CliError> {
     let request = MonitorRequest {
         protocol: MonitorProtocolVersion(3),
         query: MonitorQuery::Doctor,
     };
     match crate::monitor::client::request(&config.paths.monitor_endpoint, &request) {
-        Ok(MonitorReply::Doctor(view)) => Ok(view),
+        Ok(MonitorReply::Doctor(view)) => Ok((view, false)),
         _ => {
             crate::monitor::m4::api_budget::configure(config);
             crate::monitor::m4::forge::configure(config);
@@ -1707,7 +1728,7 @@ fn doctor_view(config: &DaemonConfig) -> Result<DoctorView, CliError> {
                 Path::new(&config.paths.state_dir),
                 Path::new(&config.paths.runtime_root),
             ) {
-                MonitorReply::Doctor(view) => Ok(view),
+                MonitorReply::Doctor(view) => Ok((view, true)),
                 _ => Err(CliError::Store),
             }
         }
@@ -3178,6 +3199,7 @@ mod cc1d_claim_id_tests {
                 Path::new(""),
                 Cli::try_parse_from(args).unwrap().command,
                 &BTreeMap::new(),
+                &mut io::sink(),
             )
         };
         for (time, code) in [(4_000_000_000, 3), (0, 2)] {
@@ -3228,6 +3250,7 @@ mod cc1d_claim_id_tests {
             Path::new(""),
             parsed.command,
             &BTreeMap::new(),
+            &mut io::sink(),
         )
     }
 

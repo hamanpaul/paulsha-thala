@@ -27,7 +27,12 @@ pub(super) enum RepoCommand {
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub(super) use linux::{config_lock, run};
+pub(super) use linux::{config_lock, offline_message, run};
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn offline_message(_: &DaemonConfig) -> Option<&'static str> {
+    None
+}
 
 #[cfg(not(target_os = "linux"))]
 pub(super) fn run(_: &DaemonConfig, _: &Path, _: RepoCommand) -> Result<String, CliError> {

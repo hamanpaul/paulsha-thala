@@ -7,7 +7,7 @@ use common::launch_recovery::{
     make_gate_configuration_valid, ready_launch_fixture_with_valid_gates,
 };
 use common::TestRuntime;
-use thala_daemon::config::{DaemonConfig, RepoConfig};
+use thala_daemon::config::{DaemonConfig, RepoRegistrationRecord};
 use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
 use thala_domain::digest::Digest;
 use thala_domain::gate::GateRecord;
@@ -105,7 +105,7 @@ fn alpha_backlog_cannot_overtake_beta_after_the_shared_slot_is_released() {
     config.repo_dir.clear();
     config.repos = [(alpha_id.as_ref(), &alpha), (beta_id, &beta)]
         .into_iter()
-        .map(|(id, runtime)| RepoConfig {
+        .map(|(id, runtime)| RepoRegistrationRecord {
             repo_id: id.to_owned(),
             repo_dir: runtime.repo_dir.to_str().unwrap().into(),
             target_branch: None,

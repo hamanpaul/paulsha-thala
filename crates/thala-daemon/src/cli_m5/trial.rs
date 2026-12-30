@@ -21,7 +21,15 @@ pub(crate) struct TrialArgs {
 
 impl TrialArgs {
     pub(crate) fn supports_multi_repo(&self) -> bool {
-        matches!(self.command, TrialCommand::Isolation(_))
+        matches!(
+            self.command,
+            TrialCommand::Isolation(_)
+                | TrialCommand::JudgmentStatus
+                | TrialCommand::Reservation(_)
+                | TrialCommand::Freeze(FreezeArgs {
+                    command: FreezeCommand::Status { .. }
+                })
+        )
     }
 }
 

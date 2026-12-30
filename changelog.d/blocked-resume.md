@@ -1,1 +1,2 @@
 - 多 repo 的同 UID 直接部署可用 `trial isolation list` 與 `resolve` 裁決隔離事故。未裁決時暫停該 claim 的啟動，重派與清理使用該 repo 的 checkout 和 worktree。
+- 多 repo 可查核預留、JEV、凍結與 shadow，登記介入、確認程序離場、壓縮稽核，並在停機後還原共用資料庫。

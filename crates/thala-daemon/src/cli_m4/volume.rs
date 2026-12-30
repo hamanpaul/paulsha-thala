@@ -18,6 +18,12 @@ pub(crate) struct VolumeArgs {
     command: VolumeCommand,
 }
 
+impl VolumeArgs {
+    pub(crate) fn is_restore(&self) -> bool {
+        matches!(self.command, VolumeCommand::Restore(_))
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum VolumeCommand {
     #[command(name = "restore-backup")]

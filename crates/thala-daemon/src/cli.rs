@@ -271,6 +271,43 @@ enum Commands {
     M6(crate::cli_m6::M6Command),
 }
 
+impl Commands {
+    // 需要單一 checkout 的安裝、試跑與驗收命令不可使用清單的空 repo_dir。
+    fn supports_multi_repo(&self) -> bool {
+        use crate::cli_m4::M4Command;
+        use crate::cli_m5::M5Command;
+        match self {
+            Self::M4(M4Command::Volume(args)) => args.is_restore(),
+            Self::M5(M5Command::Trial(args)) => args.supports_multi_repo(),
+            Self::Submit { .. }
+            | Self::SyncTarget(_)
+            | Self::M4(
+                M4Command::Admin(_)
+                | M4Command::Drain(_)
+                | M4Command::Intake(_)
+                | M4Command::Budget(_)
+                | M4Command::Retention(_)
+                | M4Command::Forge(_)
+                | M4Command::Health(_)
+                | M4Command::Release(_),
+            )
+            | Self::M5(M5Command::Ops(_) | M5Command::Intervene(_) | M5Command::Shadow(_))
+            | Self::M6(_)
+            | Self::Inspect { .. }
+            | Self::Decide { .. }
+            | Self::Cancel { .. }
+            | Self::Refresh { .. }
+            | Self::Status { .. }
+            | Self::DecisionQueue { .. }
+            | Self::NextStep { .. }
+            | Self::Doctor {
+                exit_gate: false, ..
+            } => true,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum DoctorSubcommand {
     #[command(about = "壓縮已彙總的 mutation audit 明細")]
@@ -400,42 +437,7 @@ pub(crate) fn run_with_output(
             return 4;
         }
     };
-    // 需要單一 checkout 的安裝、試跑與驗收命令不可使用清單的空 repo_dir。
-    use crate::cli_m4::M4Command;
-    use crate::cli_m5::M5Command;
-    if !config.repos.is_empty()
-        && !matches!(&cli.command, Commands::M5(M5Command::Trial(args)) if args.supports_multi_repo())
-        && !matches!(
-            cli.command,
-            Commands::Submit { .. }
-                | Commands::SyncTarget(_)
-                | Commands::M4(
-                    M4Command::Admin(_)
-                        | M4Command::Drain(_)
-                        | M4Command::Intake(_)
-                        | M4Command::Budget(_)
-                        | M4Command::Retention(_)
-                        | M4Command::Forge(_)
-                        | M4Command::Health(_)
-                        | M4Command::Release(_)
-                )
-                | Commands::M5(M5Command::Ops(_))
-                | Commands::M6(_)
-                | Commands::Inspect { .. }
-                | Commands::Decide { .. }
-                | Commands::Cancel { .. }
-                | Commands::Refresh { .. }
-                | Commands::Status { .. }
-                | Commands::DecisionQueue { .. }
-                | Commands::NextStep { .. }
-                | Commands::Doctor {
-                    subcommand: None,
-                    exit_gate: false,
-                    confirm_absent: None,
-                    ..
-                }
-        )
-    {
+    if !config.repos.is_empty() && !cli.command.supports_multi_repo() {
         let _ = writeln!(stderr, "這個命令尚未支援多 repo");
         return 3;
     }

@@ -9087,17 +9087,21 @@ pub fn close_claim_with_retention(
     closure_unix: i64,
     retention_secs: i64,
 ) -> Result<(), StoreError> {
+    let retain_until = candidate_ref_deadline(closure_unix, retention_secs)?;
+    immediate(connection, |tx| {
+        close_claim_tx(tx, claim, closure, closure_unix, retain_until)
+    })
+}
+
+fn candidate_ref_deadline(closure_unix: i64, retention_secs: i64) -> Result<i64, StoreError> {
     if retention_secs < 0 {
         return Err(StoreError::InvalidData(
             "candidate ref retention_secs 不可為負值".into(),
         ));
     }
-    let retain_until = closure_unix
+    closure_unix
         .checked_add(retention_secs)
-        .ok_or_else(|| StoreError::InvalidData("candidate ref retain_until_unix 溢位".into()))?;
-    immediate(connection, |tx| {
-        close_claim_tx(tx, claim, closure, closure_unix, retain_until)
-    })
+        .ok_or_else(|| StoreError::InvalidData("candidate ref retain_until_unix 溢位".into()))
 }
 
 fn close_claim_tx(
@@ -9221,14 +9225,7 @@ pub fn cancel_claim(
 ) -> Result<(), StoreError> {
     let reason =
         NonEmptyString::new(reason).map_err(|error| StoreError::InvalidData(error.to_string()))?;
-    if retention_secs < 0 {
-        return Err(StoreError::InvalidData(
-            "candidate ref retention_secs 不可為負值".into(),
-        ));
-    }
-    let retain_until = now_unix
-        .checked_add(retention_secs)
-        .ok_or_else(|| StoreError::InvalidData("candidate ref retain_until_unix 溢位".into()))?;
+    let retain_until = candidate_ref_deadline(now_unix, retention_secs)?;
     immediate(connection, |tx| {
         require_no_release_switch(tx)?;
         let seq = allocate_seq(tx)?;
@@ -9473,6 +9470,27 @@ pub fn apply_answer_request_with_child_allowance_cap(
     step: &thala_domain::next_step::NextStep,
     child_allowance_cap: Option<&thala_domain::child_claim::ChildClaimAllowanceRecord>,
 ) -> Result<(), StoreError> {
+    // 未提供 daemon 設定的入口沿用重構計畫 §17F.7 的 90 天保留期。
+    apply_answer_request_for_tick(
+        connection,
+        request_id,
+        step,
+        child_allowance_cap,
+        current_unix_seconds(),
+        90 * 86_400,
+    )
+    .map(|_| ())
+}
+
+/// 依本輪下一步套用回答。回傳 true 表示此交易已將最終核准的拒絕決策與結案一起寫入。
+pub fn apply_answer_request_for_tick(
+    connection: &rusqlite::Connection,
+    request_id: &str,
+    step: &thala_domain::next_step::NextStep,
+    child_allowance_cap: Option<&thala_domain::child_claim::ChildClaimAllowanceRecord>,
+    now: u64,
+    retention_secs: u64,
+) -> Result<bool, StoreError> {
     immediate(connection, |tx| {
         let row: (String, String, String, String, Option<String>) = tx.query_row(
             "SELECT claim_id, question_json, answer_json, origin, outcome
@@ -9490,7 +9508,7 @@ pub fn apply_answer_request_with_child_allowance_cap(
         )?;
         let (claim_text, question_json, answer_json, origin_text, prior_outcome) = row;
         if prior_outcome.is_some() {
-            return Ok(());
+            return Ok(false);
         }
         let claim = ClaimId::from(claim_text);
         let origin: DecisionOrigin =
@@ -9499,6 +9517,7 @@ pub fn apply_answer_request_with_child_allowance_cap(
             serde_json::from_slice(question_json.as_bytes())?;
         let answer: AnswerRecord = serde_json::from_str(&answer_json)?;
         let facts = crate::facts::load_claim_facts_in_transaction(tx, &claim)?;
+        let mut final_rejection = None;
         let computed_outcome = if facts.claim.closure.is_some() {
             "claim_closed"
         } else if origin == DecisionOrigin::ManualRecovery {
@@ -9552,6 +9571,17 @@ pub fn apply_answer_request_with_child_allowance_cap(
                                 &decision,
                                 Some(&enum_tag(&origin)?),
                             )?;
+                            // 只有通過本輪 admission 的回答能結案。歷史 reject 決策沒有題目身分。
+                            if let (
+                                thala_domain::next_step::Question::FinalApproval(_),
+                                DecisionKind::Reject { reason },
+                            ) = (&question, decision.kind)
+                            {
+                                final_rejection = Some(Closure::Reject {
+                                    reason,
+                                    decided_by: decision.id,
+                                });
+                            }
                             if let Some(name) = approved_child {
                                 m5::supplement_child_allowance_tx(
                                     tx,
@@ -9589,7 +9619,17 @@ pub fn apply_answer_request_with_child_allowance_cap(
                 "answer request 已處理或不存在".into(),
             ));
         }
-        Ok(())
+        // 先保留這筆回答的 applied。結案會把同一 claim 其他待處理回答標成 claim_closed。
+        if let Some(closure) = final_rejection {
+            let closure_unix = sqlite_units(now, "結案時間")?;
+            let retain_until = candidate_ref_deadline(
+                closure_unix,
+                sqlite_units(retention_secs, "候選保留秒數")?,
+            )?;
+            close_claim_tx(tx, &claim, &closure, closure_unix, retain_until)?;
+            return Ok(true);
+        }
+        Ok(false)
     })
 }
 

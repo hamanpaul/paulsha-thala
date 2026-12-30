@@ -1,4 +1,4 @@
-import json, os, pathlib, subprocess, sys
+import json, os, pathlib, re, subprocess, sys
 
 def git(*args):
     return subprocess.check_output(["git", *map(str, args)], stderr=subprocess.STDOUT, text=True).strip()
@@ -7,18 +7,69 @@ def disable_maintenance(dest):
     git("-C", dest, "config", "gc.auto", "0")
     git("-C", dest, "config", "maintenance.auto", "false")
 
-direct = len(sys.argv) > 4
+def overlaps(a, b):
+    return a == b or a in b.parents or b in a.parents
+
+def repo_dirs(config, direct):
+    # 舊的 repo_id 可省略，沿用原目錄。清單模式先核對全部登記，再選擇要種入的 repo。
+    listed = "repos" in config
+    entries = config.get("repos", [config])
+    if not isinstance(entries, list) or not entries or (listed and {"repo_dir", "repo_id", "forge"} & config.keys()):
+        raise SystemExit(7)
+    result = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise SystemExit(7)
+        name, raw = entry.get("repo_id", ""), entry.get("repo_dir")
+        if not isinstance(raw, str) or any(c in raw for c in "\r\n\0"):
+            raise SystemExit(7)
+        dest = pathlib.Path(raw)
+        if not dest.is_absolute() or ".." in dest.parts or (not direct and pathlib.Path("/git") not in dest.parents):
+            raise SystemExit(7)
+        if any(path.is_symlink() for path in (*reversed(dest.parents), dest)):
+            raise SystemExit(7)
+        if listed:
+            if (not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?", name)
+                    or any(part in (".", "..") for part in name.split("/"))
+                    or entry.keys() - {"repo_id", "repo_dir", "target_branch", "forge"}
+                    or dest == dest.parent or raw.startswith("//")):
+                raise SystemExit(7)
+            for old, path in result.items():
+                if (overlaps(pathlib.Path(name.lower()), pathlib.Path(old.lower()))
+                        or overlaps(pathlib.Path(raw.lower()), pathlib.Path(str(path).lower()))):
+                    raise SystemExit(7)
+            # 已有 checkout 不可連往其他 repo 的 git 目錄或物件庫。
+            meta = dest / ".git"
+            objects = meta / "objects"
+            if (meta.is_symlink() or (meta.exists() and not meta.is_dir())
+                    or (meta / "commondir").exists() or objects.is_symlink()
+                    or (objects / "info/alternates").exists()):
+                raise SystemExit(7)
+        result[name] = dest
+    return result
+
+if sys.argv[1] == "--direct-paths":
+    config = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+    for directory in repo_dirs(config, True).values():
+        print(directory)
+    raise SystemExit(0)
+
+direct = len(sys.argv) > 4 and bool(sys.argv[4])
 config_path = pathlib.Path(sys.argv[4] if direct else "/etc/thala/daemon.json")
 if not direct and not config_path.is_file():
     config_path = pathlib.Path("/opt/thala/daemon.default.json")
-config = json.loads(config_path.read_text())
-dest = pathlib.Path(config["repo_dir"])
-base = pathlib.Path("/git")
-if not dest.is_absolute() or ".." in dest.parts or (not direct and (dest == base or base not in dest.parents)):
-    raise SystemExit(3)
-for parent in [*reversed(dest.parents), dest]:
-    if parent.is_symlink():
-        raise SystemExit(3)
+config = json.loads(config_path.read_text(encoding="utf-8"))
+repos = repo_dirs(config, direct)
+selected = sys.argv[5] if len(sys.argv) > 5 else ""
+if not selected and len(repos) == 1:
+    selected = next(iter(repos))
+if selected not in repos:
+    raise SystemExit(6)
+dest = repos[selected]
+if "repos" in config:
+    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+                "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"):
+        os.environ.pop(key, None)
 if not direct:
     uid, gid = config["core_uid"]
 remote = "/bundle" if not direct and sys.argv[2] == "1" else sys.argv[3]
@@ -38,7 +89,9 @@ if dest.exists() and any(dest.iterdir()):
     print(f"repo={dest} SAME")
     raise SystemExit(0)
 dest.parent.mkdir(parents=True, exist_ok=True)
-git("clone", "--no-hardlinks", "--", remote, dest)
+# 本機 clone 會複製來源的 alternates。多 repo 透過 Git 傳輸，保留各自的物件庫。
+clone_mode = "--no-local" if "repos" in config and sys.argv[2] != "1" else "--no-hardlinks"
+git("clone", clone_mode, "--", remote, dest)
 if git("-c", f"safe.directory={dest}", "-C", dest, "rev-parse", "HEAD") != wanted[0]:
     raise SystemExit(3)
 # clone 只建立 HEAD 的本機分支；把來源其餘分支建立為同名本機分支（HEAD 分支不變）。

@@ -187,7 +187,11 @@ thala_ctl_direct_up_bootstrap() {
       [[ "$current" == "$build" ]] || thala_ctl_refused "runtime 與 THALA_IMAGE 不同；換版請用 upgrade-runtime"
     fi
   fi
-  python3 -I - "$THALA_DIRECT_CONFIG" <<'PYCODE' || thala_ctl_refused "S 目錄無效或無法建立"
+  local repos
+  local -a dirs=()
+  repos="$(thala_ctl_direct_repo_dirs)" || thala_ctl_refused "repo 設定或目錄不符合隔離條件"
+  mapfile -t dirs <<< "$repos"
+  python3 -I - "$THALA_DIRECT_CONFIG" "${dirs[@]}" <<'PYCODE' || thala_ctl_refused "S 目錄無效或無法建立"
 import json, os, stat, sys
 os.umask(0o077)
 try:
@@ -196,7 +200,7 @@ try:
     paths = config['paths']
     state = paths['state_dir']
     for path in (state, os.path.join(state, 'backups'), paths['credential_source_dir'],
-                 config['repo_dir'], paths['runtime_root'], paths['release_root']):
+                 *sys.argv[2:], paths['runtime_root'], paths['release_root']):
         if not isinstance(path, str) or not os.path.isabs(path):
             raise ValueError('目錄必須是絕對路徑')
         os.makedirs(path, mode=0o700, exist_ok=True)

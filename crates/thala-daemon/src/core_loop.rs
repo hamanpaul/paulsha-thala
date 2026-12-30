@@ -3846,73 +3846,97 @@ fn bootstrap_gates(
     claim: &thala_domain::ids::ClaimId,
     listed: bool,
 ) -> io::Result<()> {
-    let claim_facts =
-        thala_store::facts::load_claim_facts(connection, claim).map_err(store_error)?;
-    let base = thala_domain::ports::GitHistoryPort::tip(
-        git,
-        &claim_facts.claim.repo,
-        &claim_facts.claim.target_branch,
-    );
-    let paths = git
-        .list_tree_at(&base, ".thala/gates")
-        .map_err(|error| io::Error::other(error.to_string()))?;
-    for path in paths {
-        let Some(filename) = path.strip_prefix(".thala/gates/") else {
-            continue;
-        };
-        if filename.contains('/') || !filename.ends_with(".json") {
-            continue;
-        }
-        let expected_id = filename.trim_end_matches(".json");
-        let Some(bytes) = git
-            .read_blob_at(&base, &path)
-            .map_err(|error| io::Error::other(error.to_string()))?
-        else {
-            continue;
-        };
-        let gate: Gate = match serde_json::from_slice(&bytes) {
-            Ok(gate) => gate,
-            Err(error) => {
-                eprintln!("invalid gate definition at {path}: {error}");
-                continue;
-            }
-        };
-        if gate.id.as_ref() != expected_id || gate.validate().is_err() {
-            eprintln!("gate definition rejected at {path}: file id or gate contract invalid");
-            continue;
-        }
-        if gate
-            .required_environment
-            .lines()
-            .any(|line| line.trim() == "runner=cargo-test")
-            && crate::gate_runner::validate_cargo_test_definition(
-                &gate.how_to_execute,
-                &gate.required_environment,
-            )
-            .is_err()
-        {
-            eprintln!("gate 命令無法由 runner 忠實執行：{path}");
-            continue;
-        }
+    let facts = thala_store::facts::load_claim_facts(connection, claim).map_err(store_error)?;
+    let (base, gates) = target_gates(git, &facts, listed)?;
+    for gate in gates {
         let record = GateRecord {
             content_digest: Digest::of(&gate),
             gate,
             source_commit: base.clone(),
             created_seq: next_facts_seq(connection)?,
         };
-        let result = if listed {
-            thala_store::write::insert_repo_gate(connection, &claim_facts.claim.repo, &record)
-        } else {
-            thala_store::write::insert_gate(connection, &record)
-        };
-        if let Err(error) = result {
+        if listed {
+            thala_store::write::insert_repo_gate(connection, &facts.claim.repo, &record)
+                .map_err(store_error)?;
+        } else if let Err(error) = thala_store::write::insert_gate(connection, &record) {
             eprintln!(
-                "repo={} 無法登記 gate {path}：{error}",
-                claim_facts.claim.repo
+                "gate bootstrap rejected .thala/gates/{}.json: {error}",
+                record.gate.id
             );
         }
     }
     Ok(())
+}
+
+/// Core 在寫入前核對同一份目標歷史。daemon 在啟動已派工的 job 前重讀，
+/// 避免沿用已被同版改寫的 gate。合法的新版本不更改舊 plan 的 pin。
+pub(crate) fn target_gates(
+    git: &GitCli,
+    facts: &ClaimFacts,
+    listed: bool,
+) -> io::Result<(thala_domain::ids::CommitId, Vec<Gate>)> {
+    let base = git
+        .branch_tip(&facts.claim.target_branch)
+        .map_err(git_error)?;
+    if base.as_ref().is_empty() {
+        return Err(io::Error::other(format!(
+            "目標分支 {} 不存在",
+            facts.claim.target_branch
+        )));
+    }
+    let mut gates = Vec::new();
+    for path in git.list_tree_at(&base, ".thala/gates").map_err(git_error)? {
+        let Some(filename) = path.strip_prefix(".thala/gates/") else {
+            continue;
+        };
+        if filename.contains('/') || !filename.ends_with(".json") {
+            continue;
+        }
+        let Some(bytes) = git.read_blob_at(&base, &path).map_err(git_error)? else {
+            if listed {
+                return Err(io::Error::other(format!("無法讀取 gate {path}")));
+            }
+            continue;
+        };
+        let parsed = parse_gate_definition(filename.trim_end_matches(".json"), &bytes);
+        let gate = match parsed {
+            Ok(gate) => gate,
+            Err(error) if listed => return Err(io::Error::other(format!("{path}：{error}"))),
+            Err(error) => {
+                eprintln!("{path}：{error}");
+                continue;
+            }
+        };
+        if listed
+            && facts.gates.iter().any(|original| {
+                original.id == gate.id && original.revision == gate.revision && original != &gate
+            })
+        {
+            return Err(io::Error::other(format!("{path} 的內容與已登記的版本不符")));
+        }
+        gates.push(gate);
+    }
+    Ok((base, gates))
+}
+
+fn parse_gate_definition(expected_id: &str, bytes: &[u8]) -> io::Result<Gate> {
+    let gate: Gate = serde_json::from_slice(bytes).map_err(io::Error::other)?;
+    if gate.id.as_ref() != expected_id || gate.validate().is_err() {
+        return Err(io::Error::other("gate 識別或定義不符"));
+    }
+    if gate
+        .required_environment
+        .lines()
+        .any(|line| line.trim() == "runner=cargo-test")
+        && crate::gate_runner::validate_cargo_test_definition(
+            &gate.how_to_execute,
+            &gate.required_environment,
+        )
+        .is_err()
+    {
+        return Err(io::Error::other("gate 命令無法由 runner 忠實執行"));
+    }
+    Ok(gate)
 }
 
 /// Remembers, per claim, whether the last tick could not read the target-branch tip. The

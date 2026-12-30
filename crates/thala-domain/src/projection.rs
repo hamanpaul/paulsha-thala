@@ -777,6 +777,7 @@ pub struct StatusView {
 #[serde(rename_all = "snake_case")]
 pub enum DoctorKind {
     SkillInvalid,
+    GateInvalid,
     AgentUnavailable,
     WorktreeKept,
     WorktreeIsolated,

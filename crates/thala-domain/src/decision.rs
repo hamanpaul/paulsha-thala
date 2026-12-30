@@ -294,7 +294,14 @@ pub fn decision_for_answer(
                 })
             }
             (
-                Q::FindingDisposition { evidence, finding },
+                Q::FindingDisposition { evidence, finding }
+                | Q::BuilderBlocker {
+                    blocker:
+                        crate::job::BuilderBlockerRecord {
+                            evidence, finding, ..
+                        },
+                    ..
+                },
                 AnswerRecord::Disposition { disposition },
             ) => Ok(DecisionKind::FindingDispositionOverride {
                 evidence: evidence.clone(),

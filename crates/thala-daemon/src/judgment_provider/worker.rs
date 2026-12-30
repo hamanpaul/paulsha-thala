@@ -68,7 +68,7 @@ pub(crate) struct WorkerEnv {
     pub(crate) result_deadline_secs: u64,
     pub(crate) prices: Vec<PriceRecord>,
     pub(crate) priced_models: BTreeSet<String>,
-    pub(crate) scan_ctx: SecretScanContext,
+    pub(crate) scan_ctx: Arc<Mutex<SecretScanContext>>,
     pub(crate) credential_ok: Arc<dyn Fn() -> bool + Send + Sync>,
     pub(crate) proxy_ok: Arc<dyn Fn() -> bool + Send + Sync>,
 }
@@ -389,7 +389,7 @@ pub(crate) fn worker_tick(
         route_callable && (env.credential_ok)(),
         route_callable && (env.proxy_ok)(),
         &env.priced_models,
-        &env.scan_ctx,
+        &env.scan_ctx.lock().unwrap_or_else(|e| e.into_inner()),
     );
 
     match decision {
@@ -1502,7 +1502,7 @@ mod tests {
                 result_deadline_secs: 3600,
                 prices,
                 priced_models: BTreeSet::new(),
-                scan_ctx: scan_context(),
+                scan_ctx: std::sync::Arc::new(std::sync::Mutex::new(scan_context())),
                 credential_ok: Arc::new(|| panic!("停用記錄仍呼叫 provider")),
                 proxy_ok: Arc::new(|| panic!("停用記錄仍檢查代理")),
             };
@@ -2562,7 +2562,7 @@ mod tests {
             result_deadline_secs: 10_000,
             prices: vec![jev_price()],
             priced_models: priced,
-            scan_ctx: scan,
+            scan_ctx: std::sync::Arc::new(std::sync::Mutex::new(scan)),
             credential_ok: Arc::new(|| true),
             proxy_ok: Arc::new(|| true),
         };
@@ -2671,7 +2671,7 @@ mod tests {
             result_deadline_secs: 10_000,
             prices: vec![jev_price()],
             priced_models: priced_models(),
-            scan_ctx: scan_context(),
+            scan_ctx: std::sync::Arc::new(std::sync::Mutex::new(scan_context())),
             credential_ok: Arc::new(|| true),
             proxy_ok: Arc::new(|| true),
         };
@@ -2780,7 +2780,7 @@ mod tests {
             result_deadline_secs: 10_000,
             prices: vec![price],
             priced_models: priced,
-            scan_ctx: scan,
+            scan_ctx: std::sync::Arc::new(std::sync::Mutex::new(scan)),
             credential_ok: Arc::new(|| true),
             proxy_ok: Arc::new(|| true),
         };
@@ -2873,7 +2873,7 @@ mod tests {
             result_deadline_secs: 10_000,
             prices: vec![jev_price()],
             priced_models: priced,
-            scan_ctx: scan,
+            scan_ctx: std::sync::Arc::new(std::sync::Mutex::new(scan)),
             credential_ok: Arc::new(|| true),
             proxy_ok: Arc::new(|| true),
         };
@@ -3442,7 +3442,7 @@ mod tests {
             result_deadline_secs: 10_000,
             prices: vec![jev_price()],
             priced_models,
-            scan_ctx,
+            scan_ctx: std::sync::Arc::new(std::sync::Mutex::new(scan_ctx)),
             credential_ok: Arc::new(|| true),
             proxy_ok: Arc::new(|| true),
         }
@@ -4361,7 +4361,7 @@ mod tests {
                 .expect("credential sentinel uses an otherwise serializable whitelisted field");
                 let encoded = serde_json::to_vec(&body).unwrap();
                 assert_eq!(
-                    outbound_secret_scan(&encoded, &env.scan_ctx),
+                    outbound_secret_scan(&encoded, &env.scan_ctx.lock().unwrap()),
                     Err(JudgmentPayloadRefusalReason::SecretScanHit)
                 );
             }

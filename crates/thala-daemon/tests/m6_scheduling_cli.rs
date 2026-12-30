@@ -90,6 +90,7 @@ fn test_config(root: &Path) -> DaemonConfig {
     DaemonConfig {
         repos: Vec::new(),
         run_dir: None,
+        repo_reload: None,
         paths,
         repo_dir: dir("repo"),
         harness_tables,

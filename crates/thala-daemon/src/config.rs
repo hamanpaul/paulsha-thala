@@ -148,7 +148,7 @@ fn registered_repos<'de, D: serde::Deserializer<'de>>(
     Ok(repos)
 }
 
-fn valid_repo_id(id: &str) -> bool {
+pub(crate) fn valid_repo_id(id: &str) -> bool {
     id.split('/').count() <= 2
         && id.split('/').all(|part| {
             !matches!(part, "" | "." | ".." | ".git")
@@ -435,6 +435,9 @@ pub struct DaemonConfig {
     /// 行程啟動時注入的執行目錄，不寫入設定檔。
     #[serde(skip)]
     pub run_dir: Option<std::ffi::OsString>,
+    /// 執行中程序持有的設定版本，不接受從 JSON 注入。
+    #[serde(skip)]
+    pub repo_reload: Option<crate::repo_reload::RepoReloadRecord>,
     pub toolchain_executables: BTreeMap<String, String>,
     // M4 additive（§4.11 的 DaemonConfig additive 清單）。每個欄位都有 serde 預設值，
     // 既有設定檔不需修改即可載入（`deny_unknown_fields` 下仍須逐欄宣告）。

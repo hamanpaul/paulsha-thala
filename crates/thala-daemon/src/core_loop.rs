@@ -127,7 +127,7 @@ pub fn run_core(
 const STOP_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 pub(crate) fn run_loop(
-    config: DaemonConfig,
+    mut config: DaemonConfig,
     runtime_instance_id: String,
     isolation: JobIsolation,
     connection: StoreConnectionReceipt,
@@ -156,6 +156,9 @@ pub(crate) fn run_loop(
     m5_shadow_worker_lifecycle(&config);
 
     loop {
+        if config.reload_repos() {
+            git = single_git(&config)?;
+        }
         #[cfg(target_os = "linux")]
         sampler_worker.supervise(&config);
         if stop_requested(&config.paths.state_dir) {
@@ -207,6 +210,7 @@ pub(crate) fn run_loop(
             slow_tick_streak,
         };
         write_json_atomic(&tick_path, &stats)?;
+        config.report_repos(crate::repo_reload::CORE_REPOS);
         if stop_requested(&config.paths.state_dir) {
             break;
         }
@@ -414,7 +418,10 @@ fn restore_expired_authorizations(connection: &Connection, now: u64) -> io::Resu
 /// claim 仍照 SQLite 的全域順序走訪，失聯的 repo 不會改用其他 checkout。
 enum TickGit<'a> {
     Single(&'a mut GitCli, bool),
-    Repos(BTreeMap<&'a str, (Option<&'a str>, GitCli)>),
+    Repos(
+        &'a DaemonConfig,
+        BTreeMap<&'a str, (Option<&'a str>, GitCli)>,
+    ),
 }
 
 fn single_git(config: &DaemonConfig) -> io::Result<Option<GitCli>> {
@@ -445,36 +452,43 @@ impl<'a> TickGit<'a> {
                 Err(error) => eprintln!("repo={id} 無法開啟 checkout，暫停處理：{error}"),
             }
         }
-        Ok(Self::Repos(repos))
+        Ok(Self::Repos(config, repos))
     }
 
     fn for_claim(
         &mut self,
         claim: &thala_domain::claim::Claim,
     ) -> Option<(&mut GitCli, crate::gates::RepoAccess)> {
-        let (git, enabled) = match self {
-            Self::Single(git, enabled) => (&mut **git, *enabled),
-            Self::Repos(repos) => {
+        let (git, enabled, config) = match self {
+            Self::Single(git, enabled) => (&mut **git, *enabled, None),
+            Self::Repos(config, repos) => {
                 let Some((_, git)) = repos.get_mut(claim.repo.as_ref()).filter(|(branch, _)| {
                     !branch.is_some_and(|expected| expected != claim.target_branch.as_ref())
                 }) else {
-                    eprintln!(
-                        "repo={} claim {} 的目標未登記或 checkout 暫時無法讀取",
-                        claim.repo, claim.id
-                    );
+                    // 已取消登記的結案歷史正常保留，不能每輪清理都報錯。
+                    if claim.closure.is_none() {
+                        eprintln!(
+                            "repo={} claim {} 的目標未登記或 checkout 暫時無法讀取",
+                            claim.repo, claim.id
+                        );
+                    }
                     return None;
                 };
-                (git, cfg!(target_os = "linux"))
+                (git, cfg!(target_os = "linux"), Some(*config))
             }
         };
         let access = crate::gates::RepoAccess::try_acquire(&git.repo_dir, enabled)?;
+        // 也保護結案後的 candidate ref 回收。取消登記時不可用舊清單刪除保留的 ref。
+        if config.is_some_and(DaemonConfig::registration_changed) {
+            return None;
+        }
         Some((git, access))
     }
 
     fn single(&self) -> Option<&GitCli> {
         match self {
             Self::Single(git, _) => Some(git),
-            Self::Repos(_) => None,
+            Self::Repos(..) => None,
         }
     }
 }
@@ -517,6 +531,9 @@ fn run_tick_with_timing<'a>(
         let Some((git, _access)) = checkouts.for_claim(claim) else {
             continue;
         };
+        if config.repos.is_empty() && config.registration_changed() {
+            return Ok(());
+        }
         // The tip sync must precede every loader of this claim's facts (bootstrap_gates included),
         // so facts and launch read the tip as of this tick.
         if let Err(error) = sync_target_tip(connection, git, claim, now, target_tips) {

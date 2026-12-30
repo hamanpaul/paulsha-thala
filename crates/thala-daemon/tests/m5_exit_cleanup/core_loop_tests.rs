@@ -744,3 +744,55 @@ fn m5_exit_p8b_r62_ref_waits_for_builder_worktree_deletion_across_restart() {
     reconcile(&site);
     assert_eq!(recycle_operations(&site, &claim), operations);
 }
+
+#[test]
+fn m7_repo_removal_skips_expired_refs_until_readd_then_recycles_only_unreferenced() {
+    use crate::config::RepoRegistrationRecord;
+    let mut site = site();
+    let other = RepoFixture::init(false);
+    let refs = add_claim(&site, "m7-removed", Some(wall_now() - 2 * RETENTION_SECS));
+    let owner = thala_store::facts::load_claim_facts(&site.connection, &refs.claim)
+        .unwrap()
+        .claim
+        .repo;
+    let original = RepoRegistrationRecord {
+        repo_id: owner.to_string(),
+        repo_dir: std::mem::take(&mut site.config.repo_dir),
+        forge: None,
+        target_branch: None,
+    };
+    site.config.same_uid_execution_enabled = true;
+    site.config.repos = vec![RepoRegistrationRecord {
+        repo_id: "other/repo".into(),
+        repo_dir: other.dir.path().to_string_lossy().into_owned(),
+        forge: None,
+        target_branch: None,
+    }];
+    site.config.validate().unwrap();
+    tick(&site, "removed");
+    assert_kept(&site, &refs.free, "已移除 repo 仍保留完整 checkout");
+    assert_kept(&site, &refs.kept, "已移除 repo 仍保留 evidence");
+    assert!(recycle_operations(&site, &refs).is_empty());
+    let removed = crate::disk::collect_refs(&site.config).unwrap();
+    assert!(
+        removed.records.is_empty() && removed.entries.is_empty(),
+        "{removed:?}"
+    );
+    site.config.repos.push(original);
+    site.config.validate().unwrap();
+    tick(&site, "readded");
+    let operations = recycle_operations(&site, &refs);
+    assert_eq!(operations.len(), 1);
+    assert_recycled_by(&site, &refs.free, &operations[0]);
+    assert_kept(&site, &refs.kept, "重加後仍被 evidence 引用");
+    let restored = crate::disk::collect_refs(&site.config).unwrap();
+    assert!(
+        restored
+            .entries
+            .iter()
+            .any(|e| e.detail.contains("candidate ref：1 個")),
+        "{restored:?}"
+    );
+    tick(&site, "readded");
+    assert_eq!(recycle_operations(&site, &refs), operations);
+}

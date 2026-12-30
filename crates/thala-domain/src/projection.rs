@@ -1273,6 +1273,15 @@ pub fn question_label(question: &Question) -> String {
         Question::FindingDisposition { finding, .. } => {
             format!("請主 agent 決定發現事項 {finding} 的處置")
         }
+        Question::BuilderBlocker { blocker, .. } => {
+            use crate::job::BuilderBlockerKind;
+            let kind = match blocker.kind {
+                BuilderBlockerKind::SpecConflict => "與 spec 衝突",
+                BuilderBlockerKind::NotFixableByFileChanges => "無法以檔案變更滿足",
+            };
+            format!("builder 回報{kind}（{}），請主 agent 決定 evidence {} 的 finding {} 如何處置",
+                blocker.reason.as_str(), blocker.evidence, blocker.finding)
+        }
     }
 }
 

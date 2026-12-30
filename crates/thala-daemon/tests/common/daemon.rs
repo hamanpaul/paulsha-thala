@@ -147,6 +147,15 @@ pub fn spawn_daemon_with_env(
     config: &thala_daemon::config::DaemonConfig,
     daemon_env: &[(&str, &str)],
 ) -> io::Result<DaemonProcess> {
+    spawn_with_config_path(runtime, config, daemon_env).map(|(daemon, _)| daemon)
+}
+
+/// 交回這次 daemon 與 Core 實際讀取的檔案，供線上更新登記的測試使用。
+pub fn spawn_with_config_path(
+    runtime: &TestRuntime,
+    config: &thala_daemon::config::DaemonConfig,
+    daemon_env: &[(&str, &str)],
+) -> io::Result<(DaemonProcess, PathBuf)> {
     // The database this daemon opens. It is not always the runtime's default one: a second daemon with its
     // own state_db must not open the first daemon's database.
     common::initialize_test_store(config)?;
@@ -157,6 +166,17 @@ pub fn spawn_daemon_with_env(
         .path()
         .join(format!("daemon-test-config-{sequence}.json"));
     fs::write(&config_path, serde_json::to_vec(config)?)?;
+    let process = spawn_using_file(runtime, config, &config_path, daemon_env)?;
+    Ok((process, config_path))
+}
+
+/// 保留已公布的設定與資料庫，重新啟動同一個測試部署。
+pub fn spawn_using_file(
+    runtime: &TestRuntime,
+    config: &thala_daemon::config::DaemonConfig,
+    config_path: &Path,
+    daemon_env: &[(&str, &str)],
+) -> io::Result<DaemonProcess> {
     let mut command = Command::new(env!("CARGO_BIN_EXE_thala-daemon"));
     command
         .args(["--config", &config_path.to_string_lossy()])

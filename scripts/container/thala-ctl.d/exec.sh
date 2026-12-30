@@ -89,6 +89,17 @@ thala_ctl_exec_root() {
   exit 4
 }
 
+thala_ctl_direct_repo() {
+  local arg
+  for arg in "$@"; do
+    case "$arg" in
+      --) break ;;
+      --config|--config=*) thala_ctl_usage "repo 使用 THALA_DIRECT_CONFIG，不接受 --config" ;;
+    esac
+  done
+  (umask 0022; thala_ctl_exec_mapped repo "$@")
+}
+
 thala_ctl_direct_sync_target() {
   local arg
   for arg in "$@"; do

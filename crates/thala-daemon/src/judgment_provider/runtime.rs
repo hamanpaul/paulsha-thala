@@ -34,6 +34,8 @@ const SLICE: Duration = Duration::from_millis(50);
 
 #[derive(Default)]
 struct Shared {
+    scan: Option<Arc<Mutex<SecretScanContext>>>,
+    scan_config: Option<DaemonConfig>,
     startup: Vec<DoctorEntry>,
     worker: Vec<DoctorEntry>,
     proxy: Vec<DoctorEntry>,
@@ -114,6 +116,16 @@ impl JudgmentRuntimeReceipt {
             proxy,
             thread: Some(thread),
         })
+    }
+
+    /// 清單異動也可能新增 forge 的憑證檔名。更新外送掃描，不中斷進行中的判斷。
+    pub fn reload_repos(&self, config: &DaemonConfig, environment: &BTreeMap<String, String>) {
+        let context = SecretScanContext::for_config(config, environment);
+        let mut shared = lock(&self.shared);
+        if let Some(scan) = &shared.scan {
+            *lock(scan) = context;
+        }
+        shared.scan_config = Some(config.clone());
     }
 
     /// 是否啟動了代理監管（無已註冊 provider → false）。
@@ -295,7 +307,16 @@ impl Maintenance {
             result_deadline_secs: self.config.shadow_result_deadline_secs,
             prices: prices.prices.clone(),
             priced_models,
-            scan_ctx: SecretScanContext::for_config(&self.config, &self.environment),
+            scan_ctx: {
+                let mut shared = lock(&self.shared);
+                let config = shared.scan_config.as_ref().unwrap_or(&self.config);
+                let scan = Arc::new(Mutex::new(SecretScanContext::for_config(
+                    config,
+                    &self.environment,
+                )));
+                shared.scan = Some(Arc::clone(&scan));
+                scan
+            },
             credential_ok: Arc::new(move || credential_ok(&cache_dir) && body_dir_ok(&body_dir)),
             proxy_ok: Arc::new(move || proxy.as_ref().is_some_and(|handle| handle.proxy_ok())),
         };

@@ -8,6 +8,8 @@
 
 ### Added
 
+- Linux 同 UID 直接部署支援 `thala-ctl repo remove`，檢查未結案 claim、未完成 git 操作及存留 worktree，保留 checkout 和歷史。
+
 - 加入同 UID 直接部署的第二個 repo 操作手冊。CLI 與種入會檢查部署及目錄限制，健康檢查按 repo 判斷 forge 刷新是否逾期。以兩個 Git repo 驗證升級、重啟、預留結算、核准及合併。
 
 - 以兩個 repo 的實際派工與同時預留測試，驗證共用的 agent 名額、週額度、API budget 和各 claim 的 budget 上限。
@@ -15,6 +17,12 @@
 - 同 UID 直接部署的單一 Core 能依 claim 讀取各 repo 的目標分支、gate 與 forge，在各自的 Git checkout 派工、收取、合併及清理。清理時讀不到單張 claim 的資料會略過該張，其餘 repo 仍可採納 plan。狀態、決策佇列和診斷會標示 repo。
 
 - Linux 同 UID 直接部署可用 `thala-ctl sync-target` 快轉指定 repo 的目標分支。同步期間其他 repo 可繼續派工與合併，物件完整性與權限檢查通過後才恢復該 repo。
+
+- builder 可回報與 spec 衝突或無法靠檔案變更滿足的 finding。Core 確認檔案未變後，主 agent 會收到對應的 evidence、finding 和理由，有效回報不耗用重試次數。
+
+- Linux 同 UID 直接部署支援 `thala-ctl repo add` 與 `repo list`。daemon 和 Core 重讀登記，新增 repo 時既有 job 繼續執行。
+
+- Linux 同 UID 直接部署可為每個 repo 設置送件授權範本。`submit --from-template` 依 repo 補齊簡式送件，`--dry-run` 預覽完整 JSON，核對後可直接用原有的 `submit --file` 送出。
 
 - 直接部署的 `seed-repo --repo` 可指定已登記的 repo。各 repo 在獨立子目錄建立、盤點和移除 worktree。
 
@@ -27,6 +35,7 @@
 - 登入、執行設定或無隔離事故的沙箱失敗，修復環境並明確修訂該 claim 授權後可再派一次。自動還原、補子額度和父授權收窄不會觸發重派。
 - 重試與對抗審查受阻時，提示列出已用次數、有效上限、最低新值及修訂授權指令。手冊說明各種受阻原因與多 repo 可用指令。
 - 審查失敗且所有 finding 都已標為 `dismissed` 時，Core 請主 agent 逐筆確認。全部維持原判後，reviewer 會收到處置理由並重新審查同一個 candidate，避免反覆詢問或重派 builder。仍有有效 finding 時維持原流程。
+- 多 repo 升級手冊補上主機端 `thala-ctl` 的切換步驟，並分開檢查受管 repo 的 refs、物件和直接改檔，避免把合併後保留的 index 誤判為人工變更。
 - 修正 provider 冷卻時的選模紀錄，將限流與 5 小時額度耗盡分開記錄，保留既有改選與到期恢復行為。
 - Git 查詢暫時失敗時，Core 保留已核准的 plan 及預留中的 gate，恢復後沿用原有 attempt。確認 gate 來源 commit 或目標分支不存在時仍會重新規劃。
 - 啟用選模策略時，因週額度不足而改派的模型，在額度恢復且沒有其他合格候選時可再次選用。已預留的 job 不會因其他模型隨後恢復而被取代。

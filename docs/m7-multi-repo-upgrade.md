@@ -2,13 +2,88 @@
 
 這份手冊適用於已完成安裝的 Linux 受管直接部署。原有 Rust repo 稱為 `alpha`，新增的 Python repo 稱為 `team/beta`。兩者沿用同一個 Core、SQLite、agent 與全域額度。各自有獨立的 checkout、gate 和依目標分支排序的 merge queue。只想更新程式而維持單 repo 時，保留原設定即可。
 
-**先確認適用範圍。** 這次變更需要停機。容器部署仍維持單 repo。直接部署須為 `deployment=local`、`managed_release=true`、`same_uid_execution_enabled=true`。同帳號的 job 能讀取部署憑證和修改另一個 repo 的檔案，只納入可信任的專案。要以同 UID 派工，每張 claim 仍須有 `authorization.same_uid_opt_in=true`，最終核准前依 [M6 Q53](m6-spec.md) 在另一份 checkout 獨立重跑檢查。
+**先確認適用範圍。** 容器部署仍維持單 repo。直接部署須為 `deployment=local`、`managed_release=true`、`same_uid_execution_enabled=true`。同帳號的 job 能讀取部署憑證和修改另一個 repo 的檔案，只納入可信任的專案。要以同 UID 派工，每張 claim 仍須有 `authorization.same_uid_opt_in=true`，最終核准前依 [M6 Q53](m6-spec.md) 在另一份 checkout 獨立重跑檢查。
+
+## 在服務執行中新增 repo
+
+主機的 `thala-ctl`、daemon 和 Core 都須支援 `repo`。用相同版本的原始碼，替換下方 instance 與來源。第 2 節說明如何先在來源提交 gate。來源可以是本機 checkout、含 HEAD 和目標分支的完整 bundle 或 Git URL。不要把憑證寫進 URL。
+
+**首次轉換前先決定是否需要退版。** 指令會在設定目錄以 `0600` 另存原始 `daemon.json`，不覆寫舊備份。換檔本身不寫 SQLite。原 repo 在下一輪就可能寫入新版 gate 鍵，即使 beta 尚無 claim。從第一筆多 repo 寫入起，退回舊版須用轉換前同一時間點的完整備份。若要保留退版能力，先做第 3 節的離線備份並依原狀恢復服務。
+
+```bash
+set -euo pipefail
+instance=example
+export THALA_HOST_ENV="$HOME/.config/thala/$instance/ctl.env"
+ctl="$PWD/scripts/container/thala-ctl"
+src=/srv/projects/beta
+"$ctl" repo list
+"$ctl" repo add --repo team/beta --target-branch main "$src"
+"$ctl" repo list
+"$ctl" exec admin check-config
+"$ctl" exec doctor --strict
+```
+
+省略 `--target-branch` 時按各 claim 的分支處理。若已備妥該 repo 的 forge 設定，可附 `--forge-config FILE`，檔案只含第 4 節說明的 `forge` 物件。指令不推斷 forge 或複製其他 repo 的憑證。原識別為空時，須有唯一可核對的歷史 repo，否則依第 3 節先釐清。
+
+`已登記` 表示 checkout 已種入且設定已換檔。`repo list` 顯示「待載入」時，等下一輪再查。待 daemon 與 Core 都已載入，確認新 repo 的分支及「可派工=是」後再送件。既有派工閘門不會自動解除，實際派工仍看 slot、quota 和 budget。若個別 checkout 損壞，依該列原因修復後再查，其他 repo 繼續執行。
+
+若有未套用的全域變更，先還原該變更或另排重啟。種入失敗時可先用 `git ls-remote "$src"` 檢查來源、存取權、HEAD 與分支。請勿貼出含憑證的輸出。
+
+### 中斷後從保留的 checkout 接續
+
+等鎖逾時或操作中斷時，先查 `repo list`。已登記就等兩個程序載入。尚未登記時用原參數重跑，指令會核對保留的 checkout 與來源的 HEAD、各分支 refs 和物件完整性。
+
+若 checkout 已放妥而上游又有新提交，重跑會列出兩端差異。先核對錯誤訊息裡的受管路徑、repo 身分及分支。確認要保留這份 checkout 時，**用它本身當來源重新登記**，再以原上游為來源[快轉受管分支](#sync-target)。以下接續上面的例子，請依實際路徑調整。
+
+```bash
+kept="$HOME/.local/share/thala/$instance/data/git/team/beta"
+git -C "$kept" show-ref --heads
+"$ctl" repo add --repo team/beta --target-branch main "$kept"
+"$ctl" repo list
+# 等待登記已載入
+"$ctl" sync-target --repo team/beta --branch main "$src"
+```
+
+若分支已分岔，保留受管提交，依同步章節核對差異，勿刪除或覆寫 checkout。強制結束也可能留下與目的目錄同層的 `.thala-add-*` 私有暫存目錄。確認沒有 `repo add` 正在執行、該目錄確屬中斷的種入且未被登記後，才逐一清除。不要用萬用字元批次刪除。
+
+## 在服務執行中移除或重新加入 repo
+
+先停止向要移除的 repo 送件。其餘 repo 不必排空。以下接續上方的 instance 設定。
+
+```bash
+"$ctl" repo list
+"$ctl" repo remove --repo team/beta
+"$ctl" repo list
+"$ctl" exec admin check-config
+"$ctl" exec doctor --strict
+"$ctl" exec status --json
+```
+
+移除只取消登記，保留原 checkout 和 SQLite 歷史。仍可用 `status --claim` 查詢已結案 claim，重新送件前須先加入該 repo。清單只剩一筆時仍用清單格式，最後一筆不能移除。出現「取消登記待載入」時等下一輪再查。確認該 ID 不再列出後，其他 repo 的派工與合併會照原有閘門繼續。
+
+| 拒絕原因 | 下一步 |
+| --- | --- |
+| 未結案 claim、執行中 job 或未完成的 git 操作 | 依印出的識別查詢進度，待工作正常結束及收取後重試。 |
+| 存留 worktree | 核對列出的路徑、SQLite 登記與 `git worktree list`，先讓原有回收流程完成。勿手刪工作目錄或 Git 管理資料。 |
+| 正在同步或同步驗證中斷 | 等同步結束，或重跑原 `sync-target` 完成驗證後再移除。 |
+| 等鎖逾時、全域變更尚未生效 | 依提示稍後重試，或先還原全域變更、另排重啟。其他 repo 保持原狀。 |
+
+記下移除時印出的 checkout 路徑。指令會在設定目錄以 `0600` 保存 `repo-checkout-*.json`，只記錄保留路徑，供原單 repo 或自訂目錄重加時定位。請與設定一同備份。再次加入時請重新指定目標分支及需要的 `--forge-config`。若受管分支有 Thala 自己的合併提交而上游沒有，直接使用上游會列出差異並拒絕。核對保留的版本後以原 checkout 本身登記。
+
+```bash
+kept="$HOME/.local/share/thala/$instance/data/git/team/beta"  # 依移除時印出的路徑調整
+git -C "$kept" show-ref --heads
+"$ctl" repo add --repo team/beta --target-branch main "$kept"
+"$ctl" repo list
+```
+
+重加會沿用原目錄和歷史。候選 ref 恢復按原保留規則回收，仍有 evidence 引用的 ref 繼續保留。上游是否可快轉另依[日常同步上游](#sync-target)判斷。
 
 日常維護請參閱[受阻原因、隔離事故裁決與多 repo 指令範圍](m7-blocked-resume.md)。
 
 ## 1. 記下原部署與目標
 
-以該部署的非 root 帳號在對應版本的 Thala 原始碼根目錄操作。以下用 Bash，先依[直接部署布局](m6-design/wp-a0-direct-deploy.md)替換實際 instance 與路徑。`B` 要在這三個目錄之外，空間足夠且僅部署帳號能讀取。使用既有、可信任的 `ctl.env`，`thala-ctl` 會以 shell 載入它。
+以該部署的非 root 帳號在現役版本的 Thala 原始碼根目錄操作。以下用 Bash，先依[直接部署布局](m6-design/wp-a0-direct-deploy.md)替換實際 instance 與路徑。將 `m7_src` 設為與目標映像同一提交的完整原始碼根目錄。若現役版本已是該提交，可用 `m7_src="$PWD"`。`B` 要在這三個部署目錄之外，空間足夠且僅部署帳號能讀取。使用既有、可信任的 `ctl.env`，`thala-ctl` 會以 shell 載入它。
 
 ```bash
 set -euo pipefail
@@ -19,7 +94,11 @@ S="$HOME/.local/share/thala/$instance/data"
 P="$HOME/.local/share/thala/$instance/runtimes"
 B="$(mktemp -d "$HOME/thala-before-repos.XXXXXXXX")"
 export THALA_HOST_ENV="$C/ctl.env"
-ctl="$PWD/scripts/container/thala-ctl"
+ctl_before="$PWD/scripts/container/thala-ctl"
+ctl="$ctl_before"
+m7_src=/srv/src/thala-m7
+ctl_m7="$m7_src/scripts/container/thala-ctl"
+"$ctl_m7" seed-repo --help | grep -F -- '--repo ID'
 python3 -I scripts/direct/ctl-env.py check --instance "$instance" \
   --config "$C/daemon.json" --runtimes-dir "$P"
 "$ctl" preflight
@@ -34,11 +113,18 @@ python3 -I scripts/direct/ctl-env.py check --instance "$instance" \
 ```bash
 alpha="$S/git/repo"
 readlink "$P/current" > "$B/runtime"
-git -C "$alpha" rev-parse HEAD refs/heads/main > "$B/alpha.refs"
-git -C "$alpha" status --porcelain
+git -C "$alpha" rev-parse HEAD refs/heads/main | tee "$B/alpha.before-drain.refs"
+git -C "$alpha" fsck --full --no-dangling
+git -C "$alpha" diff --name-status --
+git -C "$alpha" ls-files --others
+git -C "$alpha" diff --cached --name-status HEAD --
 ```
 
-若 checkout 有未提交變更、正在換版或仍有不明的派工閘門，先釐清。不要重設 HEAD、重種原 repo 或修改資料庫來通過檢查。
+**以受管 repo 的物件和 refs 核對合併結果。** 將上面的 tip 與種入紀錄及後續核准的分支更新比對。Thala 合併時以舊 tip 為條件更新目標 ref（CAS），保留 index 和工作檔。若 HEAD 指向該分支，最後一行可能顯示看似要撤銷合併的差異。這是正常現象，不能只憑 `git status --porcelain` 有輸出就認定有人改檔。要看合併後的內容，請用 `git -C "$alpha" show refs/heads/main:路徑`。
+
+另查有沒有人直接修改受管目錄。`diff` 不加 `--cached` 會列出工作檔與 index 的差異，`ls-files --others` 會列出未追蹤的檔案（含被忽略的檔案）。若 index 與 HEAD 不同，將 `checkout_base` 設為種入或上次實際檢出時已核對的提交，再用 `git -C "$alpha" diff --cached --name-status "$checkout_base" --` 確認 index 是否仍與當時一致。不要假設基準一定是 HEAD 的上一個提交。
+
+若 refs 無法對上紀錄、`fsck` 失敗、檔案或 index 有來歷不明的變更、正在換版或仍有不明的派工閘門，先釐清。不要重設 HEAD、覆寫工作檔、重種原 repo 或修改資料庫來通過檢查。
 
 ## 2. 在來源 repo 準備 gate
 
@@ -109,7 +195,7 @@ git -C "$src" bundle verify "$B/beta.bundle"
 git bundle list-heads "$B/beta.bundle" HEAD refs/heads/main
 ```
 
-## 3. 排空並建立可退回的離線備份
+## 3. 備援操作，排空並建立可退回的離線備份
 
 繼續暫停送件、外部同步與其他維運作業。`drain` 停止新派工，並等待執行中的 job 與未完成 git 操作歸零。若部署已停機，確認 user unit 與其所有程序都已停止，略過排空與停止指令，直接做離線備份。保留原先停機及派工狀態，未獲准啟動時也略過換版、啟動及送件步驟。
 
@@ -124,14 +210,20 @@ git bundle list-heads "$B/beta.bundle" HEAD refs/heads/main
 "$ctl" down
 ```
 
-服務停止後再次記下原 repo 的狀態，避免排空期間完成的合併造成比對錯誤。
+服務停止後再次記下原 repo 的狀態。與步驟 1 的 `alpha.before-drain.refs` 比對，若有差異，先核對排空期間完成的合併。以停機時的 refs 核對備份。
 
 ```bash
-git -C "$alpha" rev-parse HEAD refs/heads/main > "$B/alpha.refs"
+git -C "$alpha" rev-parse HEAD refs/heads/main | tee "$B/alpha.refs"
+```
+
+確認兩次記錄之間的變化都有依據後，複製並檢查備份。
+
+```bash
 cp -a --reflink=auto -- "$C" "$B/config"
 cp -a --reflink=auto -- "$S" "$B/data"
 cp -a --reflink=auto -- "$P" "$B/runtimes"
 git -C "$B/data/git/repo" rev-parse HEAD refs/heads/main | cmp "$B/alpha.refs" -
+git -C "$B/data/git/repo" fsck --full --no-dangling
 ```
 
 保留整份設定、稽核、SQLite 與其附屬檔、Git 物件和 refs、claim、release 與 runtime。若有自訂目錄在上述路徑之外，另做同一時間點的離線備份。備份含憑證，須限制存取，暫存的 user unit run 目錄不需備份。下例依產生器預設 `paths.state_db` 查詢備份，若實際檔名不同請調整。
@@ -162,7 +254,13 @@ PY
 
 若目前仍使用舊程式，先保留單 repo 設定及本次排空閘門，用既有的 `"$ctl" up --resume-fresh` 和 `"$ctl" upgrade-runtime "$M7_IMAGE"` 切到經驗收的多 repo 版本。`M7_IMAGE` 是已備妥的本機映像。核對 runtime、release、原派工閘門與 `doctor --strict` 後再次 `"$ctl" down`。已使用多 repo 版本則略過這次換版。
 
-## 4. 轉換設定，只種入 beta
+## 4. 備援操作，離線轉換設定並只種入 beta
+
+先切換主機端的 `thala-ctl`，沿用原 instance 的 `THALA_HOST_ENV`。`upgrade-runtime` 不會更新步驟 1 的原始碼目錄。若仍用 0.0.2 或 0.0.3 的腳本，種入時會遇到 `seed-repo 未知參數 --repo`。
+
+```bash
+ctl="$ctl_m7"
+```
 
 保留 `daemon.json` 所有其他欄位，將頂層 `repo_id`、`repo_dir` 和可選的 `forge` 移到第一筆。加入非空的 `repos` 清單。以下為變動部分，範例路徑需換成實際的絕對路徑，JSON 不會展開環境變數。
 
@@ -225,7 +323,7 @@ git -C "$beta" show refs/heads/main:.thala/gates/integration.json
 
 第一次種入應顯示 `CLONED`。必須重試時可加 `--if-same`，僅在目的 HEAD 和來源相同時回報 `SAME`。它不會更新分支或核對所有檔案，仍要比對 refs。缺少識別、識別未登記、來源缺 HEAD 或目的 HEAD 不同時，先停下查明，不可刪除原 checkout。
 
-## 5. 檢查後恢復原有服務狀態
+## 5. 備援操作，檢查後恢復原有服務狀態
 
 ```bash
 "$ctl" up --resume-fresh
@@ -256,12 +354,12 @@ git -C "$beta" show refs/heads/main:.thala/gates/integration.json
 
 上例的 `alpha_submit`、`beta_submit` 是完整檔案的絕對路徑，`beta_claim` 是第二份的 claim 識別。核對兩個 plan 各自使用來源 repo 的 gate、佇列問題歸屬正確，且合併只改變對應目標分支。共用 slot 或額度不足時可能依全域順序等待。送件前的設定檢查不會執行 gate，請另核對兩邊實際回收的 evidence。
 
-## 6. 退回或移除
+## 6. 備援操作，退回舊版或離線移除
 
 - 設定檢查失敗且尚未換檔時，保留舊設定。已換檔但新程式尚未寫入任何多 repo 狀態時，停機後可將備份的 `daemon.json` 以原權限放回，保留 beta checkout 供排查，再以原單 repo 設定檢查。
-- 已有多 repo 寫入時，若只想移除 beta，保留新版程式和歷史。確認 beta 無未結案 claim、未完成 git 操作及存留 worktree，排空停機後從 `repos` 移除 beta，保留 alpha 的清單形式與目錄，重做設定和啟動檢查。
+- 通常直接使用上方 `repo remove`。若受限於舊版工具而只能離線處理，先備份並記下原路徑。確認 beta 無未結案 claim、未完成 git 操作及存留 worktree，排空停機後從 `repos` 移除 beta，保留原 checkout、歷史與 alpha 的清單形式，重做設定和啟動檢查。手動移除沒有路徑紀錄，若原先使用自訂目錄，應以原登記離線還原。
 - 要退回 0.0.3 時，雖然 schema 沒有變更，舊程式無法解讀按 repo 區分的 gate 儲存鍵。先停止送件、排空停機，另存目前完整部署與操作紀錄，核對換版後發生的提交、合併和外部操作。還原會放棄備份以後的狀態，須取得資料損失的明確同意。將現有目錄移到保留位置，再將同一時間點的 `$B/config`、`$B/data`、`$B/runtimes` 與自訂備份各自還原到原絕對路徑，保留權限、連結和擁有者。只切回程式、只還原 SQLite 或刪除 beta 設定都不足以退版。若備份來自新版，另需有與 0.0.3 對應的完整備份才可退回。
-- 核對 `P/current`、原 HEAD、各目標分支、volume key、歷史 claim 與 `doctor --strict`。依原來服務狀態決定是否使用 `up --resume-fresh`，既有部署不可使用 `up --fresh` 重新初始化。未確認完整性或沒有可用備份時保持停機。
+- 還原步驟 3 的完整備份後，以 `ctl="$ctl_before"` 切回與備份對應的主機端工具。核對 `P/current`、原 HEAD、各目標分支、volume key、歷史 claim 與 `doctor --strict`。依原來服務狀態決定是否使用 `up --resume-fresh`，既有部署不可使用 `up --fresh` 重新初始化。未確認完整性或沒有可用備份時保持停機。
 
 <a id="sync-target"></a>
 

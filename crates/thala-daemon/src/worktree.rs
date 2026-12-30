@@ -1443,6 +1443,15 @@ pub fn worktree_reconcile(
     }
     for repo in &config.repos {
         let result = config.for_repo(&repo.repo_id).and_then(|scoped| {
+            let Some(_access) = crate::gates::RepoAccess::try_acquire(
+                Path::new(&scoped.repo_dir),
+                crate::gates::supports_sync(config),
+            ) else {
+                return Ok(Vec::new());
+            };
+            if config.registration_changed() {
+                return Ok(Vec::new());
+            }
             reconcile_worktrees(
                 &scoped,
                 connection,
@@ -2010,7 +2019,7 @@ fn managed_depth_ancestor_for_unsafe_path(root: &Path, requested: &str) -> Optio
     safe_managed_worktree_path(root, &ancestor.to_string_lossy()).ok()
 }
 
-fn managed_worktree_directories(root: &Path) -> io::Result<Vec<PathBuf>> {
+pub(crate) fn managed_worktree_directories(root: &Path) -> io::Result<Vec<PathBuf>> {
     fn descend(current: &Path, depth: usize, output: &mut Vec<PathBuf>) -> io::Result<()> {
         if depth == 3 {
             output.push(current.to_path_buf());
@@ -2186,7 +2195,10 @@ fn isolate_managed_orphan(
     Ok(destination)
 }
 
-fn claim_for_managed_path(root: &Path, path: &Path) -> Option<thala_domain::ids::ClaimId> {
+pub(crate) fn claim_for_managed_path(
+    root: &Path,
+    path: &Path,
+) -> Option<thala_domain::ids::ClaimId> {
     let relative = strip_worktree_root_prefix(path, root)?;
     let Component::Normal(claim) = relative.components().next()? else {
         return None;

@@ -263,6 +263,9 @@ pub fn launch_ready_jobs_with_runtime_timeout(
         ) else {
             continue;
         };
+        if config.registration_changed() {
+            break;
+        }
         #[cfg(windows)]
         if job.shell == thala_domain::job::Shell::PowerShell {
             if let Err(error) = check_powershell_supported(config) {

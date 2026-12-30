@@ -560,6 +560,7 @@ fn run_tick_with_timing<'a>(
     )?;
 
     let mut prepared = Vec::new();
+    let mut retry_adoption = Vec::new();
     let mut messages = BTreeSet::new();
     // A claim that closed no longer needs its unreadable-tip state; dropping it here keeps the
     // set bounded by open claims and lets a reopened-then-unreadable claim print again.
@@ -612,8 +613,9 @@ fn run_tick_with_timing<'a>(
             }
         }
         match prepare_claim(connection, config, runtime_instance_id, git, &claim.id, now) {
-            Ok(true) => prepared.push(claim),
-            Ok(false) => {}
+            Ok(ClaimPreparation::Ready) => prepared.push(claim),
+            Ok(ClaimPreparation::RetryAdoption) => retry_adoption.push(claim),
+            Ok(ClaimPreparation::Skip) => {}
             Err(error) => {
                 messages.insert(format!("Core 無法對帳 claim {}：{error}", claim.id));
             }
@@ -627,6 +629,18 @@ fn run_tick_with_timing<'a>(
     if stop_requested(&config.paths.state_dir) {
         return Ok(());
     }
+    // 到期 ref 獨立回收。即使清理失敗，仍讓其他 repo 完成本輪，再回報錯誤。
+    cleanup::recycle_for_repos(connection, &mut checkouts, now);
+    let cleanup_result = cleanup::run(connection, config, &mut checkouts);
+    // 保留清理後的採用重試，只重試本輪失敗的 claim，診斷留到下一輪重新推導。
+    for claim in retry_adoption {
+        if stop_requested(&config.paths.state_dir) {
+            return cleanup_result;
+        }
+        if let Some((git, _access)) = checkouts.for_claim(claim) {
+            resume_adoptions_for_tick(connection, git, &claim.id, now)?;
+        }
+    }
     // 整輪只有這裡套用請求。這之後收到的暫停或恢復留到下一輪。
     thala_store::write::pauses::apply_queued(connection).map_err(store_error)?;
     for claim in prepared {
@@ -637,7 +651,7 @@ fn run_tick_with_timing<'a>(
             continue;
         };
         let claim_started = Instant::now();
-        if let Err(error) = process_claim(
+        if let Err(error) = derive_prepared_claim(
             connection,
             config,
             runtime_instance_id,
@@ -661,11 +675,7 @@ fn run_tick_with_timing<'a>(
         eprintln!("{message}");
     }
     target_tips.messages = messages;
-    // owner R62：candidate ref 到期回收是 Core 每個 tick 的獨立清理步驟，不屬 worktree 清理；
-    // 它逐 ref 記錄錯誤、不回傳 Err，所以與下方 `cleanup::run` 互不阻擋。
-    cleanup::recycle_for_repos(connection, &mut checkouts, now);
-    cleanup::run(connection, config, &mut checkouts)?;
-    Ok(())
+    cleanup_result
 }
 
 fn request_job_cancellations(
@@ -865,35 +875,20 @@ pub fn process_claim_with_supersede_hook_for_test(
     result
 }
 
-fn prepare_claim(
+enum ClaimPreparation {
+    Ready,
+    RetryAdoption,
+    Skip,
+}
+
+fn resume_adoptions_for_tick(
     connection: &Connection,
-    config: &DaemonConfig,
-    runtime_instance_id: &str,
-    git: &mut GitCli,
+    git: &GitCli,
     claim: &thala_domain::ids::ClaimId,
     now: u64,
-) -> io::Result<bool> {
-    if claim_is_closed(connection, claim)? {
-        // The open-claim snapshot was taken before another claim in this tick closed it.
-        return Ok(false);
-    }
-    // Derivation and reconciliation also run merge-tree --write-tree. Leave all pending
-    // work intact during maintenance, including the missing-ref grace counters.
-    if !crate::gates::git_effects_open(connection)? {
-        return Ok(false);
-    }
-    let mut facts =
-        match load_claim_facts_for_tick(connection, claim, runtime_instance_id, now, config) {
-            Ok(facts) => facts,
-            Err(error) => {
-                persist_facts_unavailable_view(connection, claim, now, &error)?;
-                return Ok(false);
-            }
-        };
-    // The facts loader must first isolate malformed snapshots. An adoption
-    // read error must not bypass that existing recovery path (C6).
-    let adopted = match crate::harvest::resume_planner_adoptions(connection, git, claim) {
-        Ok(adopted) => adopted,
+) -> io::Result<Option<bool>> {
+    match crate::harvest::resume_planner_adoptions(connection, git, claim) {
+        Ok(adopted) => Ok(Some(adopted)),
         Err(error) => {
             match error {
                 crate::harvest::PlannerResumeError::Facts(error) => {
@@ -903,8 +898,40 @@ fn prepare_claim(
                     persist_planner_adoption_failure_view(connection, claim, now, &error)?
                 }
             }
-            return Ok(false);
+            Ok(None)
         }
+    }
+}
+
+fn prepare_claim(
+    connection: &Connection,
+    config: &DaemonConfig,
+    runtime_instance_id: &str,
+    git: &mut GitCli,
+    claim: &thala_domain::ids::ClaimId,
+    now: u64,
+) -> io::Result<ClaimPreparation> {
+    if claim_is_closed(connection, claim)? {
+        // The open-claim snapshot was taken before another claim in this tick closed it.
+        return Ok(ClaimPreparation::Skip);
+    }
+    // Derivation and reconciliation also run merge-tree --write-tree. Leave all pending
+    // work intact during maintenance, including the missing-ref grace counters.
+    if !crate::gates::git_effects_open(connection)? {
+        return Ok(ClaimPreparation::Skip);
+    }
+    let mut facts =
+        match load_claim_facts_for_tick(connection, claim, runtime_instance_id, now, config) {
+            Ok(facts) => facts,
+            Err(error) => {
+                persist_facts_unavailable_view(connection, claim, now, &error)?;
+                return Ok(ClaimPreparation::Skip);
+            }
+        };
+    // The facts loader must first isolate malformed snapshots. An adoption
+    // read error must not bypass that existing recovery path (C6).
+    let Some(adopted) = resume_adoptions_for_tick(connection, git, claim, now)? else {
+        return Ok(ClaimPreparation::RetryAdoption);
     };
     if adopted {
         facts = match load_claim_facts_for_tick(connection, claim, runtime_instance_id, now, config)
@@ -912,7 +939,7 @@ fn prepare_claim(
             Ok(facts) => facts,
             Err(error) => {
                 persist_facts_unavailable_view(connection, claim, now, &error)?;
-                return Ok(false);
+                return Ok(ClaimPreparation::Skip);
             }
         };
     }
@@ -928,12 +955,40 @@ fn prepare_claim(
     )?
     else {
         // 合併結果尚無法驗證，不得以未完成的查詢繼續本輪推導或再次執行。
-        return Ok(false);
+        return Ok(ClaimPreparation::Skip);
     };
-    Ok(true)
+    Ok(ClaimPreparation::Ready)
 }
 
+// 單張測試入口與整輪共用相同的準備和推導步驟。
+#[cfg(any(test, feature = "test-support"))]
 fn process_claim(
+    connection: &Connection,
+    config: &DaemonConfig,
+    runtime_instance_id: &str,
+    isolation: JobIsolation,
+    git: &mut GitCli,
+    claim: &thala_domain::ids::ClaimId,
+    now: u64,
+) -> io::Result<()> {
+    if matches!(
+        prepare_claim(connection, config, runtime_instance_id, git, claim, now)?,
+        ClaimPreparation::Ready
+    ) {
+        derive_prepared_claim(
+            connection,
+            config,
+            runtime_instance_id,
+            isolation,
+            git,
+            claim,
+            now,
+        )?;
+    }
+    Ok(())
+}
+
+fn derive_prepared_claim(
     connection: &Connection,
     config: &DaemonConfig,
     runtime_instance_id: &str,

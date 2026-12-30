@@ -19,9 +19,10 @@ pub(crate) fn run(
     config: &DaemonConfig,
     _environment: &BTreeMap<String, String>,
 ) -> Result<String, CliError> {
-    let Some(limit) = config.forge_hourly_limit() else {
+    let limit = config.forge_hourly_limit();
+    if limit.is_none() && config.repos.is_empty() {
         return Ok(render_status(None, 0));
-    };
+    }
     let connection = thala_store::connection::open_checked(
         Path::new(&config.paths.state_db),
         &crate::cli::current_schema_range(),
@@ -29,12 +30,42 @@ pub(crate) fn run(
     )
     .map_err(|_| CliError::Store)?;
     let pending = thala_store::facts::load_forge_refresh_requests(&connection, true)
-        .map_err(|_| CliError::Store)?
-        .len();
-    let budget =
-        thala_store::facts::load_external_api_budget(&connection, unix_now(), limit, 3_600)
-            .map_err(|_| CliError::Store)?;
-    Ok(render_status(Some(&budget), pending))
+        .map_err(|_| CliError::Store)?;
+    let budget = limit
+        .map(|limit| {
+            thala_store::facts::load_external_api_budget(&connection, unix_now(), limit, 3_600)
+        })
+        .transpose()
+        .map_err(|_| CliError::Store)?;
+    let mut status = render_status(budget.as_ref(), pending.len());
+    if !config.repos.is_empty() {
+        // 依 worker 實際可判定的對應計數；舊鍵沒有唯一歸屬時不可猜測。
+        let mut counts = BTreeMap::<_, usize>::new();
+        for request in pending {
+            *counts
+                .entry(crate::github::forge_route(config, &request.key))
+                .or_default() += 1;
+        }
+        for repo in &config.repos {
+            let state = match &repo.forge {
+                None => "未設定",
+                Some(access) if crate::github::forge_enabled(access) => "已設定",
+                Some(_) => "設定無效",
+            };
+            let count = counts
+                .get(&Some(repo.repo_id.as_str()))
+                .copied()
+                .unwrap_or_default();
+            status.push_str(&format!(
+                "\nrepo {}，forge {state}，待處理請求 {count} 筆",
+                repo.repo_id
+            ));
+        }
+        if let Some(count) = counts.get(&None) {
+            status.push_str(&format!("\n無法對應 repo 的待處理請求 {count} 筆"));
+        }
+    }
+    Ok(status)
 }
 
 fn render_status(budget: Option<&ExternalApiBudgetFacts>, pending: usize) -> String {

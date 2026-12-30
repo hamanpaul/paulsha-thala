@@ -309,6 +309,15 @@ fn period_secs(config: &DaemonConfig, kind: RefreshKind) -> Option<u64> {
     match kind {
         RefreshKind::AgentDiscovery => Some(config.discovery_interval_secs),
         RefreshKind::CredentialPoll => Some(config.credential_poll_secs),
+        // SQLite 只記錄一份共用 worker 的刷新時間。依啟用的最短週期判斷，
+        // 不把按需刷新或設定無效的 repo 納入逾期門檻。
+        RefreshKind::ForgeRefresh if !config.repos.is_empty() => config
+            .repos
+            .iter()
+            .filter_map(|repo| repo.forge.as_ref())
+            .filter(|forge| crate::github::forge_enabled(forge) && forge.periodic_secs > 0)
+            .map(|forge| forge.periodic_secs)
+            .min(),
         RefreshKind::ForgeRefresh => config
             .forge
             .as_ref()

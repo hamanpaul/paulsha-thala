@@ -463,23 +463,34 @@ impl<'a> TickGit<'a> {
         &mut self,
         claim: &thala_domain::claim::Claim,
     ) -> Option<(&mut GitCli, crate::gates::RepoAccess)> {
+        if let Self::Repos(_, repos, messages) = self {
+            let registered = match repos.get(claim.repo.as_ref()) {
+                Some((Some(branch), _)) => *branch == claim.target_branch.as_ref(),
+                Some((None, _)) => true,
+                None => false,
+            };
+            if !registered {
+                // 已取消登記的結案歷史正常保留，不能每輪清理都報錯。
+                if claim.closure.is_none() {
+                    messages.insert(format!(
+                        "repo={} claim {} 的目標未登記或 checkout 暫時無法讀取",
+                        claim.repo, claim.id
+                    ));
+                }
+                return None;
+            }
+        }
+        self.for_repo(claim.repo.as_ref())
+    }
+
+    fn for_repo(&mut self, repo: &str) -> Option<(&mut GitCli, crate::gates::RepoAccess)> {
         let (git, enabled, config) = match self {
             Self::Single(git, enabled) => (&mut **git, *enabled, None),
-            Self::Repos(config, repos, messages) => {
-                let Some((_, git)) = repos.get_mut(claim.repo.as_ref()).filter(|(branch, _)| {
-                    !branch.is_some_and(|expected| expected != claim.target_branch.as_ref())
-                }) else {
-                    // 已取消登記的結案歷史正常保留，不能每輪清理都報錯。
-                    if claim.closure.is_none() {
-                        messages.insert(format!(
-                            "repo={} claim {} 的目標未登記或 checkout 暫時無法讀取",
-                            claim.repo, claim.id
-                        ));
-                    }
-                    return None;
-                };
-                (git, cfg!(target_os = "linux"), Some(*config))
-            }
+            Self::Repos(config, repos, _) => (
+                &mut repos.get_mut(repo)?.1,
+                cfg!(target_os = "linux"),
+                Some(*config),
+            ),
         };
         let access = crate::gates::RepoAccess::try_acquire(&git.repo_dir, enabled)?;
         // 也保護結案後的 candidate ref 回收。取消登記時不可用舊清單刪除保留的 ref。
@@ -10247,6 +10258,7 @@ mod tests {
 }
 
 mod cleanup {
+    use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
     use std::io;
     use std::path::Path;
@@ -10283,30 +10295,69 @@ mod cleanup {
         )
     }
 
-    fn pending_branch_claims(connection: &Connection) -> io::Result<Vec<String>> {
-        // 與 load_git_operations 的排序一致。每個分支只看最後一筆，無紀錄、未完成、
-        // 可重試或無法解讀的失敗仍交由 run 載入 facts，逐一核對路徑和目前的 ref。
+    pub(super) fn pending_branch_claims(
+        connection: &Connection,
+        checkouts: &mut TickGit,
+    ) -> io::Result<Vec<String>> {
+        // 每個分支只看最後一筆，排序與 load_git_operations 一致。未完成或可重試
+        // 的操作即使分支已消失也要對帳，只有從未發出操作的分支才先看 Git。
         let mut statement = connection
             .prepare(
-                "SELECT DISTINCT w.claim_id FROM worktrees w
+                "SELECT w.claim_id, c.repo, CASE WHEN g.operation_id IS NULL THEN w.branch END
+                 FROM worktrees w JOIN claims c ON c.claim_id = w.claim_id
+                 LEFT JOIN git_operations g ON g.operation_id = (
+                     SELECT op.operation_id FROM git_operations op
+                     WHERE op.claim_id = w.claim_id AND op.kind = 'delete_branch'
+                       AND op.target_branch = w.branch
+                     ORDER BY op.requested_seq DESC, op.operation_id DESC LIMIT 1
+                 )
                  WHERE w.deleted_seq IS NOT NULL
                    AND instr(w.branch, 'thala/' || w.claim_id || '/') = 1
-                   AND (
-                       SELECT CASE WHEN g.result_kind = 'failed' AND json_valid(g.failure_json)
-                                   THEN json_extract(g.failure_json, '$.provider_rejected.code') IS NOT ?1
-                                   ELSE g.result_kind = 'succeeded' END
-                       FROM git_operations g
-                       WHERE g.claim_id = w.claim_id AND g.kind = 'delete_branch'
-                         AND g.target_branch = w.branch
-                       ORDER BY g.requested_seq DESC, g.operation_id DESC LIMIT 1
-                   ) IS NOT 1
-                 ORDER BY w.claim_id",
+                   AND (g.result_kind IS NULL OR (g.result_kind = 'failed' AND
+                       CASE WHEN json_valid(g.failure_json)
+                            THEN json_extract(g.failure_json, '$.provider_rejected.code') = ?1
+                            ELSE 1 END))",
             )
             .map_err(store_error)?;
         let rows = statement
-            .query_map([DELETE_BRANCH_RETRYABLE_CODE], |row| row.get(0))
+            .query_map([DELETE_BRANCH_RETRYABLE_CODE], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })
             .map_err(store_error)?;
-        rows.collect::<Result<_, _>>().map_err(store_error)
+        let mut pending = BTreeSet::new();
+        let mut unattempted = BTreeMap::<_, Vec<_>>::new();
+        for row in rows {
+            let (claim, repo, branch) = row.map_err(store_error)?;
+            if let Some(branch) = branch {
+                unattempted.entry(repo).or_default().push((claim, branch));
+            } else {
+                pending.insert(claim);
+            }
+        }
+        for (repo, branches) in unattempted {
+            let Some((git, _access)) = checkouts.for_repo(&repo) else {
+                continue;
+            };
+            let live = git.for_each_ref("refs/heads/thala/").map(|refs| {
+                refs.into_iter()
+                    .map(|(name, _)| name)
+                    .collect::<BTreeSet<_>>()
+            });
+            for (claim, branch) in branches {
+                // 列舉失敗時保留原本逐筆確認的行為，只有確定不存在才略過。
+                if live
+                    .as_ref()
+                    .map_or(true, |refs| refs.contains(&format!("refs/heads/{branch}")))
+                {
+                    pending.insert(claim);
+                }
+            }
+        }
+        Ok(pending.into_iter().collect())
     }
 
     /// Apply Core-owned Git operations after the daemon has durably retired and removed a worktree.
@@ -10315,7 +10366,7 @@ mod cleanup {
         config: &DaemonConfig,
         checkouts: &mut TickGit,
     ) -> io::Result<()> {
-        let claims = pending_branch_claims(connection)?;
+        let claims = pending_branch_claims(connection, checkouts)?;
         reconcile_pending_candidate_refs(connection, checkouts)?;
         for claim in claims {
             let claim = thala_domain::ids::ClaimId::from(claim);
@@ -10663,10 +10714,17 @@ mod cleanup {
                        SELECT 1 FROM evidence e WHERE e.claim_id = r.claim_id AND (
                            (e.subject_kind IN ('candidate','candidate_pair') AND e.subject_id = r.candidate_id)
                            OR (e.subject_kind = 'candidate_pair' AND e.subject_right_id = r.candidate_id)
-                           OR (e.subject_kind = 'ship_candidate' AND EXISTS (
-                               SELECT 1 FROM ship_candidates s
-                               WHERE s.ship_candidate_id = e.subject_id AND s.claim_id = r.claim_id
-                                 AND s.source_candidate_id = r.candidate_id
+                           OR (e.subject_kind = 'ship_candidate' AND (
+                               EXISTS (
+                                   SELECT 1 FROM ship_candidates s
+                                   WHERE s.ship_candidate_id = e.subject_id AND s.claim_id = r.claim_id
+                                     AND s.source_candidate_id = r.candidate_id
+                               )
+                               OR CASE WHEN json_valid(e.provenance_json) THEN
+                                   json_extract(e.provenance_json, '$.candidate_origin.kind') = 'conflict_resolution'
+                                   AND json_extract(e.provenance_json, '$.candidate_origin.data.from') = r.candidate_id
+                                   AND json_extract(e.provenance_json, '$.candidate_origin.data.ship_candidate') = e.subject_id
+                               END
                            ))
                        )
                    )
@@ -11043,10 +11101,38 @@ mod cleanup {
         }
 
         #[test]
+        fn conflict_resolution_evidence_keeps_the_origin_only_for_the_same_ship() {
+            let db = history();
+            db.execute_batch(
+                "INSERT INTO claims(claim_id, closure_kind) VALUES ('c','reject');
+                 INSERT INTO candidate_refs(claim_id, candidate_id, retain_until_unix)
+                 VALUES ('c','original',1);
+                 INSERT INTO ship_candidates(claim_id, ship_candidate_id, source_candidate_id)
+                 VALUES ('c','ship','resolved'), ('c','other','resolved');",
+            )
+            .unwrap();
+            let origin = thala_domain::candidate::CandidateOrigin::ConflictResolution {
+                from: "original".into(),
+                ship_candidate: "ship".into(),
+            };
+            db.execute(
+                "INSERT INTO evidence(claim_id, subject_kind, subject_id, provenance_json)
+                 VALUES ('c','ship_candidate','ship',?1)",
+                [serde_json::json!({"candidate_origin": origin}).to_string()],
+            )
+            .unwrap();
+            assert!(expired_candidate_ref_claims(&db, 1).unwrap().is_empty());
+            db.execute("UPDATE evidence SET subject_id = 'other'", [])
+                .unwrap();
+            assert_eq!(expired_candidate_ref_claims(&db, 1).unwrap().len(), 1);
+        }
+
+        #[test]
         fn deleted_branches_use_the_last_operation_per_claim_and_branch() {
             let db = history();
             db.execute_batch(
-                "INSERT INTO worktrees(claim_id,branch,deleted_seq) VALUES
+                "INSERT INTO claims(claim_id, repo) VALUES ('c','repo'), ('d','repo');
+                 INSERT INTO worktrees(claim_id,branch,deleted_seq) VALUES
                  ('c','thala/c/a',1), ('c','thala/c/b',1), ('c','thala/c/live',NULL),
                  ('c','external/c',1), ('d','thala/d/a',1);
                  INSERT INTO git_operations(claim_id, kind, target_branch, requested_seq, operation_id, result_kind)
@@ -11055,7 +11141,14 @@ mod cleanup {
                         ('c','delete_branch','thala/c/b',1,'c','succeeded'),
                         ('c','delete_branch','thala/d/a',1,'d','succeeded');",
             ).unwrap();
-            let pending = || pending_branch_claims(&db).unwrap();
+            let mut repo = thala_git::fixture::RepoFixture::init(false);
+            let tip = repo.cli.resolve_ref("refs/heads/main").unwrap().unwrap();
+            assert!(repo
+                .cli
+                .update_ref_cas("refs/heads/thala/d/a", &tip, None)
+                .unwrap());
+            let mut pending =
+                || pending_branch_claims(&db, &mut TickGit::Single(&mut repo.cli, false)).unwrap();
             assert_eq!(pending(), ["c", "d"]);
             let fail = |code: &str| {
                 let failure = GitOperationFailure::ProviderRejected {

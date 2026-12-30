@@ -119,6 +119,51 @@ fn monitor_and_snapshot_keep_repo_identity_for_old_projections() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn same_uid_forge_is_not_applicable_in_doctor_text_and_json() {
+    let (fixture, mut config) = two_repos();
+    config.managed_release = true;
+    config.core_uid = None;
+    config.persona_uids.clear();
+    let access = thala_daemon::config::ForgeAccessRecord {
+        repo_slug: "example/repo".into(),
+        token_file: "forge/token".into(),
+        hourly_request_limit: 5,
+        periodic_secs: 600,
+    };
+    let connection = fixture.open_database();
+    assert!(thala_daemon::github::doctor_entries(&connection, &config, 10).is_empty());
+    config.repos[1].forge = Some(access);
+    let single = config.for_repo("team/beta").unwrap();
+    let _server = fixture.start_server();
+    for config in [single.as_ref(), &config] {
+        let entries = thala_daemon::github::doctor_entries(&connection, config, 10);
+        assert_eq!(entries.len(), 1);
+        thala_daemon::envelope_io::write_doctor_entries(
+            Path::new(&config.paths.state_dir),
+            &entries,
+        )
+        .unwrap();
+        let doctor = json(&fixture, config, &["doctor", "--json", "--strict"]);
+        let entries = doctor["entries"].as_array().unwrap();
+        let forge = entries
+            .iter()
+            .find(|entry| entry["kind"] == "forge_not_applicable")
+            .unwrap_or_else(|| panic!("{entries:?}"));
+        assert!(!entries
+            .iter()
+            .any(|entry| entry["kind"] == "forge_degraded"));
+        let text = run(&fixture, config, &["doctor", "--text"]);
+        assert!(text.contains("forge 查詢不適用"), "{text}");
+        assert!(text.contains("同 UID"), "{text}");
+        assert!(!text.contains("forge 服務降級"), "{text}");
+        if !config.repos.is_empty() {
+            assert!(forge["detail"].as_str().unwrap().contains("repo team/beta"));
+        }
+    }
+}
+
 #[test]
 fn doctor_keeps_healthy_checkout_and_labels_the_failed_one() {
     let (fixture, mut config) = two_repos();

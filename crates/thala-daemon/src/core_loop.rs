@@ -10284,13 +10284,27 @@ mod cleanup {
     }
 
     fn pending_branch_claims(connection: &Connection) -> io::Result<Vec<String>> {
+        // 與 load_git_operations 的排序一致。每個分支只看最後一筆，無紀錄、未完成、
+        // 可重試或無法解讀的失敗仍交由 run 載入 facts，逐一核對路徑和目前的 ref。
         let mut statement = connection
             .prepare(
-                "SELECT DISTINCT claim_id FROM worktrees WHERE deleted_seq IS NOT NULL AND branch IS NOT NULL AND branch LIKE 'thala/%' ORDER BY claim_id",
+                "SELECT DISTINCT w.claim_id FROM worktrees w
+                 WHERE w.deleted_seq IS NOT NULL
+                   AND instr(w.branch, 'thala/' || w.claim_id || '/') = 1
+                   AND (
+                       SELECT CASE WHEN g.result_kind = 'failed' AND json_valid(g.failure_json)
+                                   THEN json_extract(g.failure_json, '$.provider_rejected.code') IS NOT ?1
+                                   ELSE g.result_kind = 'succeeded' END
+                       FROM git_operations g
+                       WHERE g.claim_id = w.claim_id AND g.kind = 'delete_branch'
+                         AND g.target_branch = w.branch
+                       ORDER BY g.requested_seq DESC, g.operation_id DESC LIMIT 1
+                   ) IS NOT 1
+                 ORDER BY w.claim_id",
             )
             .map_err(store_error)?;
         let rows = statement
-            .query_map([], |row| row.get(0))
+            .query_map([DELETE_BRANCH_RETRYABLE_CODE], |row| row.get(0))
             .map_err(store_error)?;
         rows.collect::<Result<_, _>>().map_err(store_error)
     }
@@ -10638,11 +10652,24 @@ mod cleanup {
         connection: &Connection,
         now: i64,
     ) -> io::Result<Vec<thala_domain::ids::ClaimId>> {
+        // evidence 引用永久保留。逐 ref 排除，不能略過同一張 claim 上的其他 ref。
+        // 未完成的操作獨立列出，即使後來多了引用，也要從 Git 現況完成對帳。
         let mut statement = connection
             .prepare(
                 "SELECT r.claim_id FROM candidate_refs r JOIN claims c ON c.claim_id = r.claim_id
                  WHERE r.recycled_by IS NULL AND c.closure_kind IS NOT NULL
                    AND r.retain_until_unix IS NOT NULL AND r.retain_until_unix <= ?1
+                   AND NOT EXISTS (
+                       SELECT 1 FROM evidence e WHERE e.claim_id = r.claim_id AND (
+                           (e.subject_kind IN ('candidate','candidate_pair') AND e.subject_id = r.candidate_id)
+                           OR (e.subject_kind = 'candidate_pair' AND e.subject_right_id = r.candidate_id)
+                           OR (e.subject_kind = 'ship_candidate' AND EXISTS (
+                               SELECT 1 FROM ship_candidates s
+                               WHERE s.ship_candidate_id = e.subject_id AND s.claim_id = r.claim_id
+                                 AND s.source_candidate_id = r.candidate_id
+                           ))
+                       )
+                   )
                  UNION
                  SELECT claim_id FROM git_operations
                  WHERE kind = 'recycle_candidate_ref' AND result_kind IS NULL
@@ -10991,7 +11018,7 @@ mod cleanup {
         fn retained_refs_do_not_load_facts_but_pending_recycle_still_does() {
             let db = history();
             db.execute_batch(
-                "INSERT INTO claims(claim_id, closure_kind) VALUES ('c','cancelled'), ('d','cancelled');
+                "INSERT INTO claims(claim_id, closure_kind) VALUES ('c','reject'), ('d','reject');
                  INSERT INTO candidate_refs(claim_id, candidate_id, retain_until_unix)
                  VALUES ('c','a',1), ('c','b',1), ('c','c',1), ('c','d',1), ('c','e',2),
                         ('d','f',1), ('d','g',1);

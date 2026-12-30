@@ -1,0 +1,1 @@
+- 已結案的 claim 若只有 evidence 需保留的 candidate ref，且分支清理已完成，Core 不再每輪重讀完整 facts。daemon 按 repo 盤點殘留的分支與 ship ref，仍會重試未完成的清理。

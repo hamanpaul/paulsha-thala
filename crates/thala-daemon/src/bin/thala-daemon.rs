@@ -362,6 +362,7 @@ fn startup_uid_exclusivity_result(
 fn run_daemon() -> io::Result<()> {
     let config_path = config_path_from_args()?;
     let mut config = load_config(&config_path)?;
+    config.watch_repos(&config_path)?;
     config.run_dir = std::env::var_os("THALA_RUN_DIR");
     #[cfg(unix)]
     let root = thala_daemon::platform::unix::is_root();
@@ -378,7 +379,7 @@ fn run_daemon() -> io::Result<()> {
     );
     let environment = process_environment();
     let executables = resolve_harness_executables(&config.harness_tables, &environment)?;
-    let config = DaemonConfig {
+    let mut config = DaemonConfig {
         harness_executables: executables,
         ..config
     };
@@ -700,7 +701,7 @@ fn run_daemon() -> io::Result<()> {
             &mut core_lock_observation,
         )?
     };
-    let mut ready = DaemonReady {
+    let ready = DaemonReady {
         monitor_wire: (config.deployment == thala_daemon::config::DeploymentKind::Container)
             .then_some(thala_daemon::release::MONITOR_WIRE),
         runtime_instance_id: runtime_instance.runtime_instance_id.clone(),
@@ -708,6 +709,10 @@ fn run_daemon() -> io::Result<()> {
         daemon_start_unix: unix_now(),
         monitor_endpoint: config.paths.monitor_endpoint.clone(),
         isolation: trust_mode.isolation(),
+    };
+    let mut ready = thala_daemon::repo_reload::RepoReportRecord {
+        status: ready,
+        repo_config: config.applied_repos(),
     };
     let ready_path = write_daemon_ready(&config.paths.state_dir, &ready)?;
     thala_daemon::monitor::client::request(
@@ -720,7 +725,7 @@ fn run_daemon() -> io::Result<()> {
     .and_then(|reply| match reply {
         MonitorReply::RuntimeStatus(status)
             if status.runtime_instance_id.as_deref()
-                == Some(ready.runtime_instance_id.as_str()) =>
+                == Some(ready.status.runtime_instance_id.as_str()) =>
         {
             Ok(())
         }
@@ -745,6 +750,13 @@ fn run_daemon() -> io::Result<()> {
         {
             break;
         }
+        if config.reload_repos() {
+            if let Some(runtime) = &judgment_runtime {
+                runtime.reload_repos(&config, &environment);
+            }
+            ready.repo_config = config.applied_repos();
+            thala_daemon::envelope_io::write_json_atomic(&ready_path, &ready)?;
+        }
         let mut runtime_doctor_entries = owned_connection
             .as_ref()
             .map(|connection| thala_daemon::schedule::tick_runtime(connection, &config))
@@ -760,7 +772,7 @@ fn run_daemon() -> io::Result<()> {
                 &mut owned_connection,
                 &mut core,
                 trust_mode.argument(),
-                &ready.runtime_instance_id,
+                &ready.status.runtime_instance_id,
             )?;
             let connection = owned_connection
                 .as_ref()
@@ -793,7 +805,7 @@ fn run_daemon() -> io::Result<()> {
                         unix_now(),
                     )
                     .map_err(store_io)?;
-                    ready.runtime_instance_id = runtime_instance.runtime_instance_id.clone();
+                    ready.status.runtime_instance_id = runtime_instance.runtime_instance_id.clone();
                     thala_daemon::envelope_io::write_json_atomic(&ready_path, &ready)?;
                     launch_enabled = isolation_ready;
                 }
@@ -873,7 +885,7 @@ fn run_daemon() -> io::Result<()> {
                     &config,
                     &config_path,
                     trust_mode,
-                    &ready.runtime_instance_id,
+                    &ready.status.runtime_instance_id,
                     &mut core_lock_observation,
                 )?;
                 core_started_at = core.as_ref().map(|_| std::time::Instant::now());
@@ -1088,7 +1100,7 @@ fn ensure_state_directory(path: &Path) -> io::Result<()> {
     fs::create_dir_all(path)
 }
 
-fn write_daemon_ready(state_dir: &str, ready: &DaemonReady) -> io::Result<PathBuf> {
+fn write_daemon_ready(state_dir: &str, ready: &impl Serialize) -> io::Result<PathBuf> {
     let path = Path::new(state_dir).join("daemon-ready.json");
     thala_daemon::envelope_io::write_json_atomic(&path, ready)?;
     Ok(path)

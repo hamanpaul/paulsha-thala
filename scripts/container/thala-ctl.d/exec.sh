@@ -95,8 +95,8 @@ thala_ctl_direct_sync_target() {
     case "$arg" in
       --) break ;;
       --config|--config=*) thala_ctl_usage "sync-target 使用 THALA_DIRECT_CONFIG，不接受 --config" ;;
-      --help|-h) thala_ctl_ok "sync-target [--repo ID] [--branch BRANCH] <本機路徑、bundle 或 URL>：只允許快轉"; return ;;
+      --help|-h) thala_ctl_ok "sync-target [--repo ID] [--branch BRANCH] [--timeout SECS] <本機路徑、bundle 或 URL>：只允許快轉"; return ;;
     esac
   done
-  thala_ctl_exec_mapped sync-target "$@"
+  (umask 0022; thala_ctl_exec_mapped sync-target "$@")
 }

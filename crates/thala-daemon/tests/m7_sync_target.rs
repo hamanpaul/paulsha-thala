@@ -1,6 +1,7 @@
 //! 用暫存部署的真實 CLI、SQLite 和兩個獨立 Git 物件庫驗收同步。
 #![cfg(all(target_os = "linux", feature = "test-support"))]
 mod common;
+#[allow(dead_code)]
 #[path = "support/direct_ctl.rs"]
 mod direct_ctl;
 
@@ -10,7 +11,7 @@ use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::Path;
 use thala_daemon::config::{DaemonConfig, RepoRegistrationRecord};
-use thala_domain::ids::{CommitId, Seq};
+use thala_domain::ids::CommitId;
 use thala_domain::merge_queue::MergeQueueEvent;
 use thala_git::cli::GitCli;
 use thala_store::{facts, merge_queue};
@@ -94,13 +95,30 @@ fn ctl_syncs_a_bundle_repairs_shared_objects_and_preserves_the_operators_drain()
     .unwrap();
     site.git_fixture(&["config", "core.sharedRepository", "0640"])
         .unwrap();
-    let object = site
-        .repo_dir
-        .join(".git/objects")
-        .join(&new.as_ref()[..2])
-        .join(&new.as_ref()[2..]);
-    assert!(!object.exists());
+    let objects = site.repo_dir.join(".git/objects");
     let before = checkout(&site);
+    // bundle 通常保留 pack。也讓原有 loose object 重現手動 fetch 的狹窄權限。
+    let fanout = objects.join(&before.as_ref()[..2]);
+    let loose = fanout.join(&before.as_ref()[2..]);
+    fs::set_permissions(&fanout, fs::Permissions::from_mode(0o2750)).unwrap();
+    fs::set_permissions(&loose, fs::Permissions::from_mode(0o440)).unwrap();
+    let git = GitCli::open(&site.repo_dir).unwrap();
+    assert!(!git.commit_object_exists(&new).unwrap());
+    fn check_modes(dir: &Path) {
+        assert_eq!(
+            fs::metadata(dir).unwrap().permissions().mode() & 0o7777,
+            0o755
+        );
+        for entry in fs::read_dir(dir).unwrap() {
+            let file = entry.unwrap();
+            let info = file.metadata().unwrap();
+            if info.is_dir() {
+                check_modes(&file.path());
+            } else {
+                assert_eq!(info.permissions().mode() & 0o7777, 0o444, "{file:?}");
+            }
+        }
+    }
     for old in [&before, &new] {
         let output = ctl.run(&["sync-target", bundle.to_str().unwrap()]);
         assert!(output.status.success(), "{output:?}");
@@ -111,17 +129,10 @@ fn ctl_syncs_a_bundle_repairs_shared_objects_and_preserves_the_operators_drain()
         );
         assert_eq!(checkout(&site), new);
         assert_eq!(
-            fs::metadata(&object).unwrap().permissions().mode() & 0o7777,
-            0o444
+            git.read_blob_at(&new, "upstream.txt").unwrap().unwrap(),
+            b"new object\n"
         );
-        assert_eq!(
-            fs::metadata(object.parent().unwrap())
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o7777,
-            0o755
-        );
+        check_modes(&objects);
         assert_eq!(facts::load_open_dispatch_gates(&db).unwrap(), gates);
     }
     // 只有 ref 前進，不可重設受管 checkout 的工作檔或 index。
@@ -195,29 +206,33 @@ exec git "$@"
 #[test]
 fn pending_launch_and_merge_queue_block_only_their_own_repo_before_fetch() {
     let (a, mut config, db, job) = common::launch_recovery::pending_ready_launch_fixture();
-    let id = facts::load_claim_facts(&db, &job.claim).unwrap().claim.repo;
+    let claim = facts::load_claim_facts(&db, &job.claim).unwrap().claim;
+    let key = merge_queue::key_for(claim.repo, claim.target_branch);
+    let id = key.repo.as_ref();
     let b = TestRuntime::new().unwrap();
     let (source, new) = upstream(&b);
     let old = checkout(&a);
     config.repo_id.clear();
     config.repo_dir.clear();
-    config.repos = vec![registered(id.as_ref(), &a), registered("beta", &b)];
-    let args = ["--repo", id.as_ref(), "--timeout", "0", &source];
-    assert!(invoke(&a, &config, &args, 5).contains(job.r#ref.job.as_ref()));
-    thala_store::write::clear_launch_pending(&db, &job.r#ref).unwrap();
-    let key = merge_queue::key_for(id, "main".into());
+    config.repos = vec![registered(id, &a), registered("beta", &b)];
+    let args = ["--repo", id, "--timeout", "0", &source];
+    assert!(invoke(&a, &config, &args, 3).contains("merge queue"));
     merge_queue::apply_event(
         &db,
         &key,
-        &MergeQueueEvent::ClaimReady {
-            claim: job.claim.clone(),
-            seq: Seq(0),
-        },
+        &MergeQueueEvent::ClaimNotReady(job.claim.clone()),
     )
     .unwrap();
-    assert!(
-        invoke(&a, &config, &["--repo", key.repo.as_ref(), &source], 3).contains("merge queue")
-    );
+    assert!(invoke(&a, &config, &args, 5).contains(job.r#ref.job.as_ref()));
+    thala_store::write::clear_launch_pending(&db, &job.r#ref).unwrap();
+    // 不含 expected_target 的 git 操作仍須依 claim 找出所屬 repo。
+    db.execute(
+        "INSERT INTO git_operations(operation_id, claim_id, kind, requested_seq)
+        VALUES ('alpha-pending', ?1, 'archive', 100)",
+        [job.claim.as_ref()],
+    )
+    .unwrap();
+    assert!(invoke(&a, &config, &args, 3).contains("alpha-pending"));
     invoke(&a, &config, &["--repo", "beta", &source], 0);
     assert_eq!(checkout(&a), old);
     assert_eq!(checkout(&b), new);

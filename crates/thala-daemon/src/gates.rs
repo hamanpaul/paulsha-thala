@@ -6,6 +6,60 @@ use rusqlite::Connection;
 use thala_domain::release::{git_effects_allowed, launch_allowed, DispatchGateReason};
 use thala_store::{facts, write};
 
+/// 同步持有該 checkout 的排他鎖，Core 與 daemon 只嘗試取共享鎖。
+/// 取不到就留待下一輪，不等待其他 repo，也不改動全域 Drain。
+pub(crate) const SYNC_PENDING: &str = "thala-sync-target.pending";
+
+pub(crate) fn supports_sync(config: &crate::config::DaemonConfig) -> bool {
+    cfg!(target_os = "linux")
+        && config.deployment == crate::config::DeploymentKind::Local
+        && config.same_uid_execution_enabled
+}
+
+pub(crate) struct RepoAccess(Option<std::fs::File>);
+
+impl RepoAccess {
+    #[allow(clippy::incompatible_msrv)] // 使用與 Core 單例鎖相同的標準庫。
+    pub(crate) fn try_acquire(repo: &std::path::Path, enabled: bool) -> Option<Self> {
+        if !enabled {
+            return Some(Self(None));
+        }
+        let git = repo.join(".git");
+        let acquire = || -> io::Result<Option<Self>> {
+            let dir = std::fs::File::open(&git)?;
+            // 舊單 repo 可使用 linked worktree。同步入口只接受獨立的 .git 目錄。
+            if !dir.metadata()?.is_dir() {
+                return Ok(Some(Self(None)));
+            }
+            match dir.try_lock_shared() {
+                Ok(()) => {}
+                Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+                Err(std::fs::TryLockError::Error(error)) => return Err(error),
+            }
+            // CLI 被中斷時系統會釋放鎖。驗證標記仍在就不可派工或合併。
+            match std::fs::symlink_metadata(git.join(SYNC_PENDING)) {
+                Ok(_) => Ok(None),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Some(Self(Some(dir)))),
+                Err(error) => Err(error),
+            }
+        };
+        acquire().unwrap_or_else(|error| {
+            eprintln!("無法檢查 {} 的同步狀態：{error}", repo.display());
+            None
+        })
+    }
+}
+
+impl Drop for RepoAccess {
+    #[allow(clippy::incompatible_msrv)]
+    fn drop(&mut self) {
+        // 不讓並行 fork 暫時繼承的描述元延長共享鎖。
+        if let Some(dir) = &self.0 {
+            let _ = dir.unlock();
+        }
+    }
+}
+
 /// Startup step 9: read persisted gates. A down-origin drain is closed later by
 /// `dispatch_open`, after the current runtime has reconciled and Core is running.
 pub fn load(connection: &Connection) -> io::Result<()> {

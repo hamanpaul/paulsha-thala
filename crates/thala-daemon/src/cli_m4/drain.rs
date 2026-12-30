@@ -233,8 +233,8 @@ pub(crate) fn run(
             .is_some_and(|timeout| started.elapsed() >= Duration::from_secs(timeout))
         {
             return Err(CliError::DrainTimeout {
-                active_jobs: active_job_ids(&connection)?,
-                pending_git_operations: pending_git_operation_ids(&connection)?,
+                active_jobs: active_job_ids(&connection, None)?,
+                pending_git_operations: pending_git_operation_ids(&connection, None)?,
             });
         }
         thread::sleep(Duration::from_millis(250));
@@ -246,17 +246,21 @@ fn open_database(config: &DaemonConfig) -> Result<StoreConnectionReceipt, CliErr
     open_checked(Path::new(&config.paths.state_db), &range, true).map_err(|_| CliError::Store)
 }
 
-fn active_job_ids(connection: &rusqlite::Connection) -> Result<Vec<String>, CliError> {
+pub(crate) fn active_job_ids(
+    connection: &rusqlite::Connection,
+    repo: Option<&str>,
+) -> Result<Vec<String>, CliError> {
     let mut statement = connection
         .prepare(
             "SELECT job_id, attempt FROM jobs
-             WHERE (state = 'launched' AND terminal_collected = 0)
-                OR (state = 'ready' AND launch_pending_seq IS NOT NULL)
+             WHERE ((state = 'launched' AND terminal_collected = 0)
+                OR (state = 'ready' AND launch_pending_seq IS NOT NULL))
+                AND (?1 IS NULL OR claim_id IN (SELECT claim_id FROM claims WHERE repo = ?1))
              ORDER BY job_id, attempt",
         )
         .map_err(|_| CliError::Store)?;
     let rows = statement
-        .query_map([], |row| {
+        .query_map([repo], |row| {
             Ok(format!(
                 "{}@{}",
                 row.get::<_, String>(0)?,
@@ -268,12 +272,19 @@ fn active_job_ids(connection: &rusqlite::Connection) -> Result<Vec<String>, CliE
         .map_err(|_| CliError::Store)
 }
 
-fn pending_git_operation_ids(connection: &rusqlite::Connection) -> Result<Vec<String>, CliError> {
+pub(crate) fn pending_git_operation_ids(
+    connection: &rusqlite::Connection,
+    repo: Option<&str>,
+) -> Result<Vec<String>, CliError> {
     let mut statement = connection
-        .prepare("SELECT operation_id FROM git_operations WHERE result_kind IS NULL ORDER BY operation_id")
+        .prepare(
+            "SELECT operation_id FROM git_operations WHERE result_kind IS NULL
+             AND (?1 IS NULL OR claim_id IN (SELECT claim_id FROM claims WHERE repo = ?1))
+             ORDER BY operation_id",
+        )
         .map_err(|_| CliError::Store)?;
     let rows = statement
-        .query_map([], |row| row.get::<_, String>(0))
+        .query_map([repo], |row| row.get::<_, String>(0))
         .map_err(|_| CliError::Store)?;
     rows.collect::<Result<Vec<_>, _>>()
         .map_err(|_| CliError::Store)

@@ -14,6 +14,8 @@
 
 - 同 UID 直接部署的單一 Core 能依 claim 讀取各 repo 的目標分支、gate 與 forge，在各自的 Git checkout 派工、收取、合併及清理。清理時讀不到單張 claim 的資料會略過該張，其餘 repo 仍可採納 plan。狀態、決策佇列和診斷會標示 repo。
 
+- Linux 同 UID 直接部署可用 `thala-ctl sync-target` 快轉指定 repo 的目標分支。同步期間其他 repo 可繼續派工與合併，物件完整性與權限檢查通過後才恢復該 repo。
+
 - builder 可回報與 spec 衝突或無法靠檔案變更滿足的 finding。主 agent 會收到對應的 evidence、finding 和理由，有效回報不耗用重試次數。
 
 - 直接部署的 `seed-repo --repo` 可指定已登記的 repo。各 repo 在獨立子目錄建立、盤點和移除 worktree。
@@ -25,6 +27,7 @@
 - 審查失敗且所有 finding 都已標為 `dismissed` 時，Core 請主 agent 逐筆確認。全部維持原判後，reviewer 會收到處置理由並重新審查同一個 candidate，避免反覆詢問或重派 builder。仍有有效 finding 時維持原流程。
 - 修正 provider 冷卻時的選模紀錄，將限流與 5 小時額度耗盡分開記錄，保留既有改選與到期恢復行為。
 - Git 查詢暫時失敗時，Core 保留已核准的 plan 及預留中的 gate，恢復後沿用原有 attempt。確認 gate 來源 commit 或目標分支不存在時仍會重新規劃。
+- 啟用選模策略時，因週額度不足而改派的模型，在額度恢復且沒有其他合格候選時可再次選用。已預留的 job 不會因其他模型隨後恢復而被取代。
 - 主 agent 拒絕最終核准時，Core 記錄理由、以 reject 結案並釋放 merge queue，下一張 claim 可接續處理。
 - 啟動 Core 的測試由子程序寫入假執行檔，TCP 探針測試在驗證連線被拒前明確停止監聽，避免平行測試的子程序繼承檔案描述元造成誤判。
 - 週期探測測試等前一輪完成後才記下成功時間，並保留 Codex 的版本錯誤，避免下一輪覆寫後漏判逾時。

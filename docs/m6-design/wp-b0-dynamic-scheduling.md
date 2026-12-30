@@ -330,7 +330,7 @@ claude 的 unifiedWindows 與 codex 的 codex 限額觀測屬於同一訂閱，�
 
 | FailureClass | 處理 |
 |---|---|
-| `WeeklyQuotaLow`、`WeeklyQuotaExhausted` | 可改派。 |
+| `WeeklyQuotaLow`、`WeeklyQuotaExhausted` | 可改派。策略啟用時，若原模型額度恢復且沒有其他合格候選，允許選回。選回並預留後，其他模型恢復不會取代該 job。 |
 | `ModelUnavailable`、`ModelMismatch` | 可改派。 |
 | `Capacity` | 可改派，計入 §7.4 的上限；有合格訂閱空格時改派，其他合格訂閱都滿格時等待，沒有其他模型能接時再派原模型 |
 | `RateLimited` | 因冷卻排除模型，改選或等待。 |

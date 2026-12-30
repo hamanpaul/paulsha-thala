@@ -8909,8 +8909,47 @@ fn reassign_excluded_model<'a>(facts: &'a ClaimFacts, stage: &Stage) -> Option<&
         .iter()
         .find(|job| job.r#ref == failed)
         .map(|job| &job.agent_model)?;
+    if facts.scheduling.is_some()
+        && matches!(
+            class,
+            FailureClass::WeeklyQuotaLow | FailureClass::WeeklyQuotaExhausted
+        )
+    {
+        // 額度失敗有新的可用性可查。模型恢復後若是唯一候選就能接回來，
+        // 但其他模型恢復時不得因此取代已預留的 job。
+        if crate::job::frozen_ready_job(facts, &stage.id)
+            .is_some_and(|job| &job.agent_model == failed_model)
+        {
+            return None;
+        }
+        // 訂閱候選沿用完整策略檢查；API 也須能實際派工才算替代候選。
+        let (candidates, _) = scheduling_candidates_from(
+            facts,
+            stage,
+            stage.persona,
+            &ProduceReason::Reassign,
+            None,
+        )?;
+        if candidates
+            .iter()
+            .filter(|c| c.eligible)
+            .map(|c| &c.agent_model)
+            .eq([failed_model])
+            && !facts
+                .authorization
+                .allowed_agent_models
+                .iter()
+                .any(|model| {
+                    model.harness == "pi"
+                        && model_ineligible(facts, stage, model).is_none()
+                        && resource_capacity_wait(facts, model, &mut Vec::new()).is_none()
+                })
+        {
+            return None;
+        }
+    }
     // 沒有其他授權模型能接這個 stage 時不排除失敗的模型，否則只會停在 NoEligibleAgentModel。
-    // 這裡刻意不看該模型的額度、限流、登入與格數：這些會自行變動，列入後已預留的 job 會被取代
+    // 其他失敗不依暫時的額度、限流、登入與格數放寬，避免立刻重派剛失敗的模型
     // （model_independent_for_stage 內的 reviewer 保留檢查會看 reviewer 的額度，沿用不改）。
     let other_can_take = facts
         .authorization

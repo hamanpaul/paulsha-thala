@@ -8,6 +8,8 @@
 
 ### Added
 
+- 加入同 UID 直接部署的第二個 repo 操作手冊，並以兩個 Git repo 驗證升級、重啟、預留結算、核准及合併。
+
 - 以兩個 repo 的實際派工與同時預留測試，驗證共用的 agent 名額、週額度、API budget 和各 claim 的 budget 上限。
 
 - 同 UID 直接部署的單一 Core 能依 claim 讀取各 repo 的目標分支、gate 與 forge，在各自的 Git checkout 派工、收取、合併及清理。狀態、決策佇列和診斷會標示 repo。

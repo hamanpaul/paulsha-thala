@@ -6,6 +6,8 @@
 
 ## 設定與升級
 
+實際升級請依[同 UID 直接部署操作手冊](../m7-multi-repo-upgrade.md)排空、備份、加入第二個 repo 並檢查。手冊附有 Rust 與 Python 的 gate 範例及退回步驟。
+
 `daemon.json` 的全域設定不變。新格式以非空的 `repos` 清單取代頂層 `repo_id`、`repo_dir`、`forge`。以下只列變動欄位。
 
 ```json

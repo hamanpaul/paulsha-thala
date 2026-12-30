@@ -92,7 +92,7 @@ target/debug/thala-daemon --config "$HOME/.config/thala/daemon.json"
 
 ### 直接部署多個 repo
 
-同 UID 直接部署可以把頂層的 `repo_id`、`repo_dir`、`forge` 移入 `repos` 清單。保留原 repo 的識別與 checkout，為新 repo 指定獨立的 Git 目錄和目標分支。離線變更前先備份整組部署，依[多 repo 設計與設定範例](docs/plans/m7-multi-repo-plan.md)核對升級和退回條件。
+同 UID 直接部署可以把頂層的 `repo_id`、`repo_dir`、`forge` 移入 `repos` 清單。保留原 repo 的識別與 checkout，為新 repo 指定獨立的 Git 目錄和目標分支。離線變更前先備份整組部署。依[加入第二個 repo 的操作手冊](docs/m7-multi-repo-upgrade.md)準備 Rust 或 Python gate、種入並驗證，再核對退回條件。設定與資料庫的相容性詳見[多 repo 設計](docs/plans/m7-multi-repo-plan.md)。
 
 用 `thala admin check-config` 檢查登記，再以 `thala-ctl seed-repo <url|bundle> --repo <repo_id>` 種入。每個 repo 從自己的目標分支讀取 `.thala/gates/`，各自依序合併。使用 `thala status`、`thala decision-queue` 或 `thala doctor` 查看每張 claim 的 repo 和個別診斷。容器維持原有單 repo 設定。
 

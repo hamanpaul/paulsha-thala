@@ -2935,10 +2935,14 @@ fn nested_help_preserves_the_top_level_description_and_global_config() {
 }
 
 #[cfg(test)]
+#[path = "../tests/m7_cli_logs/cli.rs"]
+mod m7_cli_tests;
+
+#[cfg(test)]
 mod cc1d_claim_id_tests {
     use super::*;
 
-    fn empty_state_config(root: &Path) -> DaemonConfig {
+    pub(super) fn empty_state_config(root: &Path) -> DaemonConfig {
         let paths = crate::config::runtime_paths_from(root, root);
         serde_json::from_value(serde_json::json!({
             "paths": paths,

@@ -142,6 +142,20 @@ impl Site {
 }
 
 #[test]
+fn m7_config_template_json_reports_location_without_values() {
+    let site = Site::new();
+    let mut invalid = template("alpha");
+    invalid["workflow"] = json!("private-value");
+    site.put("alpha", &invalid);
+    let reason = site.refused(&request("alpha"));
+    assert!(
+        reason.contains("alpha.json") && reason.contains("line") && reason.contains("column"),
+        "{reason}"
+    );
+    assert!(!reason.contains("private-value"), "{reason}");
+}
+
+#[test]
 fn preview_resolves_only_the_named_repo_by_criterion_id_without_a_database() {
     let site = Site::new();
     for (repo, branch, limit, gate, context) in [

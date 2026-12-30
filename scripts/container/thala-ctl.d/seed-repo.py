@@ -19,6 +19,16 @@ def repo_dirs(config, direct):
     if listed and (config.get("repo_id", "") != "" or config.get("repo_dir", "") != ""
                    or config.get("forge") is not None):
         raise SystemExit(7)
+    paths = config.get("paths", {}) if listed else {}
+    if not isinstance(paths, dict):
+        raise SystemExit(7)
+    reserved_dirs = []
+    for key in ("worktree_root", "isolation_root"):
+        if key in paths:
+            root = paths[key]
+            if not isinstance(root, str) or not root.strip():
+                raise SystemExit(7)
+            reserved_dirs.append(pathlib.Path(root.lower()))
     result = {}
     for entry in entries:
         if not isinstance(entry, dict):
@@ -39,10 +49,12 @@ def repo_dirs(config, direct):
                     or entry.keys() - {"repo_id", "repo_dir", "target_branch", "forge"}
                     or dest == dest.parent or raw.startswith("//")):
                 raise SystemExit(7)
-            for old, path in result.items():
-                if (overlaps(pathlib.Path(name.lower()), pathlib.Path(old.lower()))
-                        or overlaps(pathlib.Path(raw.lower()), pathlib.Path(str(path).lower()))):
-                    raise SystemExit(7)
+            repo_id = pathlib.Path(name.lower())
+            directory = pathlib.Path(raw.lower())
+            if (any(overlaps(directory, path) for path in reserved_dirs)
+                    or any(overlaps(repo_id, pathlib.Path(old.lower())) for old in result)):
+                raise SystemExit(7)
+            reserved_dirs.append(directory)
             # 已有 checkout 不可連往其他 repo 的 git 目錄或物件庫。
             meta = dest / ".git"
             objects = meta / "objects"

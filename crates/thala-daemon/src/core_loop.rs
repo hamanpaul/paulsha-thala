@@ -769,14 +769,19 @@ fn process_claim(
     }
     let git_reconciliation_path =
         Path::new(&config.paths.state_dir).join("core-git-operation-reconciliation.json");
-    if reconcile_pending_git_operations_with_state(
+    let Some(changed) = reconcile_pending_git_operations_for_tick(
         connection,
         git,
         &facts,
         Some(&git_reconciliation_path),
         now,
         120,
-    )? {
+    )?
+    else {
+        // 合併結果尚無法驗證，不得以未完成的查詢繼續本輪推導或再次執行。
+        return Ok(());
+    };
+    if changed {
         facts = match load_claim_facts_for_tick(connection, claim, runtime_instance_id, now, config)
         {
             Ok(facts) => facts,
@@ -3030,6 +3035,8 @@ fn operation_ref_is_missing(
     Ok(Some(commit_at_ref(git, &reference)?.is_none()))
 }
 
+// 獨立復原只回報是否寫入結果。查詢失敗時保留原先的 pending 狀態。
+#[cfg(test)]
 fn reconcile_pending_git_operations_with_state(
     connection: &Connection,
     git: &GitCli,
@@ -3038,8 +3045,23 @@ fn reconcile_pending_git_operations_with_state(
     now: u64,
     grace_secs: u64,
 ) -> io::Result<bool> {
+    Ok(reconcile_pending_git_operations_for_tick(
+        connection, git, facts, state_path, now, grace_secs,
+    )?
+    .unwrap_or(false))
+}
+
+/// None 表示 Git 查詢未完成，整輪應等待下一次 tick。
+fn reconcile_pending_git_operations_for_tick(
+    connection: &Connection,
+    git: &GitCli,
+    facts: &ClaimFacts,
+    state_path: Option<&Path>,
+    now: u64,
+    grace_secs: u64,
+) -> io::Result<Option<bool>> {
     if !crate::gates::git_effects_open(connection)? {
-        return Ok(false);
+        return Ok(Some(false));
     }
     let mut changed = false;
     for operation in &facts.git_operations {
@@ -3072,6 +3094,9 @@ fn reconcile_pending_git_operations_with_state(
             let history =
                 ConflictPreviewHistory::for_merge(facts, git, Some(connection), Some(operation));
             let reconciliation = reconcile_merge(operation, ship, &history);
+            if history.query_error.take().is_some() {
+                return Ok(None);
+            }
             history.check_queries()?;
             let result = match reconciliation {
                 MergeReconciliation::Done { .. }
@@ -3190,7 +3215,7 @@ fn reconcile_pending_git_operations_with_state(
         }
         changed = true;
     }
-    Ok(changed)
+    Ok(Some(changed))
 }
 
 fn repair_succeeded_candidate_ref(

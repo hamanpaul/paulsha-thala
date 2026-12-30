@@ -161,6 +161,22 @@ fn overlap(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
 
+// 拒絕 .git 指標、共用的連結目錄與隱含跳脫。工作目錄可由派工流程稍後建立。
+fn check_directory_chain(path: &Path, allow_missing: bool) -> io::Result<()> {
+    for parent in path.ancestors() {
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        match std::fs::symlink_metadata(parent) {
+            Ok(info) if info.is_dir() && !info.file_type().is_symlink() => {}
+            Ok(_) => return Err(invalid_config("repo 或工作目錄經過連結或非目錄")),
+            Err(error) if allow_missing && error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 impl DaemonConfig {
     fn validate_repos(&self) -> io::Result<()> {
         if self.repos.is_empty() {
@@ -197,6 +213,12 @@ impl DaemonConfig {
             }
             let id = PathBuf::from(id);
             let dir = PathBuf::from(repo.repo_dir.to_lowercase());
+            if [&self.paths.worktree_root, &self.paths.isolation_root]
+                .iter()
+                .any(|root| overlap(&dir, Path::new(&root.to_lowercase())))
+            {
+                return Err(invalid_config("repo 目錄不得與 worktree 或隔離目錄重疊"));
+            }
             if seen
                 .iter()
                 .any(|(other_id, other_dir)| overlap(&id, other_id) || overlap(&dir, other_dir))
@@ -206,6 +228,44 @@ impl DaemonConfig {
             seen.push((id, dir));
         }
         Ok(())
+    }
+
+    /// 先以登記清單查找，再建立該 repo 的執行設定。舊版直接借用原設定。
+    pub fn for_repo(&self, repo_id: &str) -> io::Result<std::borrow::Cow<'_, Self>> {
+        if self.repos.is_empty() {
+            if !self.repo_id.is_empty() && self.repo_id != repo_id {
+                return Err(invalid_config("未登記的 repo"));
+            }
+            return Ok(std::borrow::Cow::Borrowed(self));
+        }
+        let repo = self
+            .repos
+            .iter()
+            .find(|entry| entry.repo_id == repo_id)
+            .ok_or_else(|| invalid_config("未登記的 repo"))?;
+        let git = Path::new(&repo.repo_dir).join(".git");
+        check_directory_chain(&git.join("objects"), false)?;
+        for relative in ["commondir", "objects/info/alternates"] {
+            match std::fs::symlink_metadata(git.join(relative)) {
+                Ok(_) => return Err(invalid_config("多 repo 需要各自獨立的 Git 物件庫")),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let mut scoped = self.clone();
+        scoped.repos.clear();
+        scoped.repo_id.clone_from(&repo.repo_id);
+        scoped.repo_dir.clone_from(&repo.repo_dir);
+        scoped.forge.clone_from(&repo.forge);
+        for path in [
+            &mut scoped.paths.worktree_root,
+            &mut scoped.paths.isolation_root,
+        ] {
+            let target = Path::new(path).join(repo_id);
+            check_directory_chain(&target, true)?;
+            *path = target.to_string_lossy().into_owned();
+        }
+        Ok(std::borrow::Cow::Owned(scoped))
     }
 
     /// 舊版沒有 repo_id 的設定維持既有行為。清單模式一律核對完整識別。

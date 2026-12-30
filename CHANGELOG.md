@@ -8,6 +8,8 @@
 
 ### Added
 
+- 直接部署的 `seed-repo --repo` 可指定已登記的 repo。各 repo 在獨立子目錄建立、盤點和移除 worktree。
+
 - 直接部署可在 `daemon.json` 登記 repo 清單，依 repo 與目標分支驗證提交。舊單 repo 設定沿用原目錄與提交規則。
 
 ## [0.0.3] - 2026-12-30

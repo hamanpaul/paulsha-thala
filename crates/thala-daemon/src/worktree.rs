@@ -74,6 +74,20 @@ pub fn ensure_worktree_created(
         ));
     }
 
+    let scoped;
+    let config = if config.repos.is_empty() {
+        config
+    } else {
+        let repo: String = connection
+            .query_row(
+                "SELECT repo FROM claims WHERE claim_id = ?1",
+                [job.claim.as_ref()],
+                |row| row.get(0),
+            )
+            .map_err(sql_io)?;
+        scoped = config.for_repo(&repo)?;
+        scoped.as_ref()
+    };
     let (canonical_root, target) =
         canonical_managed_target(Path::new(&config.paths.worktree_root), &intent.path)?;
     let existing = load_worktree_record(connection, intent)?;
@@ -1351,21 +1365,37 @@ pub fn worktree_reconcile(
     connection: &Connection,
     now_unix: u64,
 ) -> Vec<DoctorEntry> {
-    match reconcile_worktrees(config, connection, now_unix) {
-        Ok(entries) => entries,
-        Err(error) => vec![worktree_doctor(
-            DoctorKind::WorktreeKept,
-            None,
-            None,
-            format!("worktree reconciliation deferred: {error}"),
-        )],
+    if config.repos.is_empty() {
+        return reconcile_worktrees(config, connection, now_unix, None)
+            .unwrap_or_else(|error| vec![reconcile_error(error)]);
     }
+    let mut entries = Vec::new();
+    for repo in &config.repos {
+        let result = config.for_repo(&repo.repo_id).and_then(|scoped| {
+            reconcile_worktrees(&scoped, connection, now_unix, Some(&repo.repo_id))
+        });
+        for mut entry in result.unwrap_or_else(|error| vec![reconcile_error(error)]) {
+            entry.detail = format!("repo={} {}", repo.repo_id, entry.detail);
+            entries.push(entry);
+        }
+    }
+    entries
+}
+
+fn reconcile_error(error: io::Error) -> DoctorEntry {
+    worktree_doctor(
+        DoctorKind::WorktreeKept,
+        None,
+        None,
+        format!("worktree reconciliation deferred: {error}"),
+    )
 }
 
 fn reconcile_worktrees(
     config: &crate::config::DaemonConfig,
     connection: &Connection,
     now_unix: u64,
+    repo_id: Option<&str>,
 ) -> io::Result<Vec<DoctorEntry>> {
     let configured_root = Path::new(&config.paths.worktree_root);
     let root = canonicalize_allow_missing(configured_root)?;
@@ -1388,7 +1418,7 @@ fn reconcile_worktrees(
     let root = root.canonicalize()?;
     let git = GitCli::open(PathBuf::from(&config.repo_dir)).map_err(git_io)?;
     let mut doctor = Vec::new();
-    let records = load_all_worktree_records(connection)?;
+    let records = load_worktree_records(connection, repo_id)?;
     let mut registered = BTreeMap::new();
     let mut unsafe_registered_ancestors = BTreeSet::new();
     for record in &records {
@@ -1557,7 +1587,7 @@ fn reconcile_worktrees(
     }
 
     mark_eligible_worktrees_deleted(connection, &root, &records, now_unix, &mut doctor)?;
-    let removal_records = load_all_worktree_records(connection)?;
+    let removal_records = load_worktree_records(connection, repo_id)?;
 
     // Deleted is a durable removal request. A crash or earlier failure leaves the record in
     // place and the next daemon iteration retries the physical removal.
@@ -1655,8 +1685,15 @@ fn reconcile_worktrees(
             ));
         }
     }
-    let current_records = load_all_worktree_records(connection)?;
-    cleanup_closed_claim_refs(connection, &git, &root, &current_records, &mut doctor)?;
+    let current_records = load_worktree_records(connection, repo_id)?;
+    cleanup_closed_claim_refs(
+        connection,
+        &git,
+        &root,
+        &current_records,
+        &mut doctor,
+        repo_id,
+    )?;
     Ok(doctor)
 }
 
@@ -1795,16 +1832,20 @@ fn mark_eligible_worktrees_deleted(
     Ok(())
 }
 
-fn load_all_worktree_records(connection: &Connection) -> io::Result<Vec<WorktreeRecord>> {
+fn load_worktree_records(
+    connection: &Connection,
+    repo_id: Option<&str>,
+) -> io::Result<Vec<WorktreeRecord>> {
     let intents = {
         let mut statement = connection
             .prepare(
                 "SELECT worktree_id, job_id, attempt, claim_id, path, branch, temp_ref
-                 FROM worktrees ORDER BY created_seq, worktree_id",
+                 FROM worktrees WHERE (?1 IS NULL OR claim_id IN (SELECT claim_id FROM claims WHERE repo = ?1))
+                 ORDER BY created_seq, worktree_id",
             )
             .map_err(sql_io)?;
         let rows = statement
-            .query_map([], |row| {
+            .query_map([repo_id], |row| {
                 Ok(WorktreeIntent {
                     id: thala_domain::ids::WorktreeId(row.get(0)?),
                     job: thala_domain::job::JobRef {
@@ -2058,13 +2099,14 @@ fn cleanup_closed_claim_refs(
     worktree_root: &Path,
     records: &[WorktreeRecord],
     doctor: &mut Vec<DoctorEntry>,
+    repo_id: Option<&str>,
 ) -> io::Result<()> {
     let claims = {
         let mut statement = connection
-            .prepare("SELECT claim_id FROM claims WHERE closure_kind IS NOT NULL ORDER BY claim_id")
+            .prepare("SELECT claim_id FROM claims WHERE closure_kind IS NOT NULL AND (?1 IS NULL OR repo = ?1) ORDER BY claim_id")
             .map_err(sql_io)?;
         let rows = statement
-            .query_map([], |row| row.get::<_, String>(0))
+            .query_map([repo_id], |row| row.get::<_, String>(0))
             .map_err(sql_io)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(sql_io)?
     };

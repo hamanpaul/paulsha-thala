@@ -65,7 +65,9 @@ fn m7_worktrees_are_created_and_removed_only_in_the_claim_repo() {
             .join(job.claim.as_ref())
             .join(job.r#ref.job.as_ref())
             .join("1");
-        let work = intent(job, &target);
+        let mut work = intent(job, &target);
+        // 共用夾具固定填入第一張 claim 的分支。實際派工會把各自的 claim 編進名稱。
+        work.branch = Some(format!("thala/{}/build/1", job.claim).into());
         let mut diagnostics = Vec::new();
         let mut doctor = Vec::new();
         ensure_worktree_created(
@@ -100,6 +102,7 @@ fn m7_worktrees_are_created_and_removed_only_in_the_claim_repo() {
     )
     .is_err());
     assert!(!Path::new(&wrong.path).exists());
+    thala_store::write::supersede_ready_job(&db, &first.r#ref, 122).unwrap();
     thala_store::write::append_worktree_event(&db, &registered[0].0.id, &WorktreeEvent::Deleted)
         .unwrap();
     let report = worktree_reconcile(&config, &db, 123);
@@ -107,8 +110,40 @@ fn m7_worktrees_are_created_and_removed_only_in_the_claim_repo() {
     assert!(!registered[0].1.exists());
     assert!(registered[1].1.join("beta.txt").is_file());
     assert_eq!(checkout(&alpha), old_head);
+    thala_store::write::supersede_ready_job(&db, &second.r#ref, 123).unwrap();
     thala_store::write::append_worktree_event(&db, &registered[1].0.id, &WorktreeEvent::Deleted)
         .unwrap();
     assert!(worktree_reconcile(&config, &db, 124).is_empty());
     assert!(!registered[1].1.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn m7_worktree_refuses_aliases_and_keeps_the_other_checkout_available() {
+    let alpha = TestRuntime::new().unwrap();
+    let beta = TestRuntime::new().unwrap();
+    let config = two_repos(&alpha, &beta);
+    let root = Path::new(&config.paths.worktree_root);
+    fs::create_dir_all(root).unwrap();
+    std::os::unix::fs::symlink(&alpha.repo_dir, root.join("beta")).unwrap();
+    assert!(config.for_repo("beta").is_err());
+    assert!(config.for_repo("org/repo").is_ok());
+    fs::remove_file(root.join("beta")).unwrap();
+    let info = beta.repo_dir.join(".git/objects/info");
+    fs::create_dir_all(&info).unwrap();
+    fs::write(
+        info.join("alternates"),
+        alpha
+            .repo_dir
+            .join(".git/objects")
+            .as_os_str()
+            .as_encoded_bytes(),
+    )
+    .unwrap();
+    assert!(config.for_repo("beta").is_err());
+    let report = worktree_reconcile(&config, &seeded_connection(&job(None)), 125);
+    assert_eq!(report.len(), 1, "{report:?}");
+    assert!(report[0].detail.contains("repo=beta"));
+    assert!(root.join("org/repo").is_dir());
+    assert!(alpha.repo_dir.join("README.md").exists());
 }

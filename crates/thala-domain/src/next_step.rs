@@ -16185,6 +16185,31 @@ mod wp5_domain_rule_tests {
     }
 
     #[test]
+    fn m7_baseline_failed_builder_cleanup_does_not_charge_a_retry() {
+        let (mut facts, mut job) = sandbox_failure_facts();
+        job.input.expected_build = Some(BuildId::of_integration_tree(&crate::ids::TreeId::from(
+            "tree",
+        )));
+        facts.jobs[0] = job.clone();
+        let result = &mut facts.pending_results[0];
+        result.binding.input_manifest_digest = job.input.digest();
+        result.outcome = JobOutcome::Failed(FailureClass::ExecutorConfig);
+        facts.decisions.push(Decision {
+            id: DecisionId::from("m7-cleanup"),
+            claim: Some(facts.claim.id.clone()),
+            kind: DecisionKind::CandidateNotRetained {
+                commit: CommitId::from("launch"),
+                job: job.r#ref.clone(),
+                reason: NonEmptyString::new("未保留 candidate").unwrap(),
+            },
+            seq: Seq(501),
+        });
+        assert!(!reconcile_from_facts(&facts)
+            .retry_counts
+            .contains_key(&job.stage));
+    }
+
+    #[test]
     fn job_lookup_keeps_the_first_reference_with_or_without_a_stage_filter() {
         let (_, job) = sandbox_failure_facts();
         let mut other = job.clone();

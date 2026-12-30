@@ -43,6 +43,22 @@ fn collect(facts: &ClaimFacts, job: &Job, payload: Value, unchanged: bool) -> Jo
 }
 
 #[test]
+fn m7_builder_blocker_reason_fits_2000_bytes_without_splitting_utf8() {
+    let (facts, job, mut payload) = repair();
+    for (reason, expected) in [
+        ("a".repeat(2_001), "a".repeat(2_000)),
+        ("理".repeat(667), "理".repeat(666)),
+        (format!("{}理由", " ".repeat(2_000)), "理由".to_owned()),
+    ] {
+        payload["blocker"]["reason"] = json!(reason);
+        let result = collect(&facts, &job, payload.clone(), true);
+        let blocker = result.builder_blocker().unwrap();
+        assert_eq!(blocker.reason.as_str().len(), expected.len());
+        assert_eq!(blocker.reason.as_str(), expected);
+    }
+}
+
+#[test]
 fn m7_builder_blocker_requires_an_unchanged_tree_and_typed_payload() {
     let (facts, job, mut payload) = repair();
     for kind in ["spec_conflict", "not_fixable_by_file_changes"] {

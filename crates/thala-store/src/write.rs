@@ -9163,9 +9163,6 @@ pub fn close_claim_with_retention(
 ) -> Result<(), StoreError> {
     let retain_until = candidate_ref_deadline(closure_unix, retention_secs)?;
     immediate(connection, |tx| {
-        if matches!(closure, Closure::Done(_)) {
-            pauses::require_running(tx, claim)?;
-        }
         close_claim_tx(tx, claim, closure, closure_unix, retain_until)
     })
 }
@@ -9189,7 +9186,10 @@ fn close_claim_tx(
     retain_until: i64,
 ) -> Result<(), StoreError> {
     let (kind, value) = match closure {
-        Closure::Done(_) => ("done", closure_json(closure)?),
+        Closure::Done(_) => {
+            pauses::require_running(tx, claim)?;
+            ("done", closure_json(closure)?)
+        }
         Closure::Reject { .. } => ("reject", closure_json(closure)?),
     };
     let seq = allocate_seq(tx)?;

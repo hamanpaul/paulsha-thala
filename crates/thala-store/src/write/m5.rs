@@ -2658,7 +2658,11 @@ pub(super) fn cascade_parent_done_tx(
                 });
                 close_claim_tx(tx, &child, &closure, closure_unix, retain_until)?;
             }
-            None => reject_for_parent_closed_tx(tx, parent, &child, closure_unix, retain_until)?,
+            None => {
+                // 此退回是父 Done 的一部分。操作人主動取消仍可在暫停期間級聯。
+                super::pauses::require_running(tx, &child)?;
+                reject_for_parent_closed_tx(tx, parent, &child, closure_unix, retain_until)?;
+            }
         }
     }
     Ok(())

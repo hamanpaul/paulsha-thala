@@ -278,3 +278,29 @@ fn m7_repo_launch_harvest_uses_own_git_and_retries_after_checkout_recovers() {
     verify(0, &first, &second, &site);
     verify(1, &second, &first, &site);
 }
+
+#[test]
+fn m7_repo_launch_defers_an_already_ready_job_if_its_gate_is_now_invalid() {
+    let site = Deployment::new();
+    let alpha = &site._alpha;
+    let dir = alpha.repo_dir.join(".thala/gates");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("unit.json"), b"{").unwrap();
+    alpha
+        .git_fixture(&["add", "-f", ".thala/gates/unit.json"])
+        .unwrap();
+    alpha
+        .git_fixture(&["commit", "-qm", "invalid gate"])
+        .unwrap();
+    let entries = site.launch(1);
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.job.as_ref() == Some(&site.jobs[0].r#ref)
+                && entry.detail.contains(&site.config.repos[0].repo_id)
+                && entry.detail.contains("unit.json")),
+        "{entries:?}"
+    );
+    assert_eq!(site.state(0), JobState::Ready);
+    assert!(matches!(site.state(1), JobState::Launched(_)));
+}

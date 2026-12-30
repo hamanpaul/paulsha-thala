@@ -241,6 +241,50 @@ mod tests {
     }
 
     #[test]
+    fn caller_paths_and_remote_config_use_an_isolated_test_home() {
+        // 在獨立子程序模擬操作人的 HOME、工作目錄與殘留的 Git 環境。
+        if let Ok(oid) = std::env::var("THALA_TEST_SYNC_OID") {
+            for source in ["relative", "https://upstream.invalid/repo"] {
+                let repo = RepoFixture::init(false);
+                let tip = repo.cli.fetch_target("main", source).unwrap();
+                assert_eq!(tip.as_ref(), oid);
+                assert!(repo.cli.commit_object_exists(&tip).unwrap());
+            }
+            return;
+        }
+
+        let upstream = RepoFixture::init(false);
+        let tip = upstream.commit_file("remote", b"remote", "remote");
+        let home = tempfile::tempdir().unwrap();
+        let path = upstream.dir.path();
+        std::os::unix::fs::symlink(path, home.path().join("relative")).unwrap();
+        fs::write(
+            home.path().join(".gitconfig"),
+            format!(
+                "[url \"file://{}\"]\n\tinsteadOf = https://upstream.invalid/repo\n",
+                path.display()
+            ),
+        )
+        .unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "sync_target::tests::caller_paths_and_remote_config_use_an_isolated_test_home",
+            ])
+            .current_dir(home.path())
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", home.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_DIR", home.path().join("absent"))
+            .env("GIT_OBJECT_DIRECTORY", home.path().join("absent"))
+            .env("THALA_TEST_SYNC_OID", tip.as_ref())
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
     fn rejects_false_branch_history_override_and_unsafe_source() {
         let upstream = RepoFixture::init(false);
         upstream.cli.run(["tag", "refs/heads/fake"]).unwrap();
@@ -261,6 +305,14 @@ mod tests {
     fn fsck_accepts_locked_worktree_and_detects_missing_blob() {
         let repo = RepoFixture::init(false);
         let git = &repo.cli;
+        git.run(["repack", "-ad"]).unwrap();
+        let pack = fs::read_dir(repo.dir.path().join(".git/objects/pack"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        fs::write(pack.with_extension("keep"), "").unwrap();
         repo.commit_file("file", b"data", "data");
         git.run(["worktree", "add", "--lock", "--detach", "linked", "HEAD"])
             .unwrap();

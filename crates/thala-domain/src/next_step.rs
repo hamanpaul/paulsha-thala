@@ -7117,14 +7117,42 @@ pub fn collected_candidate_refs(
     facts: &ClaimFacts,
     git: &dyn GitHistoryPort,
 ) -> Vec<GitOperationIntent> {
-    if facts.claim.closure.is_some() || !facts.unresolved_isolation_incidents.is_empty() {
+    if !preserve_collected_candidates(facts) {
         return Vec::new();
     }
-    let authorization = facts
-        .latest_authorization
-        .as_ref()
-        .unwrap_or(&facts.authorization);
-    candidate_ref_intents(facts, git, &[], authorization)
+    candidate_ref_intents(facts, git, &[])
+}
+
+/// 收取交易和建立 ref 之間，原 job 尚有成果要保存。
+pub fn jobs_awaiting_candidate_ref(facts: &ClaimFacts) -> impl Iterator<Item = &JobRef> {
+    let preserve = preserve_collected_candidates(facts);
+    candidates_without_ref(facts)
+        .filter(move |_| preserve)
+        .filter_map(|candidate| candidate.accepted.as_ref()?.by_job.as_ref())
+}
+
+fn preserve_collected_candidates(facts: &ClaimFacts) -> bool {
+    facts.claim.closure.is_none()
+        && facts.unresolved_isolation_incidents.is_empty()
+        && candidate_refs_allowed(
+            facts,
+            facts
+                .latest_authorization
+                .as_ref()
+                .unwrap_or(&facts.authorization),
+        )
+}
+
+fn candidate_refs_allowed(
+    facts: &ClaimFacts,
+    authorization: &crate::authorization::Authorization,
+) -> bool {
+    facts.plan.as_ref().is_some_and(|plan| {
+        plan.required_closing_operations
+            .contains(&GitOperationKind::CreateCandidateRef)
+    }) && authorization
+        .allowed_git_operations
+        .contains(&GitOperationKind::CreateCandidateRef)
 }
 
 fn candidate_ref_producers(
@@ -7132,7 +7160,10 @@ fn candidate_ref_producers(
     git: &dyn GitHistoryPort,
     existing: &[Producer],
 ) -> Vec<Producer> {
-    candidate_ref_intents(facts, git, existing, &facts.authorization)
+    if !candidate_refs_allowed(facts, &facts.authorization) {
+        return Vec::new();
+    }
+    candidate_ref_intents(facts, git, existing)
         .into_iter()
         .map(Producer::Git)
         .collect()
@@ -7142,20 +7173,7 @@ fn candidate_ref_intents(
     facts: &ClaimFacts,
     git: &dyn GitHistoryPort,
     existing: &[Producer],
-    authorization: &crate::authorization::Authorization,
 ) -> Vec<GitOperationIntent> {
-    let required = facts.plan.as_ref().is_some_and(|plan| {
-        plan.required_closing_operations
-            .contains(&GitOperationKind::CreateCandidateRef)
-    });
-    if !required
-        || !authorization
-            .allowed_git_operations
-            .contains(&GitOperationKind::CreateCandidateRef)
-    {
-        return Vec::new();
-    }
-
     let operations = facts.git_operations.iter().filter_map(|operation| {
         if operation.kind == GitOperationKind::CreateCandidateRef
             && matches!(

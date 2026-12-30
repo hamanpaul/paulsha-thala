@@ -1028,6 +1028,147 @@ mod tests {
         })
     }
 
+    #[test]
+    fn m7_repo_config_upgrade_and_two_repo_submit() {
+        use crate::cli::{run_with_output, smoke_submit_record};
+        use std::fs;
+        use std::process::Command;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let paths = runtime_paths_from(root, root);
+        let config = root.join("daemon.json");
+        let input = root.join("claim.json");
+        let alpha = root.join("git/repo");
+        let beta = root.join("git/team/beta");
+        for checkout in [&alpha, &beta] {
+            fs::create_dir_all(checkout).unwrap();
+            assert!(Command::new("git")
+                .args(["init", "-q", "-b", "main"])
+                .current_dir(checkout)
+                .env("HOME", root)
+                .env("XDG_CONFIG_HOME", root)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .status()
+                .unwrap()
+                .success());
+        }
+        fs::create_dir_all(&paths.state_dir).unwrap();
+        let db = thala_store::connection::open_path(Path::new(&paths.state_db)).unwrap();
+        let mut raw = legacy_config_json();
+        raw["paths"] = json!(paths);
+        raw["same_uid_execution_enabled"] = json!(true);
+        raw["repo_id"] = json!("alpha");
+        raw["repo_dir"] = json!(alpha);
+        let submit = |id: &str, repo: &str, branch: &str| {
+            let mut record = smoke_submit_record(repo, id, true).unwrap();
+            record.spec.id = id.into();
+            record.budget.id = id.into();
+            record.target_branch = branch.to_owned();
+            fs::write(&input, serde_json::to_vec(&record).unwrap()).unwrap();
+            run_with_output(
+                [
+                    "submit".into(),
+                    "--file".into(),
+                    input.clone().into_os_string(),
+                ],
+                Some(config.clone().into_os_string()),
+                BTreeMap::new(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+            )
+        };
+        fs::write(&config, raw.to_string()).unwrap();
+        assert_eq!(submit("before", "alpha", "stable"), 0);
+        assert_eq!(submit("unknown", "team/beta", "main"), 2);
+        let old = load_config(&config).unwrap();
+        assert_eq!(Path::new(&old.repo_dir), alpha);
+        assert!(serde_json::to_value(old).unwrap().get("repos").is_none());
+        raw.as_object_mut().unwrap().remove("repo_id");
+        raw.as_object_mut().unwrap().remove("repo_dir");
+        raw["repos"] = json!([
+            {"repo_id":"alpha", "repo_dir":alpha},
+            {"repo_id":"team/beta", "repo_dir":beta, "target_branch":"main"}
+        ]);
+        fs::write(&config, raw.to_string()).unwrap();
+        assert_eq!(submit("after", "alpha", "stable"), 0);
+        assert_eq!(submit("other", "team/beta", "main"), 0);
+        assert_eq!(submit("wrong", "team/beta", "stable"), 2);
+        assert_eq!(submit("unknown", "missing", "main"), 2);
+        assert_eq!(submit("alias", "TEAM/BETA", "main"), 2);
+        let stored: Vec<(String, String, String)> = db
+            .prepare("SELECT claim_id, repo, target_branch FROM claims ORDER BY created_seq")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            stored,
+            vec![
+                ("before".into(), "alpha".into(), "stable".into()),
+                ("after".into(), "alpha".into(), "stable".into()),
+                ("other".into(), "team/beta".into(), "main".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn m7_repo_config_rejects_ambiguous_or_unsafe_registration() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let config = root.join("daemon.json");
+        let mut raw = legacy_config_json();
+        raw["paths"] = json!(runtime_paths_from(root, root));
+        raw.as_object_mut().unwrap().remove("repo_dir");
+        let a = json!({"repo_id":"alpha", "repo_dir":root.join("a")});
+        let b = json!({"repo_id":"beta", "repo_dir":root.join("b")});
+        raw["repos"] = json!([a, b]);
+        let load = |data: &Value| {
+            std::fs::write(&config, data.to_string()).unwrap();
+            load_config(&config)
+        };
+        assert!(load(&raw).is_ok());
+        for invalid in [json!(null), json!([]), json!([a, a])] {
+            let mut bad = raw.clone();
+            bad["repos"] = invalid;
+            assert!(load(&bad).is_err());
+        }
+        for id in [
+            "",
+            "alpha",
+            "Alpha",
+            "alpha/child",
+            ".",
+            "../b",
+            "a//b",
+            "a/b/c",
+            "b\\a",
+        ] {
+            let mut bad = raw.clone();
+            bad["repos"][1]["repo_id"] = json!(id);
+            assert!(load(&bad).is_err(), "{id}");
+        }
+        for path in [
+            root.join("a"),
+            root.join("a/b"),
+            root.join("../b"),
+            PathBuf::from("b"),
+        ] {
+            let mut bad = raw.clone();
+            bad["repos"][1]["repo_dir"] = json!(path);
+            assert!(load(&bad).is_err(), "{path:?}");
+        }
+        for key in ["repo_id", "repo_dir"] {
+            let mut bad = raw.clone();
+            bad[key] = json!("alpha");
+            assert!(load(&bad).is_err(), "{key}");
+        }
+        raw["repos"][1]["unknown"] = json!(true);
+        assert!(load(&raw).is_err());
+    }
+
     fn parse_with_limits(limits: Value) -> DaemonConfig {
         let mut raw = legacy_config_json();
         raw["concurrency_limits"] = limits;

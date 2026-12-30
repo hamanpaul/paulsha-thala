@@ -10418,8 +10418,13 @@ mod cleanup {
         };
         for claim in claims {
             let claim = thala_domain::ids::ClaimId::from(claim);
-            let facts =
-                thala_store::facts::load_claim_facts(connection, &claim).map_err(store_error)?;
+            let facts = match thala_store::facts::load_claim_facts(connection, &claim) {
+                Ok(facts) => facts,
+                Err(error) => {
+                    eprintln!("claim {claim} 無法讀取 candidate ref 清理資料：{error}");
+                    continue;
+                }
+            };
             let Some(git) = checkouts.for_claim(&facts.claim) else {
                 continue;
             };

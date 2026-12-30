@@ -162,7 +162,7 @@ fn overlap(a: &Path, b: &Path) -> bool {
 }
 
 // 拒絕 .git 指標、共用的連結目錄與隱含跳脫。工作目錄可由派工流程稍後建立。
-fn check_directory_chain(path: &Path, allow_missing: bool) -> io::Result<()> {
+pub(crate) fn check_directory_chain(path: &Path, allow_missing: bool) -> io::Result<()> {
     for parent in path.ancestors() {
         if parent.as_os_str().is_empty() {
             break;
@@ -261,7 +261,7 @@ impl DaemonConfig {
             &mut scoped.paths.worktree_root,
             &mut scoped.paths.isolation_root,
         ] {
-            let target = Path::new(path).join(repo_id);
+            let target = Path::new(path).join(REPO_SUBDIR).join(repo_id);
             check_directory_chain(&target, true)?;
             *path = target.to_string_lossy().into_owned();
         }
@@ -283,6 +283,9 @@ impl DaemonConfig {
         }
     }
 }
+
+/// 舊版 claim 識別不能以點開頭，因此清單目錄不會與舊 claim 撞名。
+pub(crate) const REPO_SUBDIR: &str = ".repos";
 
 /// 尚未支援逐 repo 解析的執行入口不可將空路徑解讀成目前目錄。
 pub fn load_runtime_config(path: impl AsRef<Path>) -> io::Result<DaemonConfig> {

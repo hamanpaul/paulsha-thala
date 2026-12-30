@@ -29,8 +29,6 @@ def repo_dirs(config, direct):
         dest = pathlib.Path(raw)
         if not dest.is_absolute() or ".." in dest.parts or (not direct and pathlib.Path("/git") not in dest.parents):
             raise SystemExit(7)
-        if any(path.is_symlink() for path in (*reversed(dest.parents), dest)):
-            raise SystemExit(7)
         if listed:
             branch = entry.get("target_branch")
             if (not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?", name)
@@ -43,19 +41,38 @@ def repo_dirs(config, direct):
                 if (overlaps(pathlib.Path(name.lower()), pathlib.Path(old.lower()))
                         or overlaps(pathlib.Path(raw.lower()), pathlib.Path(str(path).lower()))):
                     raise SystemExit(7)
-            # 已有 checkout 不可連往其他 repo 的 git 目錄或物件庫。
-            meta = dest / ".git"
-            objects = meta / "objects"
-            if (meta.is_symlink() or (meta.exists() and not meta.is_dir())
-                    or (meta / "commondir").exists() or objects.is_symlink()
-                    or (objects / "info/alternates").exists()):
-                raise SystemExit(7)
         result[name] = dest
     return result
 
+def isolated(dest, listed):
+    # 登記衝突一律拒絕。實體目錄故障只影響該 checkout。
+    try:
+        if any(path.is_symlink() for path in (*reversed(dest.parents), dest)):
+            return False
+        if not listed:
+            return True
+        if dest.exists() and (not dest.is_dir() or not os.access(dest, os.R_OK | os.X_OK)):
+            return False
+        meta = dest / ".git"
+        objects = meta / "objects"
+        return not (meta.is_symlink() or (meta.exists() and not meta.is_dir())
+                    or (meta / "commondir").exists() or objects.is_symlink()
+                    or (objects / "info/alternates").exists())
+    except (PermissionError, NotADirectoryError):
+        return False
+
 if sys.argv[1] == "--direct-paths":
     config = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
-    for directory in repo_dirs(config, True).values():
+    listed = "repos" in config
+    for name, directory in repo_dirs(config, True).items():
+        if not isolated(directory, listed):
+            if not listed:
+                raise SystemExit(7)
+            print(f"repo={name} 目錄無法使用，略過", file=sys.stderr)
+            continue
+        # 首次啟動需要建立目錄。日常取樣只交給 findmnt 已存在的 checkout。
+        if listed and "--disk" in sys.argv[3:] and not directory.is_dir():
+            continue
         print(directory)
     raise SystemExit(0)
 
@@ -71,6 +88,8 @@ if not selected and len(repos) == 1:
 if selected not in repos:
     raise SystemExit(6)
 dest = repos[selected]
+if not all(isolated(path, "repos" in config) for path in ([dest] if direct else repos.values())):
+    raise SystemExit(7)
 if "repos" in config:
     for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
                 "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"):
@@ -114,7 +133,9 @@ if direct:
 for directory, directories, files in os.walk(dest, followlinks=False):
     if not direct:
         os.chown(directory, uid, gid, follow_symlinks=False)
-    os.chmod(directory, 0o755)
+    # 直接部署的清單模式與首次啟動建立的 checkout 根目錄權限一致。
+    private_root = direct and "repos" in config and pathlib.Path(directory) == dest
+    os.chmod(directory, 0o700 if private_root else 0o755)
     for name in directories + files:
         path = pathlib.Path(directory) / name
         if not direct:

@@ -19,7 +19,7 @@
 
 - `claim.repo` 精確對應穩定的 `repo_id`，沿用既有名稱或 `owner/name`。不以陣列位置、目錄或 forge 推斷身分。拒絕重複識別、路徑重疊、混用新舊設定和未登記的 repo。指定 `target_branch` 時只接受該分支，省略時沿用 claim 的分支。每筆可單獨設定既有格式的 `forge`。
 - 舊檔原樣啟動，保留舊路徑與舊版空識別行為。要加入第二個 repo 時先停止派工、收完執行中的 job、備份，再將原 repo 的欄位原值移入清單，加入第二筆並以 `seed-repo --repo beta` 種入。既有 claim、queue、git 操作、合併紀錄都不改寫。若舊識別為空，須先核對歷史 claim 的 repo，禁止猜測或自動改名。
-- 直接部署將新 checkout 放在部署根目錄下的 `git/<repo_id>`，容器對應 `/git/<repo_id>`。清單模式在 `worktree_root/<repo_id>/` 下沿用每個 job 的隔離目錄。拒絕路徑跳脫、符號連結別名與共用 Git 物件庫造成的交叉寫入。舊單 repo 不搬目錄。未指定 repo 的操作若無法唯一定位則拒絕。
+- 直接部署將新 checkout 放在部署根目錄下的 `git/<repo_id>`，容器對應 `/git/<repo_id>`。清單模式在 `worktree_root/.repos/<repo_id>/` 與 `isolation_root/.repos/<repo_id>/` 下分開管理各 repo。舊 claim 識別不可用點開頭，升級後依資料庫登記的 repo 在原路徑清理舊 worktree，原根目錄的未登記目錄仍按原規則隔離。worktree 等待 job 結束、收取和產物保存、解除引用，不套用 candidate ref 的保留秒數。拒絕路徑跳脫、符號連結別名與共用 Git 物件庫造成的交叉寫入。舊單 repo 不搬目錄。未指定 repo 的操作若無法唯一定位則拒絕。
 
 ## 權責與資料庫
 

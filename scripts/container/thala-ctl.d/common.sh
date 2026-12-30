@@ -390,7 +390,7 @@ PY
 
 # 一行一個已驗證的絕對路徑。種入、啟動及磁碟守衛共用設定檢查。
 thala_ctl_direct_repo_dirs() {
-  python3 -I "$(dirname -- "${BASH_SOURCE[0]}")/seed-repo.py" --direct-paths "$THALA_DIRECT_CONFIG"
+  python3 -I "$(dirname -- "${BASH_SOURCE[0]}")/seed-repo.py" --direct-paths "$THALA_DIRECT_CONFIG" "$@"
 }
 
 thala_ctl_disk_paths() {
@@ -402,8 +402,8 @@ thala_ctl_disk_paths() {
   if thala_ctl_is_direct; then
     local path mount repos state runtime release
     local -a mounts=() dirs=()
-    repos="$(thala_ctl_direct_repo_dirs)" || return 1
-    mapfile -t dirs <<< "$repos"
+    repos="$(thala_ctl_direct_repo_dirs --disk)" || return 1
+    [[ -z "$repos" ]] || mapfile -t dirs <<< "$repos"
     state="$(thala_ctl_config_value paths.state_dir)" || return 1
     runtime="$(thala_ctl_config_value paths.runtime_root)" || return 1
     release="$(thala_ctl_config_value paths.release_root)" || return 1

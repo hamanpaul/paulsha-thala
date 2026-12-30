@@ -57,7 +57,7 @@ fn m7_worktrees_are_created_and_removed_only_in_the_claim_repo() {
              state,is_current,terminal_collected,5 FROM jobs WHERE claim_id = 'claim-worktree'",
         [second.r#ref.job.as_ref()],
     ).unwrap();
-    let root = Path::new(&config.paths.worktree_root);
+    let root = Path::new(&config.paths.worktree_root).join(".repos");
     let mut registered = Vec::new();
     for (repo, runtime, job) in [("org/repo", &alpha, &first), ("beta", &beta, &second)] {
         let target = root
@@ -123,8 +123,8 @@ fn m7_worktree_refuses_aliases_and_keeps_the_other_checkout_available() {
     let alpha = TestRuntime::new().unwrap();
     let beta = TestRuntime::new().unwrap();
     let config = two_repos(&alpha, &beta);
-    let root = Path::new(&config.paths.worktree_root);
-    fs::create_dir_all(root).unwrap();
+    let root = Path::new(&config.paths.worktree_root).join(".repos");
+    fs::create_dir_all(&root).unwrap();
     std::os::unix::fs::symlink(&alpha.repo_dir, root.join("beta")).unwrap();
     assert!(config.for_repo("beta").is_err());
     assert!(config.for_repo("org/repo").is_ok());
@@ -146,4 +146,81 @@ fn m7_worktree_refuses_aliases_and_keeps_the_other_checkout_available() {
     assert!(report[0].detail.contains("repo=beta"));
     assert!(root.join("org/repo").is_dir());
     assert!(alpha.repo_dir.join("README.md").exists());
+}
+
+#[test]
+fn m7_upgrade_keeps_pending_closed_worktree_until_safe_then_removes_it() {
+    use thala_domain::projection::DoctorKind;
+    use thala_git::cli::GitCli;
+    use thala_store::write::{
+        append_worktree_event, begin_launch, cancel_claim, clear_launch_pending,
+        insert_worktree_intent,
+    };
+
+    let (alpha, old, db, job) = common::worktree_cleanup::ready_builder_fixture();
+    let beta = TestRuntime::new().unwrap();
+    let git = GitCli::open(alpha.repo_dir.clone()).unwrap();
+    let root = Path::new(&old.paths.worktree_root);
+    let path = root
+        .join(job.claim.as_ref())
+        .join(job.r#ref.job.as_ref())
+        .join(job.r#ref.attempt.to_string());
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let work = intent(&job, &path);
+    insert_worktree_intent(&db, &work).unwrap();
+    git.worktree_add(&path, &checkout(&alpha), None).unwrap();
+    append_worktree_event(&db, &work.id, &WorktreeEvent::Created).unwrap();
+    assert!(begin_launch(&db, &job.r#ref, JobIsolation::SameUidOptIn).unwrap());
+    let now = 1_800_000_000;
+    cancel_claim(&db, &job.claim, "升級前結案", now, 30).unwrap();
+    assert!(worktree_reconcile(&old, &db, now as u64).is_empty());
+    assert!(path.join("README.md").is_file());
+
+    let mut config = two_repos(&alpha, &beta);
+    config.repos[0].repo_id = db
+        .query_row(
+            "SELECT repo FROM claims WHERE claim_id = ?1 AND closure_kind IS NOT NULL",
+            [job.claim.as_ref()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    // 順序不可決定舊目錄的擁有者。
+    config.repos.reverse();
+    config.validate().unwrap();
+    let orphan = root.join("old-orphan/leftover/1");
+    fs::create_dir_all(&orphan).unwrap();
+    fs::write(orphan.join("data"), b"old").unwrap();
+    let git_orphan = root.join("old-git/leftover/2");
+    fs::create_dir_all(git_orphan.parent().unwrap()).unwrap();
+    git.worktree_add(&git_orphan, &checkout(&alpha), None)
+        .unwrap();
+    let beta_head = checkout(&beta);
+    let beta_root = config.for_repo("beta").unwrap().paths.worktree_root.clone();
+    let beta_path = Path::new(&beta_root).join("claim-beta");
+    fs::create_dir_all(&beta_path).unwrap();
+    fs::write(beta_path.join("data"), b"beta").unwrap();
+
+    let report = worktree_reconcile(&config, &db, now as u64 + 1);
+    assert_eq!(report.len(), 2, "{report:?}");
+    assert!(
+        report
+            .iter()
+            .all(|entry| entry.kind == DoctorKind::WorktreeIsolated),
+        "{report:?}"
+    );
+    assert!(!git_orphan.exists());
+    assert!(!orphan.exists());
+    assert!(path.join("README.md").is_file());
+    // candidate ref 保留期已過，啟動尚未對帳仍不可清理 worktree。
+    assert!(worktree_reconcile(&config, &db, now as u64 + 31).is_empty());
+    assert!(path.exists());
+    clear_launch_pending(&db, &job.r#ref).unwrap();
+    let report = worktree_reconcile(&config, &db, now as u64 + 32);
+    assert!(report.is_empty(), "{report:?}");
+    assert!(!path.exists());
+    assert_eq!(git.worktree_list().unwrap().len(), 1);
+    let report = worktree_reconcile(&config, &db, now as u64 + 33);
+    assert!(report.is_empty(), "{report:?}");
+    assert_eq!(fs::read(beta_path.join("data")).unwrap(), b"beta");
+    assert_eq!(checkout(&beta), beta_head);
 }

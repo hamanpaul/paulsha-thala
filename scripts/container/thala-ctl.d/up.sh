@@ -190,7 +190,7 @@ thala_ctl_direct_up_bootstrap() {
   local repos
   local -a dirs=()
   repos="$(thala_ctl_direct_repo_dirs)" || thala_ctl_refused "repo 設定或目錄不符合隔離條件"
-  mapfile -t dirs <<< "$repos"
+  [[ -z "$repos" ]] || mapfile -t dirs <<< "$repos"
   python3 -I - "$THALA_DIRECT_CONFIG" "${dirs[@]}" <<'PYCODE' || thala_ctl_refused "S 目錄無效或無法建立"
 import json, os, stat, sys
 os.umask(0o077)
@@ -199,14 +199,23 @@ try:
         config = json.load(f)
     paths = config['paths']
     state = paths['state_dir']
-    for path in (state, os.path.join(state, 'backups'), paths['credential_source_dir'],
-                 *sys.argv[2:], paths['runtime_root'], paths['release_root']):
+    def prepare(path):
         if not isinstance(path, str) or not os.path.isabs(path):
             raise ValueError('目錄必須是絕對路徑')
         os.makedirs(path, mode=0o700, exist_ok=True)
         info = os.stat(path, follow_symlinks=False)
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
             raise ValueError('目錄擁有者或權限不符')
+    for path in (state, os.path.join(state, 'backups'), paths['credential_source_dir'],
+                 paths['runtime_root'], paths['release_root']):
+        prepare(path)
+    for path in sys.argv[2:]:
+        try:
+            prepare(path)
+        except OSError as error:
+            if 'repos' not in config:
+                raise
+            print(f'repo 目錄無法建立，略過：{error}', file=sys.stderr)
 except (OSError, ValueError, KeyError, TypeError) as e:
     print(str(e), file=sys.stderr)
     raise SystemExit(1)

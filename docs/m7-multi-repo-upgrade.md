@@ -27,7 +27,7 @@ python3 -I scripts/direct/ctl-env.py check --instance "$instance" \
 "$ctl" exec doctor --strict
 ```
 
-每個 `thala-ctl` 命令都要看退出碼與首行 `OK`、`REFUSED` 或 `FAILED`。內層 JSON 在首行之後。先保存 volume key、現役 runtime、原 repo 的 HEAD 與各受管分支 tip。以下示範原 `repo_dir` 為 `$S/git/repo`、目標為 `main`。實際目標不一定等於 HEAD，請按原值逐支確認。
+每個 `thala-ctl` 命令都要看退出碼與首行 `OK`、`REFUSED` 或 `FAILED`。內層 JSON 在首行之後。記下 volume key 與派工狀態。暫停外部同步與送件，保存現役 runtime、原 repo 的 HEAD 與各受管分支 tip。以下示範原 `repo_dir` 為 `$S/git/repo`、目標為 `main`。實際目標不一定等於 HEAD，請按原值逐支確認。
 
 ```bash
 alpha="$S/git/repo"
@@ -50,7 +50,7 @@ Core 從每個 claim 的目標分支 tip 讀取 `.thala/gates/<id>.json`，檔�
 {
   "id": "integration",
   "revision": 1,
-  "how_to_execute": "cargo test --locked --lib --tests",
+  "how_to_execute": "cargo test --locked --lib --tests --jobs 4",
   "required_environment": "runner=cargo-test",
   "evidence_surfaces": ["base", "spec", "integration_tree"],
   "ship_required": true,
@@ -104,11 +104,12 @@ git -C "$src" show HEAD:.thala/gates/integration.json
 git -C "$src" rev-parse HEAD refs/heads/main > "$B/beta.refs"
 git -C "$src" bundle create "$B/beta.bundle" HEAD refs/heads/main
 git -C "$src" bundle verify "$B/beta.bundle"
+git bundle list-heads "$B/beta.bundle" HEAD refs/heads/main
 ```
 
 ## 3. 排空並建立可退回的離線備份
 
-先讓送件端停止提交，暫停外部同步與其他維運作業。`drain` 停止新派工，並等待執行中的 job 與未完成 git 操作歸零。若部署已停機，確認 user unit 與其所有程序都已停止，再直接做離線備份，保留原先停機及派工狀態。
+繼續暫停送件、外部同步與其他維運作業。`drain` 停止新派工，並等待執行中的 job 與未完成 git 操作歸零。若部署已停機，確認 user unit 與其所有程序都已停止，略過排空與停止指令，直接做離線備份。保留原先停機及派工狀態，未獲准啟動時也略過換版、啟動及送件步驟。
 
 ```bash
 "$ctl" exec drain --wait --timeout 600
@@ -119,6 +120,12 @@ git -C "$src" bundle verify "$B/beta.bundle"
 
 ```bash
 "$ctl" down
+```
+
+服務停止後再次記下原 repo 的狀態，避免排空期間完成的合併造成比對錯誤。
+
+```bash
+git -C "$alpha" rev-parse HEAD refs/heads/main > "$B/alpha.refs"
 cp -a --reflink=auto -- "$C" "$B/config"
 cp -a --reflink=auto -- "$S" "$B/data"
 cp -a --reflink=auto -- "$P" "$B/runtimes"
@@ -146,14 +153,14 @@ for row in db.execute("SELECT path FROM worktrees WHERE deleted_seq IS NULL"):
 PY
 ```
 
-核對所有歷史 claim，包含已結案的資料。清單模式使用 `worktree_root/<repo_id>/` 及 `isolation_root/<repo_id>/`。若有舊 worktree 仍須使用，先在舊設定下完成收取和清理，重新排空備份。
+核對所有歷史 claim，包含已結案的資料。清單模式新建的 worktree 與隔離目錄分別使用 `worktree_root/.repos/<repo_id>/` 及 `isolation_root/.repos/<repo_id>/`。既有 worktree 留在原路徑，沿用原規則清理。舊的未登記實體 worktree 仍由原隔離目錄處理。不要搬目錄或改寫登記。worktree 清理不受 candidate ref 保留期控制。
 
 - 原 `repo_id` 非空時，沿用其精確大小寫、原 `repo_dir` 及原來的目標分支。歷史資料若與設定不符，先停止轉換。
 - 原 `repo_id` 為空或省略時，只有歷史 claim 唯一指向同一非空 repo，且已與原 checkout 核對，才能沿用這個識別。若沒有歷史 claim，由管理者明確指定原 repo 的識別。若歷史有空值、不同識別或來源不明的舊 gate，保留單 repo 設定，先釐清來源。不要猜測名稱或改寫歷史。
 
-若目前仍使用舊程式，先保留單 repo 設定，用既有的 `"$ctl" up --resume-fresh` 和 `"$ctl" upgrade-runtime "$M7_IMAGE"` 切到經驗收的多 repo 版本。`M7_IMAGE` 是已備妥的本機映像。核對 runtime、release、原派工閘門與 `doctor --strict` 後再次 `"$ctl" down`。已使用多 repo 版本則略過這次換版。
+若目前仍使用舊程式，先保留單 repo 設定及本次排空閘門，用既有的 `"$ctl" up --resume-fresh` 和 `"$ctl" upgrade-runtime "$M7_IMAGE"` 切到經驗收的多 repo 版本。`M7_IMAGE` 是已備妥的本機映像。核對 runtime、release、原派工閘門與 `doctor --strict` 後再次 `"$ctl" down`。已使用多 repo 版本則略過這次換版。
 
-## 4. 轉換設定並且只種入 beta
+## 4. 轉換設定，只種入 beta
 
 保留 `daemon.json` 所有其他欄位，將頂層 `repo_id`、`repo_dir` 和可選的 `forge` 移到第一筆。加入非空的 `repos` 清單。以下為變動部分，範例路徑需換成實際的絕對路徑，JSON 不會展開環境變數。
 
@@ -194,6 +201,7 @@ git -C "$beta" show refs/heads/main:.thala/gates/integration.json
 "$ctl" volume-key
 "$ctl" exec drain status --json
 "$ctl" exec status --text
+"$ctl" exec status --runtime
 "$ctl" exec doctor --json
 "$ctl" exec doctor --strict
 "$ctl" exec decision-queue --text
@@ -203,7 +211,7 @@ git -C "$beta" show refs/heads/main:.thala/gates/integration.json
 
 只有在原本已開放派工、確認本次持有 Drain 且已獲准恢復時，將 `seq` 設為步驟 3 記錄的 `opened_seq`，執行 `"$ctl" exec drain --reopen --expect-seq "$seq"`，再執行 `"$ctl" health`。保留原本的停工、停止送件或其他閘門。Drain 尚開啟時 health 可能顯示降級。
 
-用兩份已核准的完整 `SubmitRecord` 驗證。兩個 `claim` 必須全域唯一。第一份填原 `repo` 及 `target_branch`，第二份填 `team/beta` 與 `main`，分別附上該 claim 的 spec、授權、budget 和 workflow。多 repo 不使用未指定 repo 的 `--smoke`。
+恢復送件後才用兩份已核准的完整 `SubmitRecord` 驗證。兩個 `claim` 必須全域唯一。第一份填原 `repo` 及 `target_branch`，第二份填 `team/beta` 與 `main`，分別附上該 claim 的 spec、授權、budget 和 workflow。多 repo 不使用未指定 repo 的 `--smoke`。
 
 ```bash
 "$ctl" exec submit --file "$alpha_submit"

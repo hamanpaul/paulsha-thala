@@ -2054,6 +2054,10 @@ pub enum Question {
         evidence: EvidenceId,
         finding: String,
     },
+    BuilderBlocker {
+        job: JobRef,
+        blocker: crate::job::BuilderBlockerRecord,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -2944,9 +2948,17 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
     for job in &contract_violation_jobs {
         retry_jobs.insert(job, (None, true));
     }
+    // 有效回報仍保留 CandidateNotRetained 供回收 worktree，並不消耗修復次數。
+    let reported = applied_results
+        .iter()
+        .filter(|result| result.outcome.builder_blocker().is_some())
+        .map(|result| &result.binding.job)
+        .collect::<BTreeSet<_>>();
     for decision in &facts.decisions {
         if let DecisionKind::CandidateNotRetained { job, .. } = &decision.kind {
-            retry_jobs.entry(job).or_default();
+            if !reported.contains(job) {
+                retry_jobs.entry(job).or_default();
+            }
         }
     }
     if !retry_jobs.is_empty() {
@@ -3871,6 +3883,19 @@ fn find_producers_with_trace(
     } else {
         find_producers_inner(facts, reconciled, definitions, evaluations, git, judgment)
     };
+    if let Some((stage, question)) = builder_blocker_question(facts, reconciled, evaluations) {
+        let mut asked = false;
+        trace.0.retain(|producer| {
+            if matches!(producer, Producer::Stage { stage: id, .. } if id == stage) {
+                asked = true;
+                return false;
+            }
+            true
+        });
+        if asked {
+            trace.0.push(Producer::Ask(question));
+        }
+    }
     let mut pending_kinds = facts
         .git_operations
         .iter()
@@ -5633,7 +5658,9 @@ fn conflict_builder_unchanged_attempts(
         if record.stage != *stage
             || record.input.ship_candidate_input.as_ref() != Some(&ship.id)
             || !facts.pending_results.iter().any(|result| {
-                &result.binding.job == job && matches!(result.outcome, JobOutcome::Completed { .. })
+                &result.binding.job == job
+                    && matches!(result.outcome, JobOutcome::Completed { .. })
+                    && result.outcome.builder_blocker().is_none()
             })
         {
             continue;
@@ -7449,6 +7476,23 @@ fn dismissed_review_producer(
             finding: finding.id.clone(),
         }));
     }
+    // 機器 gate 的 Fail 只能由同一 gate 的新結果取代。
+    if let EvidenceProducer::Gate { identity } = failed.producer {
+        let gate = facts
+            .gates
+            .iter()
+            .find(|gate| gate.identity() == identity)?;
+        let stage = plan.stages.iter().find(|s| {
+            s.outputs.contains(&StageOutput::Evidence {
+                gate: gate.id.clone(),
+            })
+        })?;
+        return Some(Producer::Stage {
+            stage: stage.id.clone(),
+            input: preferred_stage_input(stage),
+            reason: stage_reason_for_facts(facts, reconciled, &stage.id),
+        });
+    }
     let stage = comparison_stage(plan)?;
     let reason = match resolution {
         Some(id) if !stage_running_current(facts, reconciled, &stage.id) => {
@@ -8608,6 +8652,111 @@ fn stage_reason_for_facts(
     }
 }
 
+/// 修復提示與阻塞回報只使用主 agent 處置後仍須修復的 finding。
+pub fn repair_findings<'a>(
+    facts: &'a ClaimFacts,
+    item: &'a Evidence,
+) -> impl Iterator<Item = crate::evidence::Finding> + 'a {
+    let findings = match &item.verdict {
+        EvidenceVerdict::Fail { findings } => findings.as_slice(),
+        _ => &[],
+    };
+    findings_with_override(facts, &item.id, findings)
+        .filter(|(finding, value)| {
+            *value.unwrap_or(&finding.disposition) == FindingDisposition::Repair
+        })
+        .map(|(finding, _)| crate::evidence::Finding {
+            id: finding.id.clone(),
+            disposition: FindingDisposition::Repair,
+        })
+}
+
+/// 只有目前失敗且仍待修復的 finding 才能成為阻塞。收取與下一步共用同一項檢查。
+pub fn builder_blocker_is_applicable(
+    facts: &ClaimFacts,
+    job: &Job,
+    blocker: &crate::job::BuilderBlockerRecord,
+) -> bool {
+    blocker_matches_repair(facts, job, blocker, &evaluate_criteria_for_progress(facts))
+}
+
+fn blocker_matches_repair(
+    facts: &ClaimFacts,
+    job: &Job,
+    blocker: &crate::job::BuilderBlockerRecord,
+    evaluations: &[AcceptanceCriterionEvaluation],
+) -> bool {
+    let Some(stage) = facts.plan.as_ref().and_then(builder_stage) else {
+        return false;
+    };
+    if job.claim != facts.claim.id || job.persona != Persona::Builder || job.stage != stage.id
+        || job.stage_contract_digest != stage.contract_digest()
+        || !evaluations.iter().any(|evaluation| matches!(
+            &evaluation.verdict, CriterionVerdict::Failed { evidence, .. } if evidence == &blocker.evidence
+        )) {
+        return false;
+    }
+    let Some(item) = facts
+        .evidence
+        .iter()
+        .find(|item| item.id == blocker.evidence && item.claim == job.claim && item.accepted)
+    else {
+        return false;
+    };
+    let same_input = match &item.subject {
+        EvidenceSubject::Candidate(id) => job.input.candidate_input.as_ref() == Some(id),
+        EvidenceSubject::ShipCandidate(id) => job.input.ship_candidate_input.as_ref() == Some(id),
+        _ => false,
+    };
+    same_input && repair_findings(facts, item).any(|finding| finding.id == blocker.finding)
+}
+
+fn builder_blocker_question<'a>(
+    facts: &'a ClaimFacts,
+    reconciled: &Reconciled,
+    evaluations: &[AcceptanceCriterionEvaluation],
+) -> Option<(&'a StageId, Question)> {
+    let stage = builder_stage(facts.plan.as_ref()?)?;
+    let job = facts
+        .jobs
+        .iter()
+        .filter(|job| job.stage == stage.id && job.claim == facts.claim.id)
+        .max_by_key(|job| job.r#ref.attempt)?;
+    if !job.current || !matches!(job.state, JobState::Terminal { collected: true }) {
+        return None;
+    }
+    let result = reconciled
+        .applied_results
+        .iter()
+        .rev()
+        .find(|r| r.binding.job == job.r#ref)?;
+    let blocker = result.outcome.builder_blocker()?;
+    if !blocker_matches_repair(facts, job, &blocker, evaluations)
+        || !facts.decisions.iter().any(|d| {
+            matches!(
+                &d.kind, DecisionKind::CandidateNotRetained { job: id, .. } if id == &job.r#ref
+            )
+        })
+        || facts.decisions.iter().any(|d| {
+            d.claim.as_ref() == Some(&facts.claim.id)
+                && d.seq > result.result_seq
+                && matches!(&d.kind,
+                    DecisionKind::FindingDispositionOverride {evidence, finding, ..}
+                        if evidence == &blocker.evidence && finding == &blocker.finding
+                )
+        })
+    {
+        return None;
+    }
+    Some((
+        &job.stage,
+        Question::BuilderBlocker {
+            job: job.r#ref.clone(),
+            blocker,
+        },
+    ))
+}
+
 /// owner R61（issue #38）：gate 偶發失敗後，builder 判斷不需修改時改派 gate 重跑，不再派 builder。
 /// 三項全部成立才重跑：
 /// 1. 失敗的 evidence 由 Gate 產生；
@@ -8653,6 +8802,7 @@ fn gate_rerun_after_unchanged_builder(
         .max_by_key(|result| result.result_seq)
         .is_some_and(|result| {
             matches!(result.outcome, JobOutcome::Completed { .. })
+                && result.outcome.builder_blocker().is_none()
                 && matches!(
                     crate::agent::harvest_acceptance(latest, result),
                     crate::job::ResultAcceptance::Applied

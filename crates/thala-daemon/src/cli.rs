@@ -37,6 +37,8 @@ use thala_store::facts::{
 };
 
 mod repo;
+#[cfg(target_os = "linux")]
+mod submit_template;
 mod sync_target;
 
 const WORKFLOW_FIXTURES: [(&str, &str); 8] = [
@@ -147,6 +149,10 @@ enum Commands {
     Submit {
         #[arg(long, value_name = "PATH", help = "SubmitRecord JSON 檔案")]
         file: Option<PathBuf>,
+        #[arg(long, requires = "file", conflicts_with_all = ["smoke", "revise_spec", "revise_authorization"], help = "使用已登記 repo 的授權範本展開簡式送件")]
+        from_template: bool,
+        #[arg(long, requires = "file", conflicts_with_all = ["text", "smoke", "revise_spec", "revise_authorization"], help = "只輸出完整 SubmitRecord JSON，不寫入資料庫")]
+        dry_run: bool,
         #[arg(long, value_name = "CLAIM", help = "修訂指定 claim 的 spec")]
         revise_spec: Option<String>,
         #[arg(long, value_name = "CLAIM", help = "修訂指定 claim 的授權")]
@@ -502,9 +508,9 @@ fn handle_command(
     command: Commands,
     environment: &BTreeMap<String, String>,
 ) -> Result<String, CliError> {
-    // 送件在設定目錄共享鎖內重讀，持有至 SQLite 提交。從不反向取得 repo 鎖。
+    // 正式送件在設定目錄共享鎖內重讀，持有至 SQLite 提交。預覽不取鎖，也不開資料庫。
     #[cfg(target_os = "linux")]
-    let (_guard, current) = if matches!(command, Commands::Submit { .. })
+    let (_guard, current) = if matches!(command, Commands::Submit { dry_run: false, .. })
         && crate::gates::supports_sync(config)
         && !config_path.as_os_str().is_empty()
     {
@@ -523,6 +529,8 @@ fn handle_command(
         Commands::SyncTarget(args) => sync_target::run(config, config_path, &args),
         Commands::Submit {
             file,
+            from_template,
+            dry_run,
             revise_spec,
             revise_authorization,
             smoke,
@@ -533,6 +541,8 @@ fn handle_command(
         } => submit(
             config,
             file,
+            from_template.then_some(config_path),
+            dry_run,
             revise_spec,
             revise_authorization,
             smoke,
@@ -894,6 +904,8 @@ pub(crate) fn smoke_submit_record(
 fn submit(
     config: &DaemonConfig,
     file: Option<PathBuf>,
+    template_config: Option<&Path>,
+    dry_run: bool,
     revise_spec_claim: Option<String>,
     revise_authorization_claim: Option<String>,
     smoke: bool,
@@ -920,9 +932,28 @@ fn submit(
         (None, None) => {}
     }
     let input = read_json_file(&file)?;
-    let record: SubmitRecord =
-        serde_json::from_value(input).map_err(|_| CliError::Input("SubmitRecord 格式錯誤"))?;
+    let generated = template_config.is_some() && input.get("claim").is_none();
+    let (record, template): (SubmitRecord, Option<PathBuf>) = match template_config {
+        #[cfg(target_os = "linux")]
+        Some(path) => {
+            let (record, source) = submit_template::expand(config, path, input)?;
+            (record, Some(source))
+        }
+        #[cfg(not(target_os = "linux"))]
+        Some(_) => return Err(CliError::Rejected("授權範本只支援 Linux 同 UID 直接部署")),
+        None => (
+            serde_json::from_value(input).map_err(|_| CliError::Input("SubmitRecord 格式錯誤"))?,
+            None,
+        ),
+    };
     if !config.accepts_target(&record.repo, &record.target_branch) {
+        if let Some(path) = &template {
+            return Err(CliError::ConfigRejected(format!(
+                "套用 {} 後，repo {} 的 target_branch 與登記不符",
+                path.display(),
+                record.repo
+            )));
+        }
         if !config.repos.is_empty() {
             return Err(CliError::Input("claim 的 repo 或目標分支未登記"));
         }
@@ -934,8 +965,34 @@ fn submit(
     }
     validate_submit_record(&record)?;
     let workflow = built_in_workflow(&record.workflow)?;
+    if template.is_some() || dry_run {
+        if record.authorization.version == 0 {
+            return Err(CliError::Input("authorization.version 必須從 1 開始"));
+        }
+        for id in workflow
+            .bindings
+            .iter()
+            .flat_map(|binding| &binding.satisfies)
+        {
+            if !record
+                .spec
+                .acceptance_criteria
+                .iter()
+                .any(|ac| ac.id == *id)
+            {
+                return Err(CliError::ConfigRejected(format!(
+                    "workflow 需要驗收標準 {id}"
+                )));
+            }
+        }
+    }
+    if dry_run {
+        let mut value = serde_json::json!(record);
+        value["authorization"]["same_uid_opt_in"] = record.authorization.same_uid_opt_in.into();
+        return json_output(&value);
+    }
     let connection = open_checked_state(config)?;
-    if smoke {
+    let submitted = if smoke {
         thala_store::write::submit_smoke_claim(&connection, &record, &workflow)
     } else {
         // §4.13 同步清單 6：placement 與登記清單在同一提交交易內套用 validate_submit_m5。無凍結、無 lane、
@@ -949,8 +1006,41 @@ fn submit(
             &registry,
             unix_now(),
         )
+    };
+    if let Err(error) = submitted {
+        // 重送可能先撞上同一份 spec。等交易失敗再查 claim，也涵蓋並行送出與已結案的情形。
+        if generated
+            && matches!(&error, StoreError::Sqlite(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation))
+            && claim_repo(&connection, &record.claim)?.is_some()
+        {
+            return Err(CliError::ConfigRejected(format!(
+                "claim {} 已存在，內容相同，若要重做請在送件檔寫明 `claim`",
+                record.claim
+            )));
+        }
+        return Err(map_submit_write_error(error));
     }
-    .map_err(map_submit_write_error)?;
+    if let Some(path) = template {
+        let auth = &record.authorization;
+        let models = auth
+            .allowed_agent_models
+            .iter()
+            .map(|m| format!("{}/{}", m.harness, m.model))
+            .collect::<Vec<_>>()
+            .join("、");
+        if text {
+            return Ok(format!(
+                "已提交 claim：{}\n範本檔：{}\n目標分支：{}\n允許的模型：{}\nsame_uid_opt_in：{}\nbudget：{}",
+                record.claim, path.display(), record.target_branch, models, auth.same_uid_opt_in,
+                record.budget.limit.0
+            ));
+        }
+        return json_output(&serde_json::json!({
+            "claim":record.claim, "訊息":"已提交", "template_file":path.display().to_string(),
+            "target_branch":record.target_branch, "allowed_agent_models":models,
+            "same_uid_opt_in":auth.same_uid_opt_in, "budget":record.budget.limit,
+        }));
+    }
     if text {
         Ok(format!("已提交 claim：{}", record.claim))
     } else {

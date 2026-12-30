@@ -235,6 +235,166 @@ fn set_evidence_seq(facts: &mut ClaimFacts, seqs: &[(&EvidenceId, u64)]) {
     }
 }
 
+fn blocker_case(kind: &str) -> (ClaimFacts, EvidenceId, JobRef) {
+    let mut facts = ClaimFactsBuilder::new("builder-blocker")
+        .accepted_candidate("tree-blocker", "T0")
+        .build();
+    add_claim_budget(&mut facts);
+    let candidate = facts.candidates[0].id.clone();
+    let review = facts
+        .evidence
+        .iter_mut()
+        .find(|item| matches!(item.producer, EvidenceProducer::Reviewer { .. }))
+        .unwrap();
+    review.verdict = EvidenceVerdict::Fail {
+        findings: vec![Finding {
+            id: "待裁決".into(),
+            disposition: FindingDisposition::Repair,
+        }],
+    };
+    let evidence = review.id.clone();
+    let seq = facts.observed_seq.0 + 1_000;
+    let job = add_builder_attempt(
+        &mut facts,
+        2,
+        Some(candidate),
+        None,
+        seq,
+        JobOutcome::Completed {
+            payload: serde_json::json!({"blocker": {
+                "kind":kind, "evidence":evidence, "finding":"待裁決", "reason":"需要主 agent 指定處置"
+            }}),
+        },
+    );
+    (facts, evidence, job)
+}
+
+#[test]
+fn m7_builder_blocker_asks_for_disposition_without_spending_a_retry() {
+    use thala_domain::decision::{decision_for_answer, AnswerRecord};
+    for kind in ["spec_conflict", "not_fixable_by_file_changes"] {
+        let (mut facts, evidence, job) = blocker_case(kind);
+        let step = continue_step(assert_both_paths(&facts, &DeterministicFallback));
+        let [NextAction::AskMainAgent(question)] = step.actions() else {
+            panic!("應只詢問主 agent：{:?}", step.actions());
+        };
+        let wire = serde_json::to_value(question).unwrap();
+        assert_eq!(wire["builder_blocker"]["job"], serde_json::json!(job));
+        assert_eq!(wire["builder_blocker"]["blocker"]["kind"], kind);
+        let label = thala_domain::projection::next_step_view(&step)
+            .actions
+            .join(" ");
+        for text in [evidence.as_ref(), "待裁決", "需要主 agent 指定處置"] {
+            assert!(label.contains(text), "{label}");
+        }
+        assert!(!step
+            .trace
+            .reconciled
+            .retry_counts
+            .contains_key(&StageId::from(BUILD)));
+        let answer = |disposition| {
+            decision_for_answer(question, &AnswerRecord::Disposition { disposition }, &facts)
+                .unwrap()
+        };
+        let dismiss = FindingDisposition::Dismissed {
+            reason: NonEmptyString::new("不需修改").unwrap(),
+        };
+        let dismissed = answer(dismiss.clone());
+        assert_eq!(
+            dismissed,
+            DecisionKind::FindingDispositionOverride {
+                evidence: evidence.clone(),
+                finding: "待裁決".into(),
+                disposition: dismiss,
+            }
+        );
+        let repair = answer(FindingDisposition::Repair);
+        let mut confirmed = facts.clone();
+        confirmed.decisions.push(Decision {
+            id: DecisionId::from("confirm-dismissal"),
+            claim: Some(facts.claim.id.clone()),
+            kind: dismissed,
+            seq: Seq(facts.observed_seq.0 + 2_000),
+        });
+        let step = continue_step(assert_both_paths(&confirmed, &DeterministicFallback));
+        assert!(
+            matches!(step.actions(), [NextAction::ReadyJob(job)] if job.stage == StageId::from("review"))
+        );
+        facts.decisions.push(Decision {
+            id: DecisionId::from("allow-repair"),
+            claim: Some(facts.claim.id.clone()),
+            kind: repair,
+            seq: Seq(facts.observed_seq.0 + 2_000),
+        });
+        let step = continue_step(assert_both_paths(&facts, &DeterministicFallback));
+        assert_eq!(ready_stages(&step), [StageId::from(BUILD)]);
+        assert!(!step
+            .trace
+            .reconciled
+            .retry_counts
+            .contains_key(&StageId::from(BUILD)));
+    }
+}
+
+#[test]
+fn m7_builder_blocker_does_not_accept_a_gate_failure_as_pass() {
+    let (mut facts, candidate, failed) = unit_gate_fixture("gate-blocker");
+    let EvidenceVerdict::Fail { findings } = flaky_gate_failure() else {
+        unreachable!()
+    };
+    let finding = &findings[0].id;
+    let seq = facts.observed_seq.0 + 1_000;
+    add_builder_attempt(
+        &mut facts,
+        2,
+        Some(candidate),
+        None,
+        seq,
+        JobOutcome::Completed {
+            payload: serde_json::json!({"blocker":{
+                "kind":"spec_conflict","evidence":failed,"finding":finding,"reason":"超出範圍"
+            }}),
+        },
+    );
+    let step = continue_step(assert_both_paths(&facts, &DeterministicFallback));
+    assert!(matches!(
+        step.actions(),
+        [NextAction::AskMainAgent(Question::BuilderBlocker { .. })]
+    ));
+    // 主 agent 不要求修復仍須重跑同一 gate，不能由 reviewer 取代機器驗收。
+    facts.decisions.push(Decision {
+        id: DecisionId::from("keep-gate"),
+        claim: Some(facts.claim.id.clone()),
+        seq: Seq(seq + 1),
+        kind: DecisionKind::FindingDispositionOverride {
+            evidence: failed,
+            finding: finding.clone(),
+            disposition: FindingDisposition::Dismissed {
+                reason: NonEmptyString::new("重新量測").unwrap(),
+            },
+        },
+    });
+    let step = continue_step(assert_both_paths(&facts, &DeterministicFallback));
+    assert_eq!(ready_stages(&step), [StageId::from(UNIT_GATE)]);
+}
+
+#[test]
+fn m7_builder_blocker_requires_a_current_accepted_result() {
+    let (mut facts, _, _) = blocker_case("spec_conflict");
+    let result = facts.pending_results.last_mut().unwrap();
+    result.binding.resolved_agent_model.model = "wrong-model".into();
+    let step = continue_step(derive_next_step(
+        &facts,
+        &facts_git_for_test(&facts),
+        &DeterministicFallback,
+    ));
+    assert!(!step
+        .actions()
+        .iter()
+        .any(|a| matches!(a, NextAction::AskMainAgent(Question::BuilderBlocker { .. }))));
+    assert_eq!(step.trace.reconciled.retry_counts[&StageId::from(BUILD)], 1);
+}
+
 #[test]
 fn m5_exit_b01_unit_gate_fail_then_unchanged_builder_reruns_unit_gate() {
     let (mut facts, candidate, failed) = unit_gate_fixture("claim-r61-unit");

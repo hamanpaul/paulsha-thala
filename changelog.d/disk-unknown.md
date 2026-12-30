@@ -1,0 +1,1 @@
+- `thala-ctl` 任一路徑無法量測時，對執行中的服務開啟 `HostDiskLow`，回報第一條失敗路徑並以 `FAILED`（退出碼 4）結束。兩種 `doctor` 都依序列出各路徑可用量，量不到時顯示 `avail=unknown`。

@@ -6,19 +6,14 @@ thala_ctl_doctor() {
   if (($# > 0)); then
     thala_ctl_usage "doctor 不接受參數"
   fi
-  thala_ctl_disk_guard_check
-  local doctor_out="" status=0 df_out="" path free lines=""
+  local doctor_out="" status=0 df_out="" lines=""
+  thala_ctl_disk_guard_check lines
   doctor_out="$(thala_ctl_exec_mapped doctor)" || status=$?
   if (( status != 0 )); then
     printf '%s\n' "$doctor_out"
     exit "$status"
   fi
   df_out="$(docker system df 2>&1)" || thala_ctl_failed "docker system df 失敗"
-  while IFS= read -r path; do
-    [[ -n "$path" ]] || continue
-    free="$(thala_disk_free_bytes "$path")"
-    lines+=$'\n'"path=${path} avail=${free}"
-  done < <(thala_ctl_disk_paths)
   printf 'OK doctor\n%s\n%s%s\n' "$doctor_out" "$df_out" "$lines"
 }
 
@@ -58,19 +53,14 @@ thala_ctl_direct_doctor() {
     return 0
   fi
   (($# == 0)) || thala_ctl_usage "doctor 不接受參數"
-  thala_ctl_disk_guard_check
-  local doctor_out="" status=0 unit_out path free lines=""
+  local doctor_out="" status=0 unit_out lines=""
+  thala_ctl_disk_guard_check lines
   doctor_out="$(thala_ctl_exec_mapped doctor)" || status=$?
   if (( status != 0 )); then
     printf '%s\n' "$doctor_out"
     exit "$status"
   fi
   unit_out="$(thala_ctl_direct_systemctl show "$THALA_DIRECT_UNIT" --property=ActiveState,SubState,NRestarts,MemoryCurrent,TasksCurrent 2>&1)" || thala_ctl_failed "systemctl show 失敗"
-  while IFS= read -r path; do
-    [[ -n "$path" ]] || continue
-    free="$(thala_disk_free_bytes "$path")"
-    lines+=$'\n'"path=${path} avail=${free}"
-  done < <(thala_ctl_disk_paths)
   printf 'OK doctor\n%s\n%s%s\n' "$doctor_out" "$unit_out" "$lines"
 }
 

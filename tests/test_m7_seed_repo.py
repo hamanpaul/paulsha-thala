@@ -72,7 +72,7 @@ class SeedRepo(unittest.TestCase):
         old_head = self.head(self.alpha)
         self.assertEqual(old_head, self.head(alpha))
         self.assertNotEqual(old_head, self.head(beta))
-        self.register()
+        self.register(repo_id="", forge=None)
         for bad in [(), ("--repo", "missing"), ("--repo", "TEAM/BETA")]:
             self.seed(beta, *bad, status=3)
         self.assertFalse(self.beta.exists())
@@ -91,7 +91,7 @@ class SeedRepo(unittest.TestCase):
             with self.subTest(other=other):
                 self.register(other=other)
                 self.seed(src, "--repo", "team/beta", status=3)
-        for invalid in ["alpha", "ALPHA", "alpha/child", "../escape", "a/b/c"]:
+        for invalid in ["alpha", "ALPHA", "alpha/child", "../escape", "a/b/c", "b/.git", "name."]:
             with self.subTest(repo=invalid):
                 self.register(second=invalid)
                 self.seed(src, "--repo", "alpha", status=3)
@@ -100,6 +100,21 @@ class SeedRepo(unittest.TestCase):
         self.assertFalse(self.alpha.exists())
         self.assertFalse(self.beta.exists())
         self.assertFalse((self.root / "escape").exists())
+
+    def test_invalid_target_and_shared_git_objects_are_refused(self):
+        src = self.source("old")
+        self.register()
+        config = json.loads(self.config.read_text())
+        config["repos"][1]["target_branch"] = "  "
+        self.config.write_text(json.dumps(config))
+        self.seed(src, "--repo", "team/beta", status=3)
+        self.assertFalse(self.beta.exists())
+
+        self.register()
+        self.command("git", "clone", "-q", "--shared", src, self.alpha)
+        self.assertTrue((self.alpha / ".git/objects/info/alternates").is_file())
+        self.seed(src, "--repo", "alpha", "--if-same", status=3)
+        self.assertEqual(self.head(self.alpha), self.head(src))
 
     def test_direct_boot_and_disk_guard_include_both_checkouts(self):
         paths = {key: str(self.root / key) for key in

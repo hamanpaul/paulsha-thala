@@ -14,7 +14,10 @@ def repo_dirs(config, direct):
     # 舊的 repo_id 可省略，沿用原目錄。清單模式先核對全部登記，再選擇要種入的 repo。
     listed = "repos" in config
     entries = config.get("repos", [config])
-    if not isinstance(entries, list) or not entries or (listed and {"repo_dir", "repo_id", "forge"} & config.keys()):
+    if not isinstance(entries, list) or not entries:
+        raise SystemExit(7)
+    if listed and (config.get("repo_id", "") != "" or config.get("repo_dir", "") != ""
+                   or config.get("forge") is not None):
         raise SystemExit(7)
     result = {}
     for entry in entries:
@@ -29,8 +32,10 @@ def repo_dirs(config, direct):
         if any(path.is_symlink() for path in (*reversed(dest.parents), dest)):
             raise SystemExit(7)
         if listed:
+            branch = entry.get("target_branch")
             if (not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?", name)
-                    or any(part in (".", "..") for part in name.split("/"))
+                    or any(part == ".git" or part.endswith(".") for part in name.lower().split("/"))
+                    or (branch is not None and (not isinstance(branch, str) or not branch.strip()))
                     or entry.keys() - {"repo_id", "repo_dir", "target_branch", "forge"}
                     or dest == dest.parent or raw.startswith("//")):
                 raise SystemExit(7)

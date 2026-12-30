@@ -1,0 +1,323 @@
+//! 以真正的 daemon、Core 和 CLI 操作同一個暫存設定檔。只有 harness 使用替身。
+use super::sync::{awaiting_approval, wait_for_claim};
+use super::*;
+use common::daemon::DaemonProcess;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use thala_daemon::config::load_runtime_config;
+use thala_git::cli::GitCli;
+
+fn cli(path: &Path, args: &[&str]) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_thala"));
+    cmd.arg("--config")
+        .arg(path)
+        .args(args)
+        .env_clear()
+        .env("HOME", path.parent().unwrap())
+        .env("LANG", "C.UTF-8");
+    common::add_git_to_command_path(&mut cmd);
+    cmd.output().unwrap()
+}
+
+fn list(path: &Path) -> String {
+    let out = cli(path, &["repo", "list"]);
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn wait(daemon: &mut DaemonProcess, mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !ready() {
+        assert!(
+            daemon.try_wait().unwrap().is_none() && Instant::now() < deadline,
+            "{}",
+            common::daemon::stderr_text(daemon)
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn start(alpha: &TestRuntime, config: &DaemonConfig) -> (DaemonProcess, PathBuf) {
+    let (mut daemon, path) = common::daemon::spawn_with_config_path(alpha, config, &[]).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    wait(&mut daemon, || list(&path).contains("可派工=是"));
+    (daemon, path)
+}
+
+fn add(path: &Path, beta: &TestRuntime) -> Output {
+    cli(
+        path,
+        &[
+            "repo",
+            "add",
+            "--repo",
+            BETA,
+            "--target-branch",
+            "main",
+            beta.repo_dir.to_str().unwrap(),
+        ],
+    )
+}
+
+fn finish(
+    daemon: &mut DaemonProcess,
+    alpha: &TestRuntime,
+    config: &DaemonConfig,
+    db: &Connection,
+    id: &ClaimId,
+) {
+    wait_for_claim(daemon, db, id, awaiting_approval);
+    approve(alpha, config, id, approval(db, id).unwrap());
+    let done = wait_for_claim(daemon, db, id, |v| v.closed);
+    let Some(Closure::Done(record)) = done.claim.closure else {
+        panic!("未完成 {id}")
+    };
+    let scoped = config.for_repo(done.claim.repo.as_ref()).unwrap();
+    let git = GitCli::open(&scoped.repo_dir).unwrap();
+    assert_eq!(
+        git.resolve_ref("refs/heads/main").unwrap().unwrap(),
+        record.merge_commit
+    );
+    let builds = done
+        .jobs
+        .iter()
+        .filter(|j| j.stage.as_ref() == "build")
+        .collect::<Vec<_>>();
+    assert_eq!(builds.len(), 1);
+    assert!(matches!(
+        builds[0].state,
+        JobState::Terminal { collected: true }
+    ));
+    assert_eq!(
+        done.ledger
+            .iter()
+            .filter(|e| e.reservation == builds[0].reservation && e.kind == LedgerKind::Settle)
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn add_while_alpha_is_running_collects_once_merges_and_dispatches_beta() {
+    let alpha = TestRuntime::new().unwrap();
+    let beta = TestRuntime::new().unwrap();
+    let seed = prepare_source(&beta, BETA);
+    let (mut config, mut scenario) = setup(&alpha);
+    // clone 不複製來源的 .git/config，測試又刻意隔絕全域 Git 設定。
+    let (name, email) = &config.job_git_identity;
+    scenario["git_actions_by_harness"]["codex"][1] = serde_json::json!([
+        "-c",
+        format!("user.name={name}"),
+        "-c",
+        format!("user.email={email}"),
+        "commit",
+        "-qm",
+        "build"
+    ]);
+    let release = alpha.root.path().join("release");
+    scenario["wait_for_release_file"] = serde_json::json!(release);
+    scenario["wait_timeout_ms"] = serde_json::json!(90_000);
+    common::cli::configure_fake_discovery(&alpha, &mut config, &scenario).unwrap();
+    let (db, a, _) = submit_alpha(&alpha, &config, &scenario);
+    let (mut daemon, path) = start(&alpha, &config);
+    let core = Path::new(&config.paths.state_dir).join("core-runtime.json");
+    let before = fs::read(&core).unwrap();
+    let original = fs::read(&path).unwrap();
+    let old_backup = path
+        .parent()
+        .unwrap()
+        .join("daemon.json.before-repos-previous");
+    fs::write(&old_backup, b"previous").unwrap();
+    wait(&mut daemon, || {
+        facts::load_jobs(&db, &a)
+            .unwrap()
+            .iter()
+            .any(|j| matches!(j.state, JobState::Launched(_)))
+    });
+    let running = facts::load_jobs(&db, &a).unwrap();
+    let out = add(&path, &beta);
+    assert!(out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("原 repo 的新 gate"));
+    wait(&mut daemon, || {
+        list(&path).contains("repo=team/beta target_branch=main 可派工=是")
+    });
+    assert_eq!(running, facts::load_jobs(&db, &a).unwrap());
+    let updated = load_runtime_config(&path).unwrap();
+    assert_eq!(updated.repos[0].repo_id, ALPHA);
+    assert_eq!(updated.repos[0].repo_dir, config.repo_dir);
+    assert_eq!(updated.repos[0].target_branch, None);
+    assert_eq!(updated.paths, config.paths);
+    assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+    assert_eq!(fs::read(&old_backup).unwrap(), b"previous");
+    let backup = fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .find(|f| {
+            f.file_name()
+                .to_string_lossy()
+                .starts_with("daemon.json.before-repos-")
+                && f.path() != old_backup
+        })
+        .unwrap();
+    assert_eq!(backup.metadata().unwrap().mode() & 0o777, 0o600);
+    assert_eq!(fs::read(backup.path()).unwrap(), original);
+    let managed = PathBuf::from(&updated.repos[1].repo_dir);
+    let damaged = managed.with_extension("offline");
+    fs::rename(&managed, &damaged).unwrap();
+    let states = list(&path);
+    assert!(
+        states.contains("repo=team/alpha target_branch=依 claim 可派工=是"),
+        "{states}"
+    );
+    assert!(
+        states.contains("repo=team/beta target_branch=main 可派工=否 狀態=checkout"),
+        "{states}"
+    );
+    fs::write(release, b"").unwrap();
+    finish(&mut daemon, &alpha, &updated, &db, &a);
+    fs::rename(damaged, managed).unwrap();
+    let b = submit_prepared(&db, &alpha, &updated, seed, BETA).claim;
+    finish(&mut daemon, &alpha, &updated, &db, &b);
+    assert_eq!(fs::read(core).unwrap(), before);
+    assert!(daemon.try_wait().unwrap().is_none());
+}
+
+fn rejected(output: Output, expected: &str) {
+    assert!(
+        !output.status.success() && String::from_utf8_lossy(&output.stderr).contains(expected),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn pending_global_change_refuses_before_seed_and_bad_target_can_be_retried() {
+    let alpha = TestRuntime::new().unwrap();
+    let beta = TestRuntime::new().unwrap();
+    let (mut config, _) = setup(&alpha);
+    let (mut daemon, path) = start(&alpha, &config);
+    let original = fs::read(&path).unwrap();
+    config.worktree_capacity += 1;
+    let pending = serde_json::to_vec(&config).unwrap();
+    fs::write(&path, &pending).unwrap();
+    rejected(add(&path, &beta), "請先重啟服務");
+    assert_eq!(fs::read(&path).unwrap(), pending);
+    let dest = alpha.root.path().join("git/team/beta");
+    assert!(!dest.parent().unwrap().exists());
+    fs::write(&path, &original).unwrap();
+    let args = [
+        "repo",
+        "add",
+        "--repo",
+        BETA,
+        "--target-branch",
+        "missing",
+        beta.repo_dir.to_str().unwrap(),
+    ];
+    rejected(cli(&path, &args), "目標分支");
+    assert!(!dest.exists());
+    assert_eq!(fs::read(&path).unwrap(), original);
+    let first = add(&path, &beta);
+    assert!(first.status.success(), "{first:?}");
+    wait(&mut daemon, || {
+        list(&path).matches("可派工=是").count() == 2
+    });
+    let registered = fs::read(&path).unwrap();
+    let inode = fs::metadata(&dest).unwrap().ino();
+    let again = add(&path, &beta);
+    assert!(again.status.success(), "{again:?}");
+    assert_eq!(fs::metadata(dest).unwrap().ino(), inode);
+    assert_eq!(fs::read(&path).unwrap(), registered);
+}
+
+#[test]
+fn first_new_alpha_gate_can_precede_every_beta_claim() {
+    let alpha = TestRuntime::new().unwrap();
+    let beta = TestRuntime::new().unwrap();
+    let (mut config, scenario) = setup(&alpha);
+    let (db, _, instance) = submit_alpha(&alpha, &config, &scenario);
+    tick(&alpha, &config, &instance);
+    let count = |sql| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    let scoped = "SELECT count(*) FROM gates WHERE gate_id GLOB '/*'";
+    assert_eq!(count(scoped), 0);
+    super::sync::advance_gate(&alpha, &config, false);
+    register_both(&mut config, &alpha, &beta);
+    let path = common::cli::write_config(&alpha, &config).unwrap();
+    assert_eq!(load_runtime_config(&path).unwrap().repos.len(), 2);
+    assert_eq!(count(scoped), 0, "換檔本身不能寫入 gate");
+    tick(&alpha, &config, &instance);
+    assert_eq!(
+        count("SELECT count(*) FROM claims WHERE repo='team/beta'"),
+        0
+    );
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM gates WHERE gate_id='/10/team/alpha/integration' AND revision=2"
+        ),
+        1
+    );
+    assert_eq!(count(scoped), 1, "舊版 gate 仍沿用原鍵");
+}
+
+#[test]
+fn config_lock_timeout_after_checkout_publish_is_recoverable_without_reseeding() {
+    let alpha = TestRuntime::new().unwrap();
+    let beta = TestRuntime::new().unwrap();
+    let (config, _) = setup(&alpha);
+    let (mut daemon, path) = start(&alpha, &config);
+    let original = fs::read(&path).unwrap();
+    let guard = fs::File::open(path.parent().unwrap()).unwrap();
+    guard.try_lock().unwrap();
+    let submit = common::cli::write_submit(&alpha, "late", true).unwrap();
+    std::thread::scope(|scope| {
+        let blocked = scope.spawn(|| cli(&path, &["submit", "--file", submit.to_str().unwrap()]));
+        rejected(add(&path, &beta), "等待設定目錄鎖逾時");
+        rejected(blocked.join().unwrap(), "等待設定目錄鎖逾時");
+    });
+    drop(guard);
+    assert_eq!(fs::read(&path).unwrap(), original);
+    // 模擬種入已完成、daemon.json 尚未被替換時程序中斷。
+    let dest = alpha.root.path().join("git/team/beta");
+    alpha
+        .git_fixture(&[
+            "clone",
+            "--no-local",
+            beta.repo_dir.to_str().unwrap(),
+            dest.to_str().unwrap(),
+        ])
+        .unwrap();
+    let inode = fs::metadata(&dest).unwrap().ino();
+    let retry = add(&path, &beta);
+    assert!(retry.status.success(), "{retry:?}");
+    wait(&mut daemon, || {
+        list(&path).matches("可派工=是").count() == 2
+    });
+    assert_eq!(fs::metadata(dest).unwrap().ino(), inode);
+}
+
+#[test]
+fn unnamed_single_repo_requires_unique_history_and_matching_checkout() {
+    let alpha = TestRuntime::new().unwrap();
+    let beta = TestRuntime::new().unwrap();
+    let (mut config, scenario) = setup(&alpha);
+    config.repo_id.clear();
+    {
+        let (_daemon, path) = start(&alpha, &config);
+        rejected(add(&path, &beta), "請先明定原 repo_id");
+    }
+    let (db, _, instance) = submit_alpha(&alpha, &config, &scenario);
+    tick(&alpha, &config, &instance);
+    let (mut daemon, path) = start(&alpha, &config);
+    let added = add(&path, &beta);
+    assert!(added.status.success(), "{added:?}");
+    wait(&mut daemon, || {
+        list(&path).matches("可派工=是").count() == 2
+    });
+    assert_eq!(load_runtime_config(&path).unwrap().repos[0].repo_id, ALPHA);
+    assert_eq!(
+        db.query_row("SELECT count(DISTINCT repo) FROM claims", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}

@@ -147,6 +147,15 @@ pub fn spawn_daemon_with_env(
     config: &thala_daemon::config::DaemonConfig,
     daemon_env: &[(&str, &str)],
 ) -> io::Result<DaemonProcess> {
+    spawn_with_config_path(runtime, config, daemon_env).map(|(daemon, _)| daemon)
+}
+
+/// 交回這次 daemon 與 Core 實際讀取的檔案，供線上更新登記的測試使用。
+pub fn spawn_with_config_path(
+    runtime: &TestRuntime,
+    config: &thala_daemon::config::DaemonConfig,
+    daemon_env: &[(&str, &str)],
+) -> io::Result<(DaemonProcess, PathBuf)> {
     // The database this daemon opens. It is not always the runtime's default one: a second daemon with its
     // own state_db must not open the first daemon's database.
     common::initialize_test_store(config)?;
@@ -177,9 +186,9 @@ pub fn spawn_daemon_with_env(
     }
     let child = spawn_with_stderr_log(&mut command, runtime)?;
     // The guard stops the Core of *this* daemon's state directory (a second daemon may use another one).
-    Ok(DaemonProcess::new(
-        child,
-        Path::new(&config.paths.state_dir),
+    Ok((
+        DaemonProcess::new(child, Path::new(&config.paths.state_dir)),
+        config_path,
     ))
 }
 

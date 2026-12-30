@@ -740,6 +740,7 @@ fn run_daemon() -> io::Result<()> {
     let mut core_restarts_exhausted = false;
     let mut next_core_restart_at = None;
     let mut owned_connection = Some(connection);
+    let mut repo_report_pending = false;
     loop {
         if shutdown_requested() {
             break;
@@ -755,7 +756,12 @@ fn run_daemon() -> io::Result<()> {
                 runtime.reload_repos(&config, &environment);
             }
             ready.repo_config = config.applied_repos();
-            thala_daemon::envelope_io::write_json_atomic(&ready_path, &ready)?;
+            repo_report_pending = true;
+        }
+        if repo_report_pending {
+            // 更新回報失敗仍須照常收取 job。CLI 會看到「待載入」，下輪重試。
+            repo_report_pending =
+                thala_daemon::envelope_io::write_json_atomic(&ready_path, &ready).is_err();
         }
         let mut runtime_doctor_entries = owned_connection
             .as_ref()

@@ -1278,6 +1278,20 @@ fn sql_io(error: rusqlite::Error) -> io::Error {
 pub(crate) fn safe_managed_worktree_path(root: &Path, requested: &str) -> io::Result<PathBuf> {
     fs::create_dir_all(root)?;
     let canonical_root = root.canonicalize()?;
+    let (lexical, _) = inspect_managed_path(&canonical_root, requested)?;
+    let canonical = canonicalize_allow_missing(&lexical)?;
+    if !path_is_within(&canonical, &canonical_root) || paths_equal(&canonical, &canonical_root) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "worktree path resolves outside its managed root",
+        ));
+    }
+    Ok(canonical)
+}
+
+// 唯有逐層確認沒有符號連結，且某一層確實不存在，才能略過已刪除的登記。
+// 任何實際操作仍須經過上面的 canonical 路徑檢查。
+fn inspect_managed_path(canonical_root: &Path, requested: &str) -> io::Result<(PathBuf, bool)> {
     let requested_path = PathBuf::from(requested.replace('\\', "/"));
     if requested_path
         .components()
@@ -1294,7 +1308,7 @@ pub(crate) fn safe_managed_worktree_path(root: &Path, requested: &str) -> io::Re
         canonical_root.join(requested_path)
     };
     let lexical = lexical_normalize(&candidate)?;
-    let relative = strip_worktree_root_prefix(&lexical, &canonical_root).ok_or_else(|| {
+    let relative = strip_worktree_root_prefix(&lexical, canonical_root).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::PermissionDenied,
             "worktree path is outside its managed root",
@@ -1312,7 +1326,7 @@ pub(crate) fn safe_managed_worktree_path(root: &Path, requested: &str) -> io::Re
         ));
     }
 
-    let mut current = canonical_root.clone();
+    let mut current = canonical_root.to_path_buf();
     for component in components {
         let Component::Normal(name) = component else {
             unreachable!("normal components were checked above")
@@ -1326,18 +1340,11 @@ pub(crate) fn safe_managed_worktree_path(root: &Path, requested: &str) -> io::Re
                 ));
             }
             Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((lexical, true)),
             Err(error) => return Err(error),
         }
     }
-    let canonical = canonicalize_allow_missing(&lexical)?;
-    if !path_is_within(&canonical, &canonical_root) || paths_equal(&canonical, &canonical_root) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "worktree path resolves outside its managed root",
-        ));
-    }
-    Ok(canonical)
+    Ok((lexical, false))
 }
 
 fn lexical_normalize(path: &Path) -> io::Result<PathBuf> {
@@ -1367,6 +1374,10 @@ pub(crate) struct WorktreeRoots<'a> {
 
 impl WorktreeRoots<'_> {
     pub fn registered(&self, intent: &WorktreeIntent) -> io::Result<PathBuf> {
+        safe_managed_worktree_path(self.root_for(intent), &intent.path)
+    }
+
+    fn root_for(&self, intent: &WorktreeIntent) -> &Path {
         if let Some(root) = self.legacy {
             let expected = root
                 .join(intent.claim.as_ref())
@@ -1376,10 +1387,10 @@ impl WorktreeRoots<'_> {
                 && valid_managed_identifier(intent.job.job.as_ref())
                 && paths_equal(Path::new(&intent.path.replace('\\', "/")), &expected)
             {
-                return safe_managed_worktree_path(root, &intent.path);
+                return root;
             }
         }
-        safe_managed_worktree_path(self.current, &intent.path)
+        self.current
     }
 }
 
@@ -1508,7 +1519,7 @@ fn reconcile_worktrees(
         current: &root,
         legacy: scope.map(|(_, root)| root),
     };
-    let records = load_worktree_records(connection, repo_id)?;
+    let (records, absent) = load_worktree_records(connection, repo_id, &roots)?;
     let mut registered = BTreeMap::new();
     let mut unsafe_registered_ancestors = BTreeSet::new();
     for record in &records {
@@ -1540,7 +1551,7 @@ fn reconcile_worktrees(
     for git_record in &git_worktrees {
         let raw_path = PathBuf::from(&git_record.path);
         let canonical = canonicalize_allow_missing(&raw_path)?;
-        if paths_equal(&canonical, &repo) {
+        if paths_equal(&canonical, &repo) || absent.contains(&canonical) {
             continue;
         }
         if let Some(record) = registered.get(&canonical) {
@@ -1602,6 +1613,7 @@ fn reconcile_worktrees(
     for path in managed_worktree_directories(&root)? {
         if paths_equal(&path, &repo)
             || registered.contains_key(&path)
+            || absent.contains(&path)
             || unsafe_registered_ancestors.contains(&path)
         {
             continue;
@@ -1620,8 +1632,12 @@ fn reconcile_worktrees(
         &mut doctor,
     );
 
-    mark_eligible_worktrees_deleted(connection, &roots, &records, now_unix, &mut doctor)?;
-    let removal_records = load_worktree_records(connection, repo_id)?;
+    let removal_records = if records.iter().any(|record| !record.is_deleted()) {
+        mark_eligible_worktrees_deleted(connection, &roots, &records, now_unix, &mut doctor)?;
+        load_worktree_records(connection, repo_id, &roots)?.0
+    } else {
+        records
+    };
 
     // Deleted is a durable removal request. A crash or earlier failure leaves the record in
     // place and the next daemon iteration retries the physical removal.
@@ -1725,15 +1741,7 @@ fn reconcile_worktrees(
             ));
         }
     }
-    let current_records = load_worktree_records(connection, repo_id)?;
-    cleanup_closed_claim_refs(
-        connection,
-        &git,
-        &roots,
-        &current_records,
-        &mut doctor,
-        repo_id,
-    )?;
+    cleanup_closed_claim_refs(connection, &git, &roots, &mut doctor, repo_id)?;
     Ok(doctor)
 }
 
@@ -1951,18 +1959,23 @@ fn mark_eligible_worktrees_deleted(
 fn load_worktree_records(
     connection: &Connection,
     repo_id: Option<&str>,
-) -> io::Result<Vec<WorktreeRecord>> {
+    roots: &WorktreeRoots,
+) -> io::Result<(Vec<WorktreeRecord>, BTreeSet<PathBuf>)> {
     let intents = {
         let mut statement = connection
             .prepare(
-                "SELECT worktree_id, job_id, attempt, claim_id, path, branch, temp_ref
+                "SELECT worktree_id, job_id, attempt, claim_id, path, branch, temp_ref,
+                        deleted_seq IS NOT NULL AND EXISTS (
+                            SELECT 1 FROM worktree_events e WHERE e.worktree_id = worktrees.worktree_id
+                              AND e.seq = worktrees.deleted_seq AND e.kind = 'deleted'
+                        )
                  FROM worktrees WHERE (?1 IS NULL OR claim_id IN (SELECT claim_id FROM claims WHERE repo = ?1))
                  ORDER BY created_seq, worktree_id",
             )
             .map_err(sql_io)?;
         let rows = statement
             .query_map([repo_id], |row| {
-                Ok(WorktreeIntent {
+                let intent = WorktreeIntent {
                     id: thala_domain::ids::WorktreeId(row.get(0)?),
                     job: thala_domain::job::JobRef {
                         job: thala_domain::ids::JobId::from(row.get::<_, String>(1)?),
@@ -1974,22 +1987,38 @@ fn load_worktree_records(
                         .get::<_, Option<String>>(5)?
                         .map(thala_domain::ids::BranchName::from),
                     temp_ref: row.get(6)?,
-                })
+                };
+                Ok((intent, row.get::<_, bool>(7)?))
             })
             .map_err(sql_io)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(sql_io)?
     };
-    intents
-        .iter()
-        .map(|intent| {
-            load_worktree_record(connection, intent)?.ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "registered worktree disappeared",
-                )
-            })
-        })
-        .collect()
+    // 舊目錄來自設定，先確認實際位置。不能確認時交回 registered 完整檢查。
+    let legacy = roots.legacy.and_then(|path| path.canonicalize().ok());
+    let canonical = WorktreeRoots {
+        current: roots.current,
+        legacy: legacy.as_deref(),
+    };
+    let mut records = Vec::new();
+    let mut absent = BTreeSet::new();
+    for (intent, deleted) in intents {
+        if deleted {
+            if let Ok((path, true)) =
+                inspect_managed_path(canonical.root_for(&intent), &intent.path)
+            {
+                // Git 可能仍有這筆登記，不可誤判成孤兒。下次盤點仍會重新看實際路徑。
+                absent.insert(path);
+                continue;
+            }
+        }
+        records.push(load_worktree_record(connection, &intent)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "registered worktree disappeared",
+            )
+        })?);
+    }
+    Ok((records, absent))
 }
 
 /// An unsafe registered worktree may be nested below a directory that the orphan scanner would
@@ -2215,33 +2244,85 @@ fn valid_managed_identifier(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
 }
 
+// 每個 repo 各列舉一次分支與 ship ref。只認完整的第一段，避免把相似 ID
+// 或沒有下層路徑的 ref 當成某張 claim 的清理對象。
+fn refs_by_claim(
+    git: &GitCli,
+    prefix: &str,
+) -> io::Result<BTreeMap<String, BTreeMap<String, CommitId>>> {
+    let mut grouped = BTreeMap::new();
+    for (name, commit) in git.for_each_ref(prefix).map_err(git_io)? {
+        if let Some((claim, _)) = name.strip_prefix(prefix).and_then(|s| s.split_once('/')) {
+            grouped
+                .entry(claim.to_owned())
+                .or_insert_with(BTreeMap::new)
+                .insert(name, commit);
+        }
+    }
+    Ok(grouped)
+}
+
 fn cleanup_closed_claim_refs(
     connection: &Connection,
     git: &GitCli,
     roots: &WorktreeRoots,
-    records: &[WorktreeRecord],
     doctor: &mut Vec<DoctorEntry>,
     repo_id: Option<&str>,
 ) -> io::Result<()> {
-    let claims = {
+    let mut claims = {
         let mut statement = connection
-            .prepare("SELECT claim_id FROM claims WHERE closure_kind IS NOT NULL AND (?1 IS NULL OR repo = ?1) ORDER BY claim_id")
+            // Git 上的 ref 可能先於回收紀錄消失。未回收與升級前未登記的 ship 都要對帳。
+            .prepare(
+                "SELECT claim_id, claim_id IN (
+                     SELECT claim_id FROM ship_refs WHERE recycled_seq IS NULL
+                     UNION ALL
+                     SELECT s.claim_id FROM ship_candidates s WHERE NOT EXISTS (
+                         SELECT 1 FROM ship_refs r WHERE r.ship_candidate_id = s.ship_candidate_id
+                     )
+                 ) FROM claims WHERE closure_kind IS NOT NULL AND (?1 IS NULL OR repo = ?1)
+                 ORDER BY claim_id",
+            )
             .map_err(sql_io)?;
         let rows = statement
-            .query_map([repo_id], |row| row.get::<_, String>(0))
+            .query_map([repo_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+            })
             .map_err(sql_io)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(sql_io)?
     };
-    for claim in claims {
-        if !valid_managed_identifier(&claim) {
-            doctor.push(worktree_doctor(
-                DoctorKind::WorktreeKept,
-                Some(thala_domain::ids::ClaimId::from(claim.clone())),
-                None,
-                "unsafe claim identifier; Git references were not inspected or deleted".into(),
-            ));
-            continue;
+    claims.retain(|(claim, _)| {
+        if valid_managed_identifier(claim) {
+            return true;
         }
+        doctor.push(worktree_doctor(
+            DoctorKind::WorktreeKept,
+            Some(thala_domain::ids::ClaimId::from(claim.clone())),
+            None,
+            "unsafe claim identifier; Git references were not inspected or deleted".into(),
+        ));
+        false
+    });
+    if claims.is_empty() {
+        return Ok(());
+    }
+    let mut branches = refs_by_claim(git, "refs/heads/thala/")?;
+    let mut temporary = refs_by_claim(git, "refs/thala/ship/")?;
+    claims.retain(|(id, pending)| {
+        *pending || branches.contains_key(id) || temporary.contains_key(id)
+    });
+    if claims.is_empty() {
+        return Ok(());
+    }
+    // 只有確實有 ref 要處理時才重新確認 worktree 是否全數移除。
+    let (records, _) = load_worktree_records(connection, repo_id, roots)?;
+    let registered = if claims.iter().any(|(_, pending)| *pending) {
+        thala_store::facts::load_ship_refs(connection, false).map_err(store_io)?
+    } else {
+        Vec::new()
+    };
+    for (claim, pending) in claims {
+        let local = branches.remove(&claim).unwrap_or_default();
+        let live = temporary.remove(&claim).unwrap_or_default();
         if records
             .iter()
             .filter(|record| record.intent.claim.as_ref() == claim)
@@ -2260,8 +2341,7 @@ fn cleanup_closed_claim_refs(
         {
             continue;
         }
-        let branch_prefix = format!("refs/heads/thala/{claim}/");
-        for (reference, _) in git.for_each_ref(&branch_prefix).map_err(git_io)? {
+        for reference in local.keys() {
             doctor.push(worktree_doctor(
                 DoctorKind::LocalBranchResidual,
                 Some(thala_domain::ids::ClaimId::from(claim.clone())),
@@ -2269,16 +2349,12 @@ fn cleanup_closed_claim_refs(
                 format!("{reference}: Core GitOperation DeleteBranch pending"),
             ));
         }
-        let temporary_prefix = format!("refs/thala/ship/{claim}/");
-        let live = git
-            .for_each_ref(&temporary_prefix)
-            .map_err(git_io)?
-            .into_iter()
-            .collect::<BTreeMap<_, _>>();
-        let registered = thala_store::facts::load_ship_refs(connection, false).map_err(store_io)?;
         let claim_id = thala_domain::ids::ClaimId::from(claim.clone());
-        let ships =
-            thala_store::facts::load_ship_candidates(connection, &claim_id).map_err(store_io)?;
+        let ships = if pending {
+            thala_store::facts::load_ship_candidates(connection, &claim_id).map_err(store_io)?
+        } else {
+            Vec::new()
+        };
         let mut references = live
             .keys()
             .map(|reference| (reference.clone(), None))
@@ -2298,7 +2374,7 @@ fn cleanup_closed_claim_refs(
             {
                 continue;
             }
-            let reference = format!("{temporary_prefix}{}", ship.id);
+            let reference = format!("refs/thala/ship/{claim}/{}", ship.id);
             references.insert(
                 reference.clone(),
                 Some((

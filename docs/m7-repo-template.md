@@ -120,7 +120,19 @@ cat "$reviewed"
 "$ctl" exec submit --file "$reviewed"
 ```
 
-## 4. 欄位與限制
+## 4. 直接套用目前的範本送件
+
+已經熟悉這份範本時，可省略預覽，直接給簡式檔。第 3 節與本節擇一執行。直接送件會讀取送出當下的範本。
+
+```bash
+"$ctl" exec submit --from-template --file "$work/request.json" --text
+```
+
+成功時除了 claim ID，還會逐行列出範本檔、目標分支、實際允許的 harness／模型、`same_uid_opt_in` 和 budget 上限。省略 `--text` 可讀取含相同資訊的 JSON。若重送相同內容，即使原 claim 已取消或結案，也會拒絕並提示如何指定新 ID。
+
+正式送件取得設定目錄共享鎖後重讀登記，在同一把鎖內展開並寫入 SQLite。若等待逾時，先確認線上登記操作已結束再重試。預覽不取鎖，若其後取消登記，送出預覽檔時也會遭拒。
+
+## 5. 欄位與限制
 
 - 省略 `claim` 時，以 `claim-` 加上原始送件 JSON 內容摘要的前 16 個字元作為識別。摘要包含 repo，不含範本，改範本後重送同一份簡式檔仍會得到原 ID。若要另開一張 claim，在送件檔最外層明寫新 `claim`。
 - 僅在新送件明寫 `--from-template` 時讀取範本。舊單 repo 部署須有明確的 `repo_id`。未登記、缺檔、格式或權限錯誤、檔內 repo 不符時會拒絕該次送件。一般完整送件、安裝 smoke 和修訂流程照舊。

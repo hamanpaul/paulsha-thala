@@ -860,6 +860,39 @@ fn non_quota_failures_stay_excluded_while_the_other_model_is_exhausted() {
 }
 
 #[test]
+fn quota_recovery_does_not_wait_for_a_full_api_provider() {
+    use thala_domain::measurement::ProviderClassKind;
+    use thala_domain::resource::ConcurrencyLimitRecord;
+    use thala_domain::trial::ProviderKind;
+
+    let scn = Scn::Build;
+    let (recovered, _) = scn.models();
+    let mut c = case(
+        scn,
+        true,
+        &[recovered.clone(), pi_model()],
+        &[(recovered.clone(), 80)],
+        Some(FailureClass::WeeklyQuotaExhausted),
+    );
+    allow_pi(&mut c.facts);
+    let provider = ProviderKind::OpenAi;
+    let resources = &mut c.facts.resources;
+    resources
+        .provider_of_model
+        .insert(pi_model(), ProviderClassKind::Classified(provider));
+    resources.concurrency_limits = Some(ConcurrencyLimitRecord {
+        global: 4,
+        default_per_subscription: 2,
+        per_subscription: BTreeMap::new(),
+        per_provider: BTreeMap::from([(provider, 1)]),
+    });
+    resources.running_jobs_per_provider.insert(provider, 1);
+    let (_, job) = ready_and_kept(&mut c, &recovered, "api-full", "API provider 滿格");
+    c.facts.resources.running_jobs_per_provider.clear();
+    assert_kept(&c.facts, &job);
+}
+
+#[test]
 fn quota_recovery_preserves_an_authorized_api_alternative() {
     check_reassign(
         Scn::Build,

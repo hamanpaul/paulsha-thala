@@ -1,6 +1,8 @@
 //! 單 repo 已派工後，沿用 SQLite 改成兩個 checkout，重啟 Core 後各自完成合併。
 #![cfg(all(feature = "test-support", target_os = "linux"))]
 mod common;
+#[path = "m7_repo_upgrade/sync.rs"]
+mod sync;
 
 use std::fs;
 use std::path::Path;
@@ -142,6 +144,74 @@ fn tick(deploy: &TestRuntime, config: &DaemonConfig, instance: &str) {
     );
 }
 
+fn setup(alpha: &TestRuntime) -> (DaemonConfig, serde_json::Value) {
+    let mut config = common::daemon_config(alpha).unwrap();
+    config.core_uid = None;
+    config.persona_uids.clear();
+    config.repo_id = ALPHA.into();
+    config.worktree_capacity = 8;
+    config.retention_secs = 0;
+    fs::remove_dir(Path::new(&config.paths.worktree_root).join("job-test")).unwrap();
+    let scenario = serde_json::json!({
+        "status":"success", "harness_from_executable": true, "paid_call": false,
+        "login_status": "Logged in", "claude_login_status": "{\"loggedIn\":true}",
+        "claude_assistant_identity": true,
+        "codex_quota_output": "available", "claude_quota_output": "available",
+        "codex_rollout_models": ["gpt-6-luna"], "codex_thread_id": "m7-upgrade",
+        "model_by_harness": {"codex": "gpt-6-luna", "claude": "claude-haiku-5-5"},
+        "payload_by_harness": {"codex": {}, "claude": {"findings": []}},
+        "write_file_by_harness": {"codex":"output.txt"},
+        "write_content_by_harness": {"codex":"built\n"},
+        "git_actions_by_harness":{"codex":[["add", "output.txt"], ["commit", "-qm", "build"]]}
+    });
+    common::cli::configure_fake_discovery(alpha, &mut config, &scenario).unwrap();
+    (config, scenario)
+}
+
+fn register_both(config: &mut DaemonConfig, alpha: &TestRuntime, beta: &TestRuntime) {
+    config.repo_id.clear();
+    config.repo_dir.clear();
+    config.repos = [(BETA, beta), (ALPHA, alpha)]
+        .into_iter()
+        .map(|(repo, checkout)| RepoRegistrationRecord {
+            repo_id: repo.into(),
+            repo_dir: checkout.repo_dir.to_str().unwrap().into(),
+            target_branch: Some("main".into()),
+            forge: None,
+        })
+        .collect();
+    config.validate().unwrap();
+}
+
+fn approval(db: &Connection, id: &ClaimId) -> Option<usize> {
+    facts::load_derived_view(db, id)
+        .unwrap()?
+        .questions
+        .iter()
+        .position(|q| matches!(q, Question::FinalApproval(_)))
+}
+
+fn approve(deploy: &TestRuntime, config: &DaemonConfig, id: &ClaimId, index: usize) {
+    let answer = deploy.root.path().join("approve.json");
+    fs::write(&answer, b"\"approve\"").unwrap();
+
+    let output = common::cli::run(
+        deploy,
+        config,
+        &[
+            "decide",
+            "--claim",
+            id.as_ref(),
+            "--question",
+            &index.to_string(),
+            "--answer",
+            answer.to_str().unwrap(),
+        ],
+    )
+    .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
 // 在兩個隊首都等待核准時，讓較晚提交的 beta 先完成，確認 alpha 的分支與合併佇列不受影響。
 fn complete(
     deploy: &TestRuntime,
@@ -151,32 +221,6 @@ fn complete(
     beta: &ClaimId,
 ) {
     let mut daemon = common::daemon::spawn_daemon(deploy, config).unwrap();
-    let answer = deploy.root.path().join("approve.json");
-    fs::write(&answer, b"\"approve\"").unwrap();
-    let approve = |id: &ClaimId, index: usize| {
-        let output = common::cli::run(
-            deploy,
-            config,
-            &[
-                "decide",
-                "--claim",
-                id.as_ref(),
-                "--question",
-                &index.to_string(),
-                "--answer",
-                answer.to_str().unwrap(),
-            ],
-        )
-        .unwrap();
-        assert!(output.status.success(), "{output:?}");
-    };
-    let question = |id: &ClaimId| {
-        facts::load_derived_view(db, id)
-            .unwrap()?
-            .questions
-            .iter()
-            .position(|q| matches!(q, Question::FinalApproval(_)))
-    };
     let original = common::worktree::checkout(deploy);
     let deadline = Instant::now() + Duration::from_secs(60);
     let (mut approved_beta, mut approved_alpha) = (false, false);
@@ -187,7 +231,7 @@ fn complete(
             common::daemon::stderr_text(&daemon)
         );
         // 先讀已發布的問題，再讀入列狀態，避免剛好跨過同一輪入列時讀到舊隊首。
-        let approvals = (question(alpha), question(beta));
+        let approvals = (approval(db, alpha), approval(db, beta));
         let a = facts::load_claim_facts(db, alpha).unwrap();
         let b = facts::load_claim_facts(db, beta).unwrap();
         for state in [&a, &b] {
@@ -208,13 +252,18 @@ fn complete(
         if !approved_beta {
             if let (Some(_), Some(index)) = approvals {
                 assert!(a.merge_queue.is_head && b.merge_queue.is_head);
-                approve(beta, index);
+                approve(deploy, config, beta, index);
                 approved_beta = true;
             }
         } else if !approved_alpha && b.claim.closure.is_some() {
             assert_eq!(common::worktree::checkout(deploy), original);
             assert!(a.merge_queue.is_head && b.merge_queue.position.is_none());
-            approve(alpha, approvals.0.expect("alpha 仍應等待核准"));
+            approve(
+                deploy,
+                config,
+                alpha,
+                approvals.0.expect("alpha 仍應等待核准"),
+            );
             approved_alpha = true;
         }
         assert!(
@@ -229,33 +278,18 @@ fn complete(
     assert!(approved_alpha && approved_beta);
 }
 
-#[test]
-fn single_repo_upgrades_and_resumes_both_claims_on_the_same_store() {
-    let alpha = TestRuntime::new().unwrap();
-    let beta = TestRuntime::new().unwrap();
-    let mut config = common::daemon_config(&alpha).unwrap();
-    config.core_uid = None;
-    config.persona_uids.clear();
-    config.repo_id = ALPHA.into();
-    config.worktree_capacity = 8;
-    config.retention_secs = 0;
-    fs::remove_dir(Path::new(&config.paths.worktree_root).join("job-test")).unwrap();
-    let scenario = serde_json::json!({
-        "status":"success", "harness_from_executable": true, "paid_call": false,
-        "login_status": "Logged in", "claude_login_status": "{\"loggedIn\":true}",
-        "claude_assistant_identity": true,
-        "codex_quota_output": "available", "claude_quota_output": "available",
-        "codex_rollout_models": ["gpt-6-luna"], "codex_thread_id": "m7-upgrade",
-        "model_by_harness": {"codex": "gpt-6-luna", "claude": "claude-haiku-5-5"},
-        "payload_by_harness": {"codex": {}, "claude": {"findings": []}},
-        "write_file_by_harness": {"codex":"output.txt"},
-        "write_content_by_harness": {"codex":"built\n"},
-        "git_actions_by_harness":{"codex":[["add", "output.txt"], ["commit", "-qm", "build"]]}
-    });
-    common::cli::configure_fake_discovery(&alpha, &mut config, &scenario).unwrap();
-    let discovery = common::discovery::run_fake_discovery(&alpha, &scenario, 1).unwrap();
-    let db = common::launch::open_test_store(&alpha).unwrap();
-    let submitted = submit(&db, &alpha, &config, &alpha, ALPHA);
+fn submit_alpha(
+    alpha: &TestRuntime,
+    config: &DaemonConfig,
+    scenario: &serde_json::Value,
+) -> (
+    thala_store::connection::StoreConnectionReceipt,
+    ClaimId,
+    String,
+) {
+    let discovery = common::discovery::run_fake_discovery(alpha, scenario, 1).unwrap();
+    let db = common::launch::open_test_store(alpha).unwrap();
+    let submitted = submit(&db, alpha, config, alpha, ALPHA);
     let a = submitted.claim;
     let available = submitted.authorization.allowed_agent_models;
     write::persist_discovery_batch(
@@ -272,6 +306,15 @@ fn single_repo_upgrades_and_resumes_both_claims_on_the_same_store() {
         write::record_runtime_instance(&db, RuntimeInstanceSource::Injected, "ri-wp7-test", now())
             .unwrap()
             .runtime_instance_id;
+    (db, a, instance)
+}
+
+#[test]
+fn single_repo_upgrades_and_resumes_both_claims_on_the_same_store() {
+    let alpha = TestRuntime::new().unwrap();
+    let beta = TestRuntime::new().unwrap();
+    let (mut config, scenario) = setup(&alpha);
+    let (db, a, instance) = submit_alpha(&alpha, &config, &scenario);
     tick(&alpha, &config, &instance);
     let old = facts::load_claim_facts(&db, &a).unwrap();
     assert_eq!(old.gates.len(), 2);
@@ -280,18 +323,7 @@ fn single_repo_upgrades_and_resumes_both_claims_on_the_same_store() {
     assert_eq!(old.resources.subscription_reservations.len(), 1);
     drop(db);
 
-    config.repo_id.clear();
-    config.repo_dir.clear();
-    config.repos = [(BETA, &beta), (ALPHA, &alpha)]
-        .into_iter()
-        .map(|(repo, checkout)| RepoRegistrationRecord {
-            repo_id: repo.into(),
-            repo_dir: checkout.repo_dir.to_str().unwrap().into(),
-            target_branch: Some("main".into()),
-            forge: None,
-        })
-        .collect();
-    config.validate().unwrap();
+    register_both(&mut config, &alpha, &beta);
     let db = common::launch::open_test_store(&alpha).unwrap();
     let b = submit(&db, &alpha, &config, &beta, BETA).claim;
     tick(&alpha, &config, &instance);

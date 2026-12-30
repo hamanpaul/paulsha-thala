@@ -274,7 +274,7 @@ fn validate_git_component(path: &Path, directory: bool, core: (u32, u32)) -> io:
     Ok(())
 }
 
-fn ensure_shared_objects(git_dir: &Path, core: (u32, u32)) -> io::Result<()> {
+pub(crate) fn ensure_shared_objects(git_dir: &Path, core: (u32, u32)) -> io::Result<()> {
     let objects = git_dir.join("objects");
     match fs::symlink_metadata(&objects) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {

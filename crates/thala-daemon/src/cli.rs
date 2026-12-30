@@ -36,6 +36,8 @@ use thala_store::facts::{
     load_intervention_follow_ups, load_intervention_retractions, visit_interventions, witness_check,
 };
 
+mod sync_target;
+
 const WORKFLOW_FIXTURES: [(&str, &str); 8] = [
     (
         include_str!("../../thala-domain/tests/fixtures/workflow/classify_children.json"),
@@ -136,6 +138,8 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    #[command(about = "直接部署的受管 repo 只按上游同名分支快轉")]
+    SyncTarget(sync_target::SyncTargetArgs),
     #[command(about = "提交 claim 或修訂 spec／授權")]
     Submit {
         #[arg(long, value_name = "PATH", help = "SubmitRecord JSON 檔案")]
@@ -403,6 +407,7 @@ pub(crate) fn run_with_output(
         && !matches!(
             cli.command,
             Commands::Submit { .. }
+                | Commands::SyncTarget(_)
                 | Commands::M4(
                     M4Command::Admin(_)
                         | M4Command::Drain(_)
@@ -493,6 +498,7 @@ fn handle_command(
     environment: &BTreeMap<String, String>,
 ) -> Result<String, CliError> {
     match command {
+        Commands::SyncTarget(args) => sync_target::run(config, &args),
         Commands::Submit {
             file,
             revise_spec,

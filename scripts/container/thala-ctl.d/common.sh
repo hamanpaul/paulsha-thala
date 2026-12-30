@@ -221,6 +221,12 @@ thala_ctl_exec_user() {
     local program_root
     program_root="$(thala_ctl_config_value paths.program_root)" || { exec {ops_fd}<&-; return 4; }
     local -a direct_env=("THALA_CONFIG=$THALA_DIRECT_CONFIG" "THALA_RUN_DIR=$THALA_DIRECT_RUN_DIR" "PATH=$THALA_DIRECT_RUNTIMES/current/harness/bin:$THALA_DIRECT_RUNTIMES/current/node/bin:$THALA_DIRECT_RUNTIMES/current/rust/cargo/bin:$THALA_DIRECT_RUNTIMES/current/thala/bin:/usr/local/bin:/usr/bin:/bin" "LANG=C.UTF-8" "HOME=${HOME:-}" "USER=${USER:-}")
+    if [[ "${command_args[0]:-}" == sync-target ]]; then
+      local name
+      for name in SSH_AUTH_SOCK XDG_CONFIG_HOME GIT_CONFIG_GLOBAL; do
+        [[ ! -v "$name" ]] || direct_env+=("$name=${!name}")
+      done
+    fi
     [[ -z "${THALA_OP_ID:-}" ]] || direct_env+=("THALA_OP_ID=$THALA_OP_ID")
     if thala_ctl_ops_stdin_required "$@"; then direct_env+=("THALA_OPS_LOG="); fi
     if thala_ctl_ops_stdin_required "$@" || thala_ctl_caller_stdin_required "$@"; then

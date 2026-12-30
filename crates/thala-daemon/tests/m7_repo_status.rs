@@ -1,0 +1,177 @@
+#![cfg(feature = "test-support")]
+
+mod common;
+
+use std::fs;
+use std::path::Path;
+
+use common::monitor::Fixture;
+use serde_json::Value;
+use thala_daemon::config::{DaemonConfig, RepoConfig};
+use thala_domain::projection::{DoctorEntry, DoctorKind};
+
+fn two_repos() -> (Fixture, DaemonConfig) {
+    let fixture = Fixture::new();
+    let mut config = common::cli::config(&fixture.runtime).unwrap();
+    let beta = fixture.runtime.root.path().join("beta");
+    fs::create_dir(&beta).unwrap();
+    fixture
+        .runtime
+        .git_at(&beta, &["init", "--quiet", "--initial-branch=main"])
+        .unwrap();
+    config.repos = vec![
+        RepoConfig {
+            repo_id: "repo".into(),
+            repo_dir: std::mem::take(&mut config.repo_dir),
+            target_branch: None,
+            forge: None,
+        },
+        RepoConfig {
+            repo_id: "team/beta".into(),
+            repo_dir: beta.to_string_lossy().into_owned(),
+            target_branch: None,
+            forge: None,
+        },
+    ];
+    config.validate().unwrap();
+    // 兩份舊版投影都沒有 repo，查詢必須能從原有 claim 補回。
+    let (claim, view) = fixture.seed_claim_with("monitor-beta", |facts| {
+        facts.claim.repo = "team/beta".into();
+    });
+    assert!(view.repo.is_none() && fixture.view.repo.is_none());
+    fs::write(
+        Path::new(&config.paths.state_dir).join("daemon-doctor.json"),
+        serde_json::to_vec(&[DoctorEntry {
+            kind: DoctorKind::WorktreeKept,
+            claim: Some(claim),
+            job: None,
+            detail: "保留測試 worktree".into(),
+        }])
+        .unwrap(),
+    )
+    .unwrap();
+    (fixture, config)
+}
+
+fn run(fixture: &Fixture, config: &DaemonConfig, args: &[&str]) -> String {
+    let output = common::cli::run(&fixture.runtime, config, args).unwrap();
+    assert!(
+        output.status.success(),
+        "{args:?}：{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn json(fixture: &Fixture, config: &DaemonConfig, args: &[&str]) -> Value {
+    serde_json::from_str(&run(fixture, config, args)).unwrap()
+}
+
+#[test]
+fn monitor_and_snapshot_keep_repo_identity_for_old_projections() {
+    let (fixture, config) = two_repos();
+    let connection = fixture.open_database();
+    let seq = || {
+        connection
+            .query_row(
+                "SELECT next FROM sequence WHERE name = 'facts'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    let before = seq();
+    for live in [false, true] {
+        let _server = live.then(|| fixture.start_server());
+        let status = json(&fixture, &config, &["status"]);
+        assert_eq!(status["degraded"], !live);
+        let queue = json(&fixture, &config, &["decision-queue"]);
+        let status_text = run(&fixture, &config, &["status", "--text"]);
+        let queue_text = run(&fixture, &config, &["decision-queue", "--text"]);
+        for (repo, id) in [("repo", "monitor-claim"), ("team/beta", "monitor-beta")] {
+            for rows in [&status["claims"], &queue] {
+                let row = rows
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|v| v["claim"] == id)
+                    .unwrap();
+                assert_eq!(row["repo"], repo);
+            }
+            for text in [&status_text, &queue_text] {
+                assert!(
+                    text.lines()
+                        .any(|line| line.contains(&format!("repo {repo}")) && line.contains(id)),
+                    "{text}"
+                );
+            }
+        }
+        assert!(queue_text.contains("ship-monitor"));
+        assert_eq!(
+            queue[0]["question"],
+            serde_json::to_value(&fixture.view.questions[0]).unwrap()
+        );
+        assert_eq!(
+            json(&fixture, &config, &["next-step", "--claim", "monitor-beta"])["repo"],
+            "team/beta"
+        );
+        assert_eq!(seq(), before);
+    }
+}
+
+#[test]
+fn doctor_keeps_healthy_checkout_and_labels_the_failed_one() {
+    let (fixture, mut config) = two_repos();
+    fixture
+        .runtime
+        .git_fixture(&["branch", "thala/orphan"])
+        .unwrap();
+    let healthy = json(&fixture, &config, &["doctor"]);
+    let repos = healthy["repos"].as_array().unwrap();
+    assert_eq!(repos.len(), 2);
+    assert_eq!(repos[0]["repo"], "repo");
+    assert_eq!(repos[0]["residual_local_branches"], 1);
+    assert_eq!(repos[1]["repo"], "team/beta");
+    assert_eq!(repos[1]["residual_local_branches"], 0);
+    assert!(repos.iter().all(|row| row["error"].is_null()));
+    assert!(healthy["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| { entry["claim"] == "monitor-beta" && entry["repo"] == "team/beta" }));
+
+    config.repos[1].repo_dir = fixture
+        .runtime
+        .root
+        .path()
+        .join("missing")
+        .to_string_lossy()
+        .into_owned();
+    config.repos.reverse();
+    let doctor = json(&fixture, &config, &["doctor", "--json"]);
+    assert_eq!(doctor["repos"][0]["repo"], "team/beta");
+    assert!(doctor["repos"][0]["error"].is_string());
+    assert_eq!(doctor["repos"][1], repos[0]);
+    assert_eq!(doctor["residual_local_branches"], 1);
+    let text = run(&fixture, &config, &["doctor", "--text"]);
+    assert!(
+        text.lines()
+            .any(|line| line.contains("repo team/beta") && line.contains("monitor-beta")),
+        "{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|line| line.contains("repo team/beta") && line.contains("error:")),
+        "{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|line| line.contains("repo repo") && line.contains("殘留本地分支")),
+        "{text}"
+    );
+    let strict = common::cli::run(&fixture.runtime, &config, &["doctor", "--strict"]).unwrap();
+    assert!(!strict.status.success());
+    assert!(String::from_utf8_lossy(&strict.stderr).contains("team/beta"));
+    assert!(run(&fixture, &config, &["status", "--text"]).contains("monitor-claim"));
+    assert!(run(&fixture, &config, &["decision-queue", "--text"]).contains("monitor-claim"));
+}

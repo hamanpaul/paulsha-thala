@@ -1,6 +1,9 @@
 //! 以真實 CLI 與暫存設定驗收授權範本。預覽刻意不建立資料庫。
 #![cfg(all(target_os = "linux", feature = "test-support"))]
 mod common;
+#[allow(dead_code)]
+#[path = "support/direct_ctl.rs"]
+mod direct_ctl;
 
 use common::TestRuntime;
 use serde_json::{json, Value};
@@ -288,4 +291,108 @@ fn strict_submission_revisions_and_workflow_bindings_cannot_fall_back_to_default
             "{invalid}"
         );
     }
+}
+
+#[test]
+fn guide_saves_pure_json_through_direct_ctl_without_writing_a_claim_or_ops_record() {
+    use std::os::unix::fs::symlink;
+    let ctl = direct_ctl::Fixture::new();
+    let root = ctl.tmp.path();
+    let mut site = Site::new();
+    let program = root.join("program");
+    site.config.paths.program_root = program.to_string_lossy().into_owned();
+    site.config.core_uid = None;
+    site.config.persona_uids.clear();
+    site.config.managed_release = true;
+    fs::remove_file(program.join("bin/thala")).unwrap();
+    symlink(env!("CARGO_BIN_EXE_thala"), program.join("bin/thala")).unwrap();
+    symlink(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts"),
+        root.join("scripts"),
+    )
+    .unwrap();
+    let config = root.join(".config/thala/example");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("daemon.json"),
+        serde_json::to_vec(&site.config).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        config.join("ctl.env"),
+        r#"THALA_DIRECT_CONFIG="$HOME/.config/thala/example/daemon.json""#,
+    )
+    .unwrap();
+    direct_ctl::executable(
+        &root.join("fakebin/systemctl"),
+        "#!/bin/sh\necho \"Environment=THALA_CONFIG=$THALA_DIRECT_CONFIG\"\n",
+    );
+    let guide = include_str!("../../../docs/m7-repo-template.md");
+    let blocks = |fence| {
+        guide
+            .split(fence)
+            .skip(1)
+            .map(|part| part.split_once("```").unwrap().0)
+    };
+    let work = root.join("thala-submit");
+    fs::create_dir(&work).unwrap();
+    for (name, json) in ["alpha.json", "request.json"]
+        .into_iter()
+        .zip(blocks("```json\n"))
+    {
+        fs::write(work.join(name), json).unwrap();
+    }
+    let command = ctl.command(&[]);
+    let output = Command::new("bash")
+        .env_clear()
+        .envs(command.get_envs().filter_map(|(k, v)| v.map(|s| (k, s))))
+        .current_dir(root)
+        .arg("-c")
+        .arg(blocks("```bash\n").take(3).collect::<String>())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let saved = fs::read_dir(&work)
+        .unwrap()
+        .flatten()
+        .find(|entry| entry.file_name().to_string_lossy().starts_with("reviewed."))
+        .unwrap();
+    let bytes = fs::read(saved.path()).unwrap();
+    assert_eq!(output.stdout, bytes);
+    let record: SubmitRecord = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(record.repo, "alpha");
+    assert!(record.authorization.same_uid_opt_in);
+    assert!(!Path::new(&site.config.paths.state_db).exists());
+    assert!(!root.join("audit/ops.jsonl").exists());
+}
+
+#[test]
+fn direct_ctl_only_skips_submit_audit_for_the_actual_preview_flag() {
+    let ctl = direct_ctl::Fixture::new();
+    let log = ctl.tmp.path().join("audit/ops.jsonl");
+    let run = |args: &[&str]| {
+        let output = ctl.run(args);
+        assert!(output.status.success(), "{output:?}");
+    };
+    run(&["exec", "submit", "--dry-run", "--file", "full.json"]);
+    run(&[
+        "exec",
+        "submit",
+        "--from-template",
+        "--dry-run",
+        "--file=request.json",
+    ]);
+    assert!(!log.exists());
+    run(&["exec", "submit", "--from-template", "--file=--dry-run"]);
+    run(&["exec", "submit", "--file", "full.json"]);
+    let text = fs::read_to_string(log).unwrap();
+    let rows: Vec<Value> = text
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 2);
+    assert!(rows
+        .iter()
+        .all(|row| row["command"] == "exec submit" && row["mutating"] == true));
+    assert_eq!(rows[0]["flag_names"], json!(["--from-template", "--file"]));
 }

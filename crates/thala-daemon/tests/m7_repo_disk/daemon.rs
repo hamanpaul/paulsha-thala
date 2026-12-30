@@ -115,3 +115,43 @@ fn m7_repo_disk_counts_same_ref_per_checkout_and_survives_one_missing() {
     assert_eq!(refs.ship_refs, 1);
     assert_eq!((refs.records[0].count, refs.records[0].residual), (1, 0));
 }
+
+#[test]
+fn m7_repo_disk_failed_stat_of_available_checkout_keeps_dispatch_paused() {
+    let root = tempfile::tempdir().unwrap();
+    let alpha = RepoFixture::init(false);
+    let beta = RepoFixture::init(false);
+    let config = config(root.path(), &alpha, &beta);
+    let db = thala_store::connection::open_in_memory().unwrap();
+    let disk = DiskWatermarkRecord {
+        warn_bytes: 100,
+        critical_bytes: 10,
+        critical_pauses_launch: true,
+    };
+    let mut state = DiskState::new();
+    for failed in [true, true, false] {
+        let (volumes, _, errors) = probe_volumes(&config, false, |path| {
+            if failed && path == beta.dir.path() {
+                Err(io::Error::other("statvfs 失敗"))
+            } else {
+                Ok((500, 400))
+            }
+        });
+        assert!(volumes.iter().all(|record| record.available_bytes == 400));
+        apply_probes(&mut state, &db, &disk, volumes, errors).unwrap();
+        let paused = thala_store::facts::load_open_dispatch_gates(&db)
+            .unwrap()
+            .iter()
+            .any(|gate| gate.reason == DispatchGateReason::DiskCritical);
+        assert_eq!(paused, failed);
+        let report = state.report.as_ref().unwrap();
+        assert_eq!(
+            report
+                .watermark_entries
+                .iter()
+                .any(|entry| entry.kind == DoctorKind::DiskCritical
+                    && entry.detail.contains("repo=team/beta")),
+            failed
+        );
+    }
+}

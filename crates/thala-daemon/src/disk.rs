@@ -118,13 +118,22 @@ fn time_limit_reason(root: &Path, max_duration: Duration) -> String {
 /// backups、releases）。Git 與 Skills 沒有 Thala 管理的清理區，`thala_bytes` 為 0。
 pub fn volume_targets(config: &DaemonConfig) -> Vec<(VolumeKind, PathBuf, Vec<PathBuf>)> {
     let paths = &config.paths;
-    vec![
-        (
-            VolumeKind::State,
-            PathBuf::from(&paths.state_dir),
-            vec![Path::new(&paths.state_dir).join("backups")],
-        ),
-        (VolumeKind::Git, PathBuf::from(&config.repo_dir), Vec::new()),
+    let mut targets = vec![(
+        VolumeKind::State,
+        PathBuf::from(&paths.state_dir),
+        vec![Path::new(&paths.state_dir).join("backups")],
+    )];
+    if config.repos.is_empty() {
+        targets.push((VolumeKind::Git, PathBuf::from(&config.repo_dir), Vec::new()));
+    } else {
+        // 不可用的 checkout 已由逐 repo 派工檢查擋下。空的舊 repo_dir 不得進入量測。
+        for repo in &config.repos {
+            if config.for_repo(&repo.repo_id).is_ok() {
+                targets.push((VolumeKind::Git, PathBuf::from(&repo.repo_dir), Vec::new()));
+            }
+        }
+    }
+    targets.extend([
         (
             VolumeKind::Claim,
             PathBuf::from(&paths.runtime_root),
@@ -146,7 +155,8 @@ pub fn volume_targets(config: &DaemonConfig) -> Vec<(VolumeKind, PathBuf, Vec<Pa
             PathBuf::from(&paths.skills_root),
             Vec::new(),
         ),
-    ]
+    ]);
+    targets
 }
 
 /// 單一路徑所在檔案系統的 `(總量, 可用量)`。
@@ -179,11 +189,41 @@ fn measure_volumes(
     config: &DaemonConfig,
     walk_areas: bool,
 ) -> (Vec<VolumeUsageRecord>, Vec<AreaBytes>) {
+    let (volumes, areas, _) = probe_volumes(config, walk_areas, statvfs_bytes);
+    (volumes, areas)
+}
+
+fn probe_volumes(
+    config: &DaemonConfig,
+    walk_areas: bool,
+    mut stat: impl FnMut(&Path) -> io::Result<(u64, u64)>,
+) -> (Vec<VolumeUsageRecord>, Vec<AreaBytes>, Vec<DoctorEntry>) {
     let mut volumes = Vec::new();
     let mut breakdown = Vec::new();
+    let mut failures = Vec::new();
     for (volume, target, areas) in volume_targets(config) {
-        let Ok((total_bytes, available_bytes)) = statvfs_bytes(&target) else {
-            continue;
+        let (total_bytes, available_bytes) = match stat(&target) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                // 取樣途中消失的 checkout 仍局部處理。可派工卻讀不到水位，不能當成已回復。
+                if volume == VolumeKind::Git {
+                    if let Some(repo) = config.repos.iter().find(|repo| {
+                        Path::new(&repo.repo_dir) == target
+                            && config.for_repo(&repo.repo_id).is_ok()
+                    }) {
+                        failures.push(DoctorEntry {
+                            kind: DoctorKind::DiskCritical,
+                            claim: None,
+                            job: None,
+                            detail: format!(
+                                "repo={} volume=git 無法量測可用空間：{error}",
+                                repo.repo_id
+                            ),
+                        });
+                    }
+                }
+                continue;
+            }
         };
         let thala_bytes = if walk_areas {
             let (thala_bytes, mut areas) = walk_area_bytes(volume, &areas);
@@ -199,7 +239,7 @@ fn measure_volumes(
             thala_bytes,
         });
     }
-    (volumes, breakdown)
+    (volumes, breakdown, failures)
 }
 
 /// 同一 volume 的各區共用一個走訪時間上限；任一區超過上限時總和為 `None`。
@@ -353,11 +393,24 @@ pub(crate) fn thala_ref_inventory(
     connection: &Connection,
     references: &[String],
 ) -> Result<RefInventory, thala_store::connection::StoreError> {
+    inventory_by_repo(
+        connection,
+        references.iter().map(|name| (None, name.as_str())),
+    )
+}
+
+fn inventory_by_repo<'a>(
+    connection: &Connection,
+    references: impl Iterator<Item = (Option<&'a str>, &'a str)>,
+) -> Result<RefInventory, thala_store::connection::StoreError> {
     let active_candidates = {
-        let mut statement =
-            connection.prepare("SELECT ref_name FROM candidate_refs WHERE recycled_by IS NULL")?;
-        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-        rows.collect::<Result<BTreeSet<_>, _>>()?
+        let mut statement = connection.prepare(
+            "SELECT r.ref_name, c.repo FROM candidate_refs r JOIN claims c ON r.claim_id = c.claim_id WHERE r.recycled_by IS NULL"
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        rows.collect::<Result<BTreeMap<_, _>, _>>()?
     };
     let earliest_expiry: Option<i64> = connection.query_row(
         "SELECT min(retain_until_unix) FROM candidate_refs WHERE recycled_by IS NULL",
@@ -372,12 +425,15 @@ pub(crate) fn thala_ref_inventory(
     let mut groups: BTreeMap<String, (u32, u32)> = BTreeMap::new();
     let mut entries = Vec::new();
     let mut ship_refs = 0_u32;
-    for reference in references {
+    for (repo_id, reference) in references {
         let Some(rest) = reference.strip_prefix(REF_PREFIX) else {
             continue;
         };
         let (prefix, residual) = if reference.starts_with(&format!("{CANDIDATE_PREFIX}/")) {
-            let residual = (!active_candidates.contains(reference)).then(|| {
+            let active = active_candidates
+                .get(reference)
+                .is_some_and(|owner| repo_id.map_or(true, |repo| owner == repo));
+            let residual = (!active).then(|| {
                 (
                     None,
                     "未登記於任何保留政策（未知或已記回收卻仍存在）".to_owned(),
@@ -391,7 +447,7 @@ pub(crate) fn thala_ref_inventory(
                 .cloned()
                 .or_else(|| ship_ref_claim(reference));
             let residual = match &claim {
-                Some(claim) => match claim_open(connection, claim)? {
+                Some(claim) => match claim_open(connection, claim, repo_id)? {
                     Some(true) => None,
                     Some(false) => Some((
                         Some(claim.clone()),
@@ -417,7 +473,10 @@ pub(crate) fn thala_ref_inventory(
                 kind: DoctorKind::ThalaRefResidual,
                 claim,
                 job: None,
-                detail: format!("{reference}：{reason}"),
+                detail: match repo_id {
+                    Some(id) => format!("repo={id} {reference}：{reason}"),
+                    None => format!("{reference}：{reason}"),
+                },
             });
         }
     }
@@ -459,11 +518,12 @@ fn ship_ref_claim(reference: &str) -> Option<ClaimId> {
 fn claim_open(
     connection: &Connection,
     claim: &ClaimId,
+    repo_id: Option<&str>,
 ) -> Result<Option<bool>, thala_store::connection::StoreError> {
     Ok(connection
         .query_row(
-            "SELECT closure_kind IS NULL FROM claims WHERE claim_id = ?1",
-            [claim.as_ref()],
+            "SELECT closure_kind IS NULL FROM claims WHERE claim_id = ?1 AND (?2 IS NULL OR repo = ?2)",
+            rusqlite::params![claim.as_ref(), repo_id],
             |row| row.get::<_, bool>(0),
         )
         .optional()?)
@@ -485,25 +545,50 @@ fn collect_sample(config: &DaemonConfig) -> SampleReport {
         WALK_MAX_INODES,
         WALK_MAX_DURATION,
     );
-    let refs = (|| {
-        let git =
-            thala_git::cli::GitCli::open(&config.repo_dir).map_err(|error| error.to_string())?;
-        let references = git
-            .for_each_ref(REF_PREFIX)
-            .map_err(|error| error.to_string())?
-            .into_iter()
-            .map(|(name, _)| name)
-            .collect::<Vec<_>>();
-        let connection = thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
-            .map_err(|error| error.to_string())?;
-        thala_ref_inventory(&connection, &references).map_err(|error| error.to_string())
-    })();
+    let refs = collect_refs(config);
     SampleReport {
         volumes,
         areas,
         worktree_bytes,
         refs,
     }
+}
+
+fn collect_refs(config: &DaemonConfig) -> Result<RefInventory, String> {
+    let read_refs = |dir: &str| -> Result<Vec<String>, String> {
+        let git = thala_git::cli::GitCli::open(dir).map_err(|error| error.to_string())?;
+        Ok(git
+            .for_each_ref(REF_PREFIX)
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect())
+    };
+    let connection = thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
+        .map_err(|error| error.to_string())?;
+    if config.repos.is_empty() {
+        return thala_ref_inventory(&connection, &read_refs(&config.repo_dir)?)
+            .map_err(|error| error.to_string());
+    }
+    let mut refs = Vec::new();
+    for repo in &config.repos {
+        let result = config
+            .for_repo(&repo.repo_id)
+            .map_err(|error| error.to_string())
+            .and_then(|scoped| read_refs(&scoped.repo_dir));
+        match result {
+            Ok(names) => refs.push((repo.repo_id.as_str(), names)),
+            Err(error) => eprintln!(
+                "{} repo={} 無法盤點 refs/thala：{error}",
+                unix_now(),
+                repo.repo_id
+            ),
+        }
+    }
+    let references = refs
+        .iter()
+        .flat_map(|(repo, names)| names.iter().map(move |name| (Some(*repo), name.as_str())));
+    inventory_by_repo(&connection, references).map_err(|error| error.to_string())
 }
 
 /// 最新的 doctor 磁碟資料（行程內；monitor 在 daemon 行程內讀取）。
@@ -585,8 +670,8 @@ pub fn tick(connection: &Connection, config: &DaemonConfig) -> io::Result<()> {
         }
         if due(state.last_watermark, WATERMARK_INTERVAL, now) {
             state.last_watermark = Some(now);
-            let volumes = sample_volumes(config, false);
-            if let Err(error) = apply_watermarks(state, connection, &config.disk, volumes) {
+            let (volumes, _, failures) = probe_volumes(config, false, statvfs_bytes);
+            if let Err(error) = apply_probes(state, connection, &config.disk, volumes, failures) {
                 eprintln!("{} warn disk watermark update failed: {error}", unix_now());
                 let _ = crate::storage_fault::daemon_result(Err::<(), _>(error), config);
             }
@@ -653,15 +738,26 @@ fn apply_sample(
     }
 }
 
-/// 套用一次水位判定：開關 gate、在整體水位改變時寫 `DiskAlert` 通知、更新行程內報告。`volumes` 是
-/// 只含 `statvfs` 的快速量測；Thala 各區大小沿用最近一次背景量測。
+#[cfg(test)]
 fn apply_watermarks(
     state: &mut DiskState,
     connection: &Connection,
     disk: &DiskWatermarkRecord,
-    mut volumes: Vec<VolumeUsageRecord>,
+    volumes: Vec<VolumeUsageRecord>,
 ) -> io::Result<()> {
-    if volumes.is_empty() {
+    apply_probes(state, connection, disk, volumes, Vec::new())
+}
+
+/// 套用一次水位判定：開關 gate、在整體水位改變時寫 `DiskAlert` 通知、更新行程內報告。`volumes` 是
+/// 只含 `statvfs` 的快速量測；Thala 各區大小沿用最近一次背景量測。
+fn apply_probes(
+    state: &mut DiskState,
+    connection: &Connection,
+    disk: &DiskWatermarkRecord,
+    mut volumes: Vec<VolumeUsageRecord>,
+    failures: Vec<DoctorEntry>,
+) -> io::Result<()> {
+    if volumes.is_empty() && failures.is_empty() {
         return Ok(());
     }
     let gate_open = thala_store::facts::load_open_dispatch_gates(connection)
@@ -676,11 +772,17 @@ fn apply_watermarks(
             .find(|previous| previous.volume == usage.volume)
             .and_then(|previous| previous.thala_bytes);
     }
-    let (entries, change) = evaluate_watermarks(&volumes, &report.areas, disk, gate_open);
+    let (mut entries, mut change) = evaluate_watermarks(&volumes, &report.areas, disk, gate_open);
+    let condition = if failures.is_empty() {
+        overall_condition(&volumes, disk)
+    } else {
+        entries.extend(failures);
+        change = (gate_open != disk.critical_pauses_launch).then_some(disk.critical_pauses_launch);
+        DiskWatermarkCondition::Critical
+    };
     if let Some(open) = change {
         crate::gates::set_gate(connection, "DiskCritical", open)?;
     }
-    let condition = overall_condition(&volumes, disk);
     report.volumes = volumes;
     report.critical = condition == DiskWatermarkCondition::Critical || change.unwrap_or(gate_open);
     report.watermark_entries = entries;

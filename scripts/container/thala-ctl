@@ -23,7 +23,7 @@ thala_ctl_load_env
 
 thala_ctl_main_help() {
   if thala_ctl_is_direct; then
-    printf '%s\n' 'OK thala-ctl <子命令>' '子命令：build preflight up down restart reload init-reset exec health logs sync-creds sync-skills seed-repo sync-target volume-key disk-guard doctor restore-backup upgrade-runtime rollback-runtime'
+    printf '%s\n' 'OK thala-ctl <子命令>' '子命令：build preflight up down restart reload init-reset exec health logs sync-creds sync-skills seed-repo sync-target repo volume-key disk-guard doctor restore-backup upgrade-runtime rollback-runtime'
     return
   fi
   cat <<'EOF'
@@ -47,7 +47,7 @@ main() {
   local cmd="${1:-help}"
   shift || true
   case "${THALA_DEPLOYMENT:-container}" in
-    container) case "$cmd" in sync-target|upgrade-runtime|rollback-runtime) thala_ctl_usage "$cmd 不適用於容器部署";; esac ;;
+    container) case "$cmd" in repo|sync-target|upgrade-runtime|rollback-runtime) thala_ctl_usage "$cmd 不適用於容器部署";; esac ;;
     direct)
       case "$cmd" in
         exec-root|replace|advance-target|m5|upgrade-image|rollback-image) thala_ctl_usage "$cmd 不適用於直接部署（同 UID）" ;;

@@ -127,7 +127,7 @@ pub fn run_core(
 const STOP_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 pub(crate) fn run_loop(
-    config: DaemonConfig,
+    mut config: DaemonConfig,
     runtime_instance_id: String,
     isolation: JobIsolation,
     connection: StoreConnectionReceipt,
@@ -156,6 +156,9 @@ pub(crate) fn run_loop(
     m5_shadow_worker_lifecycle(&config);
 
     loop {
+        if config.reload_repos() {
+            git = single_git(&config)?;
+        }
         #[cfg(target_os = "linux")]
         sampler_worker.supervise(&config);
         if stop_requested(&config.paths.state_dir) {
@@ -207,6 +210,7 @@ pub(crate) fn run_loop(
             slow_tick_streak,
         };
         write_json_atomic(&tick_path, &stats)?;
+        config.report_repos(crate::repo_reload::CORE_REPOS);
         if stop_requested(&config.paths.state_dir) {
             break;
         }
@@ -517,6 +521,9 @@ fn run_tick_with_timing<'a>(
         let Some((git, _access)) = checkouts.for_claim(claim) else {
             continue;
         };
+        if config.registration_changed() {
+            return Ok(());
+        }
         // The tip sync must precede every loader of this claim's facts (bootstrap_gates included),
         // so facts and launch read the tip as of this tick.
         if let Err(error) = sync_target_tip(connection, git, claim, now, target_tips) {

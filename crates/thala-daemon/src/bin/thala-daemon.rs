@@ -362,6 +362,7 @@ fn startup_uid_exclusivity_result(
 fn run_daemon() -> io::Result<()> {
     let config_path = config_path_from_args()?;
     let mut config = load_config(&config_path)?;
+    config.watch_repos(&config_path)?;
     config.run_dir = std::env::var_os("THALA_RUN_DIR");
     #[cfg(unix)]
     let root = thala_daemon::platform::unix::is_root();
@@ -378,7 +379,7 @@ fn run_daemon() -> io::Result<()> {
     );
     let environment = process_environment();
     let executables = resolve_harness_executables(&config.harness_tables, &environment)?;
-    let config = DaemonConfig {
+    let mut config = DaemonConfig {
         harness_executables: executables,
         ..config
     };
@@ -745,6 +746,12 @@ fn run_daemon() -> io::Result<()> {
         {
             break;
         }
+        if config.reload_repos() {
+            if let Some(runtime) = &judgment_runtime {
+                runtime.reload_repos(&config, &environment);
+            }
+        }
+        config.report_repos(thala_daemon::repo_reload::DAEMON_REPOS);
         let mut runtime_doctor_entries = owned_connection
             .as_ref()
             .map(|connection| thala_daemon::schedule::tick_runtime(connection, &config))

@@ -1225,6 +1225,8 @@ fn runtime_status_view(
 #[allow(dead_code)]
 struct DaemonReadyStatus {
     #[serde(default)]
+    repo_config: Option<crate::repo_reload::RepoConfigRecord>,
+    #[serde(default)]
     runtime_instance_id: Option<String>,
     #[serde(default)]
     monitor_wire: Option<u32>,
@@ -1258,7 +1260,9 @@ fn read_tick_stats(state_dir: &Path) -> Option<TickStatsView> {
         crate::envelope_io::MAX_ENVELOPE_BYTES,
     )
     .ok()?;
-    serde_json::from_slice(&bytes).ok()
+    serde_json::from_slice::<crate::repo_reload::RepoReportRecord<TickStatsView>>(&bytes)
+        .ok()
+        .map(|record| record.status)
 }
 
 fn augment_runtime_files(

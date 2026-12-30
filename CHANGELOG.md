@@ -16,6 +16,8 @@
 
 - Linux 同 UID 直接部署可用 `thala-ctl sync-target` 快轉指定 repo 的目標分支。同步期間其他 repo 可繼續派工與合併，物件完整性與權限檢查通過後才恢復該 repo。
 
+- Linux 同 UID 直接部署支援 `thala-ctl repo add` 與 `repo list`。daemon 和 Core 重讀登記，新增 repo 時既有 job 繼續執行。
+
 - Linux 同 UID 直接部署可為每個 repo 設置送件授權範本。`submit --from-template` 依 repo 補齊簡式送件，`--dry-run` 預覽完整 JSON，核對後可直接用原有的 `submit --file` 送出。
 
 - 直接部署的 `seed-repo --repo` 可指定已登記的 repo。各 repo 在獨立子目錄建立、盤點和移除 worktree。
@@ -26,6 +28,7 @@
 
 - 修正 provider 冷卻時的選模紀錄，將限流與 5 小時額度耗盡分開記錄，保留既有改選與到期恢復行為。
 - Git 查詢暫時失敗時，Core 保留已核准的 plan 及預留中的 gate，恢復後沿用原有 attempt。確認 gate 來源 commit 或目標分支不存在時仍會重新規劃。
+- 啟用選模策略時，因週額度不足而改派的模型，在額度恢復且沒有其他合格候選時可再次選用。已預留的 job 不會因其他模型隨後恢復而被取代。
 - 主 agent 拒絕最終核准時，Core 記錄理由、以 reject 結案並釋放 merge queue，下一張 claim 可接續處理。
 - 啟動 Core 的測試由子程序寫入假執行檔，TCP 探針測試在驗證連線被拒前明確停止監聽，避免平行測試的子程序繼承檔案描述元造成誤判。
 - 週期探測測試等前一輪完成後才記下成功時間，並保留 Codex 的版本錯誤，避免下一輪覆寫後漏判逾時。

@@ -1,6 +1,8 @@
 //! 單 repo 已派工後，沿用 SQLite 改成兩個 checkout，重啟 Core 後各自完成合併。
 #![cfg(all(feature = "test-support", target_os = "linux"))]
 mod common;
+#[path = "m7_repo_upgrade/online.rs"]
+mod online;
 #[path = "m7_repo_upgrade/sync.rs"]
 mod sync;
 
@@ -40,6 +42,11 @@ fn submit(
     checkout: &TestRuntime,
     repo: &str,
 ) -> SubmitRecord {
+    let seed = prepare_source(checkout, repo);
+    submit_prepared(db, deploy, config, seed, repo)
+}
+
+fn prepare_source(checkout: &TestRuntime, repo: &str) -> thala_domain::facts::ClaimFacts {
     let name = repo.rsplit('/').next().unwrap();
     let mut seed = ClaimFactsBuilder::new(&format!("claim-{name}")).build();
     let gates = checkout.repo_dir.join(".thala/gates");
@@ -72,6 +79,17 @@ fn submit(
     fs::write(checkout.repo_dir.join(format!("check_{name}.py")), check).unwrap();
     checkout.git_fixture(&["add", "."]).unwrap();
     checkout.git_fixture(&["commit", "-qm", name]).unwrap();
+    seed
+}
+
+fn submit_prepared(
+    db: &Connection,
+    deploy: &TestRuntime,
+    config: &DaemonConfig,
+    seed: thala_domain::facts::ClaimFacts,
+    repo: &str,
+) -> SubmitRecord {
+    let name = repo.rsplit('/').next().unwrap();
     let mut auth = seed.authorization;
     auth.same_uid_opt_in = true;
     auth.max_concurrent_jobs_global = 2;

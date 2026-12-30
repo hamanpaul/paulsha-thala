@@ -807,6 +807,103 @@ fn reassign_keeps_model_after_reservation() {
 }
 
 #[test]
+fn quota_recovery_reuses_the_only_available_model_and_keeps_its_reservation() {
+    for failure in [
+        FailureClass::WeeklyQuotaLow,
+        FailureClass::WeeklyQuotaExhausted,
+    ] {
+        let scn = Scn::Build;
+        let (first, second) = scn.models();
+        let allowed = default_allowed(scn);
+        let mut c = case(scn, true, &allowed, &[(first.clone(), 0)], Some(failure));
+        let stage = c.stage();
+        let (_, job) = ready_and_kept(&mut c, &second, "second", "第一個模型額度不足");
+        fail_reserved(&mut c.facts, &job, failure);
+        set_allowed(
+            &mut c.facts,
+            &allowed,
+            &[(first.clone(), 0), (second.clone(), 0)],
+        );
+        assert!(stage_ready(&c.facts, &stage).is_none());
+
+        // 第二個模型先恢復，即使它是最近一次失敗的模型也可接回工作。
+        set_allowed(&mut c.facts, &allowed, &[(first, 0)]);
+        let step = step_of(&c.facts);
+        let trace = &step.selection_traces[&stage];
+        assert_eq!(trace.reason, Some(ProduceReason::Reassign));
+        assert!(!trace.excluded.iter().any(|(model, _)| model == &second));
+        let (_, recovered) = ready_and_kept(&mut c, &second, "recovered", "第二個模型先恢復");
+        assert_eq!(retry_count(&c.facts, &stage), Some(2));
+        set_allowed(&mut c.facts, &allowed, &[]);
+        assert_kept(&c.facts, &recovered);
+    }
+}
+
+#[test]
+fn non_quota_failures_stay_excluded_while_the_other_model_is_exhausted() {
+    for failure in [
+        FailureClass::ModelUnavailable,
+        FailureClass::ModelMismatch,
+        FailureClass::Capacity,
+    ] {
+        let scn = Scn::Build;
+        let (_, other) = scn.models();
+        let c = case(
+            scn,
+            true,
+            &default_allowed(scn),
+            &[(other, 0)],
+            Some(failure),
+        );
+        assert!(stage_ready(&c.facts, &c.stage()).is_none(), "{failure:?}");
+    }
+}
+
+#[test]
+fn quota_recovery_does_not_wait_for_a_full_api_provider() {
+    use thala_domain::measurement::ProviderClassKind;
+    use thala_domain::resource::ConcurrencyLimitRecord;
+    use thala_domain::trial::ProviderKind;
+
+    let scn = Scn::Build;
+    let (recovered, _) = scn.models();
+    let mut c = case(
+        scn,
+        true,
+        &[recovered.clone(), pi_model()],
+        &[(recovered.clone(), 80)],
+        Some(FailureClass::WeeklyQuotaExhausted),
+    );
+    allow_pi(&mut c.facts);
+    let provider = ProviderKind::OpenAi;
+    let resources = &mut c.facts.resources;
+    resources
+        .provider_of_model
+        .insert(pi_model(), ProviderClassKind::Classified(provider));
+    resources.concurrency_limits = Some(ConcurrencyLimitRecord {
+        global: 4,
+        default_per_subscription: 2,
+        per_subscription: BTreeMap::new(),
+        per_provider: BTreeMap::from([(provider, 1)]),
+    });
+    resources.running_jobs_per_provider.insert(provider, 1);
+    let (_, job) = ready_and_kept(&mut c, &recovered, "api-full", "API provider 滿格");
+    c.facts.resources.running_jobs_per_provider.clear();
+    assert_kept(&c.facts, &job);
+}
+
+#[test]
+fn quota_recovery_preserves_an_authorized_api_alternative() {
+    check_reassign(
+        Scn::Build,
+        FailureClass::WeeklyQuotaExhausted,
+        true,
+        80,
+        true,
+    );
+}
+
+#[test]
 fn subscription_failure_reassigns_to_pi() {
     for scn in ALL {
         for policy in [false, true] {

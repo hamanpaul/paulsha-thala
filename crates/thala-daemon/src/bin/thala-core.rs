@@ -136,7 +136,8 @@ fn run() -> std::io::Result<()> {
             (config_path, isolation, runtime_instance_id, log_file)
         }
     };
-    let config = load_config(config_path)?;
+    let mut config = load_config(&config_path)?;
+    config.watch_repos(&config_path)?;
     if let Some(path) = log_file {
         thala_daemon::retention::install_log_file(&path, config.log_file_max_bytes)?;
     }

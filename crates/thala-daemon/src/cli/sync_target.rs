@@ -27,12 +27,16 @@ pub(super) struct SyncTargetArgs {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(super) fn run(_: &DaemonConfig, _: &SyncTargetArgs) -> Result<String, CliError> {
+pub(super) fn run(
+    _: &DaemonConfig,
+    _: &std::path::Path,
+    _: &SyncTargetArgs,
+) -> Result<String, CliError> {
     Err(CliError::Rejected("同步只支援 Linux 同 UID 直接部署"))
 }
 
 #[cfg(target_os = "linux")]
-pub(super) use linux::run;
+pub(super) use linux::{lock_directory, run};
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -49,7 +53,11 @@ mod linux {
     use thala_git::cli::GitCli;
     use thala_store::connection::{open_checked, Connection};
 
-    pub(crate) fn run(config: &DaemonConfig, args: &SyncTargetArgs) -> Result<String, CliError> {
+    pub(crate) fn run(
+        config: &DaemonConfig,
+        path: &Path,
+        args: &SyncTargetArgs,
+    ) -> Result<String, CliError> {
         if !crate::gates::supports_sync(config) {
             return Err(CliError::Rejected("同步只支援 Linux 同 UID 直接部署"));
         }
@@ -75,6 +83,25 @@ mod linux {
         if config.repos.is_empty() {
             DaemonConfig::check_git_dir(&dir, false).map_err(io_at("核對單 repo 目錄"))?;
         }
+        let start = Instant::now();
+        let timeout = Duration::from_secs(args.timeout);
+        let lock = lock_directory(
+            &dir,
+            false,
+            timeout,
+            "等待 repo 鎖逾時，此 repo 正在使用，請稍後重試",
+        )?;
+        let current = crate::config::load_runtime_config(path).map_err(io_at("重讀 repo 登記"))?;
+        if !current.registrations().any(|r| {
+            r.repo_id == id && r.repo_dir == scoped.repo_dir && r.target_branch.as_deref() == target
+        }) {
+            return Err(CliError::Rejected("同步前 repo 登記已變更，請重試"));
+        }
+        let owner = crate::platform::unix::current_uid_gid();
+        let metadata = lock.metadata().map_err(io_at("核對 repo 擁有者"))?;
+        if (metadata.uid(), metadata.gid()) != owner {
+            return Err(CliError::Rejected("請以受管 repo 的擁有者執行同步"));
+        }
         let db = open_checked(
             Path::new(&config.paths.state_db),
             &crate::cli::current_schema_range(),
@@ -83,12 +110,7 @@ mod linux {
         .map_err(|_| CliError::Store)?;
         // 舊設定可沒有 repo_id，其所有 claim 共用此 checkout。
         let filter = (!config.repos.is_empty()).then_some(id);
-        let lock = drain(&dir, &db, filter, Duration::from_secs(args.timeout))?;
-        let owner = crate::platform::unix::current_uid_gid();
-        let metadata = lock.metadata().map_err(io_at("核對 repo 擁有者"))?;
-        if (metadata.uid(), metadata.gid()) != owner {
-            return Err(CliError::Rejected("請以受管 repo 的擁有者執行同步"));
-        }
+        drain(&db, filter, timeout.saturating_sub(start.elapsed()))?;
         let git = GitCli::open(&scoped.repo_dir).map_err(io_at("開啟 repo"))?;
         let branch = git
             .sync_target_branch(args.branch.as_deref().or(target))
@@ -147,32 +169,38 @@ mod linux {
     }
 
     #[allow(clippy::incompatible_msrv)]
-    fn drain(
+    pub(crate) fn lock_directory(
         dir: &Path,
-        db: &Connection,
-        repo: Option<&str>,
+        shared: bool,
         timeout: Duration,
+        waiting: &'static str,
     ) -> Result<File, CliError> {
-        let lock = File::open(dir).map_err(io_at("開啟 repo 目錄"))?;
+        let lock = File::open(dir).map_err(io_at("開啟鎖定目錄"))?;
         let start = Instant::now();
         loop {
-            match lock.try_lock() {
-                Ok(()) => break,
+            match if shared {
+                lock.try_lock_shared()
+            } else {
+                lock.try_lock()
+            } {
+                Ok(()) => return Ok(lock),
                 Err(TryLockError::WouldBlock) if start.elapsed() < timeout => {
                     std::thread::sleep(Duration::from_millis(25));
                 }
-                Err(TryLockError::WouldBlock) => {
-                    return Err(CliError::Rejected("此 repo 正在使用，請稍後重試"))
-                }
-                Err(TryLockError::Error(error)) => return Err(io_at("鎖定 repo")(error)),
+                Err(TryLockError::WouldBlock) => return Err(CliError::Rejected(waiting)),
+                Err(TryLockError::Error(error)) => return Err(io_at("鎖定目錄")(error)),
             }
         }
+    }
+
+    fn drain(db: &Connection, repo: Option<&str>, timeout: Duration) -> Result<(), CliError> {
+        let start = Instant::now();
         // 已啟動的 job 仍能由 Core 收取。待處理的 git 操作與佇列需要 Core 推進，不能持鎖等它們。
         loop {
             check_idle(db, repo)?;
             let active_jobs = active_job_ids(db, repo)?;
             if active_jobs.is_empty() {
-                return Ok(lock);
+                return Ok(());
             }
             if start.elapsed() >= timeout {
                 return Err(CliError::DrainTimeout {

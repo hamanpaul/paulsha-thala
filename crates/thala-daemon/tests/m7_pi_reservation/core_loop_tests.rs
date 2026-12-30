@@ -80,4 +80,12 @@ fn m7_pi_keeps_its_last_api_reservation_across_ticks_without_a_policy() {
     let facts =
         load_claim_facts_for_tick(&db, &persisted.claim.id, "pi-runtime", 15, &changed).unwrap();
     assert!(facts.api_reserved_jobs.is_empty());
+
+    // 新版本的總上限比既有預留少，扣回自己後仍不足，不能把負餘額先當成零。
+    changed.api_profiles[0].reserve_units_per_job = Units(50);
+    changed.api_profiles[0].budget_version = 2;
+    changed.api_budget_limits.insert("p".into(), Units(49));
+    let facts =
+        load_claim_facts_for_tick(&db, &persisted.claim.id, "pi-runtime", 16, &changed).unwrap();
+    assert!(facts.api_reserved_jobs.is_empty(), "新版預算不足");
 }

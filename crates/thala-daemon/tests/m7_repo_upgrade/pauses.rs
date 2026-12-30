@@ -107,8 +107,8 @@ fn upgrade_two_repos_from_schema_seven_keeps_closed_claim() {
 #[test]
 fn paused_work_survives_restart_collects_once_and_resumes_at_the_next_step() {
     use super::sync::{awaiting_approval, wait_for_claim};
-    use thala_domain::projection::PauseKey;
-    use write::pauses::{pause, resume};
+    use thala_domain::projection::{PauseKey, PauseState};
+    use write::pauses::{active, is_paused, pause, resume};
     let alpha = TestRuntime::new().unwrap();
     let beta = TestRuntime::new().unwrap();
     let (mut config, mut scenario) = setup(&alpha);
@@ -146,22 +146,53 @@ fn paused_work_survives_restart_collects_once_and_resumes_at_the_next_step() {
             .any(|j| matches!(j.state, JobState::Launched(_)))
     });
     let running = pause(&db, &one, "cli", "讓這一步完成").unwrap();
-    assert_eq!(running.pending.jobs.len(), 1);
+    assert_eq!(running.active[0].state, PauseState::Queued);
+    assert_eq!(running.active[0].pending.jobs.len(), 1);
+    wait_for_claim(&mut daemon, &db, &a, |_| {
+        active(&db, Some(&one)).unwrap()[0].state == PauseState::Waiting
+    });
     resume(&db, &all, "cli", None).unwrap();
     fs::write(&release, []).unwrap();
     wait_for_claim(&mut daemon, &db, &b, |v| {
-        awaiting_approval(v) && !facts::load_job_results(&db, &a).unwrap().is_empty()
+        awaiting_approval(v)
+            && !facts::load_claim_facts(&db, &a)
+                .unwrap()
+                .candidate_refs
+                .is_empty()
     });
     let collected = facts::load_claim_facts(&db, &a).unwrap();
     assert_eq!(collected.jobs.len(), 2);
     assert_eq!(collected.candidates.len(), 1);
     assert_eq!(facts::load_job_results(&db, &a).unwrap().len(), 1);
     assert!(write::pauses::pending(&db, &one).unwrap().jobs.is_empty());
-    assert!(collected.git_operations.is_empty());
+    assert_eq!(collected.candidate_refs.len(), 1);
+    assert_eq!(
+        collected.candidate_refs[0].candidate,
+        collected.candidates[0].id
+    );
+    let operations = &collected.git_operations;
+    assert!(
+        operations.iter().all(|op| matches!(
+            op.kind,
+            GitOperationKind::CreateCandidateRef | GitOperationKind::DeleteBranch
+        )),
+        "{operations:?}"
+    );
+    assert_eq!(
+        operations
+            .iter()
+            .filter(|op| op.kind == GitOperationKind::CreateCandidateRef)
+            .count(),
+        1
+    );
+    wait_for_claim(&mut daemon, &db, &a, |_| {
+        active(&db, Some(&one)).unwrap()[0].state == PauseState::Paused
+    });
 
     // 先答覆 beta，再讓 Core 重啟一輪。暫停期間留住原問題與回答。
     let before = common::worktree::checkout(&beta);
     pause(&db, &all, "cli", "先收回答").unwrap();
+    wait_for_claim(&mut daemon, &db, &b, |_| is_paused(&db, &b).unwrap());
     approve(&alpha, &config, &b, approval(&db, &b).unwrap());
     drop(daemon);
     tick(&alpha, &config, &instance);

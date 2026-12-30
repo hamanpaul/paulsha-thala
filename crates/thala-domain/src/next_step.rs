@@ -7112,18 +7112,44 @@ fn candidates_without_ref(facts: &ClaimFacts) -> impl Iterator<Item = &Candidate
     })
 }
 
+/// 暫停時仍須保存已採用的產出。沿用正常推導的 plan、授權與去重規則。
+pub fn collected_candidate_refs(
+    facts: &ClaimFacts,
+    git: &dyn GitHistoryPort,
+) -> Vec<GitOperationIntent> {
+    if facts.claim.closure.is_some() || !facts.unresolved_isolation_incidents.is_empty() {
+        return Vec::new();
+    }
+    let authorization = facts
+        .latest_authorization
+        .as_ref()
+        .unwrap_or(&facts.authorization);
+    candidate_ref_intents(facts, git, &[], authorization)
+}
+
 fn candidate_ref_producers(
     facts: &ClaimFacts,
     git: &dyn GitHistoryPort,
     existing: &[Producer],
 ) -> Vec<Producer> {
+    candidate_ref_intents(facts, git, existing, &facts.authorization)
+        .into_iter()
+        .map(Producer::Git)
+        .collect()
+}
+
+fn candidate_ref_intents(
+    facts: &ClaimFacts,
+    git: &dyn GitHistoryPort,
+    existing: &[Producer],
+    authorization: &crate::authorization::Authorization,
+) -> Vec<GitOperationIntent> {
     let required = facts.plan.as_ref().is_some_and(|plan| {
         plan.required_closing_operations
             .contains(&GitOperationKind::CreateCandidateRef)
     });
     if !required
-        || !facts
-            .authorization
+        || !authorization
             .allowed_git_operations
             .contains(&GitOperationKind::CreateCandidateRef)
     {
@@ -7156,10 +7182,10 @@ fn candidate_ref_producers(
         .into_iter()
         .filter_map(|candidate| {
             let source_commit = git.commit_of_candidate(&candidate.identity)?;
-            Some(Producer::Git(GitOperationIntent::CreateCandidateRef {
+            Some(GitOperationIntent::CreateCandidateRef {
                 candidate: candidate.id.clone(),
                 source_commit,
-            }))
+            })
         })
         .collect()
 }

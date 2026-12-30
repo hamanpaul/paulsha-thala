@@ -9,13 +9,16 @@ fn wait_for_claim(
     daemon: &mut common::daemon::DaemonProcess,
     db: &Connection,
     id: &ClaimId,
-    ready: impl Fn(&ClaimFacts) -> bool,
+    ready: impl Fn(&thala_domain::projection::DerivedViewRecord) -> bool,
 ) -> ClaimFacts {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        let state = facts::load_claim_facts(db, id).unwrap();
-        if ready(&state) {
-            return state;
+        if facts::load_derived_view(db, id)
+            .unwrap()
+            .as_ref()
+            .is_some_and(&ready)
+        {
+            return facts::load_claim_facts(db, id).unwrap();
         }
         assert!(
             Instant::now() < deadline && daemon.try_wait().unwrap().is_none(),
@@ -25,6 +28,12 @@ fn wait_for_claim(
         );
         std::thread::sleep(Duration::from_millis(25));
     }
+}
+
+fn awaiting_approval(view: &thala_domain::projection::DerivedViewRecord) -> bool {
+    view.questions
+        .iter()
+        .any(|q| matches!(q, Question::FinalApproval(_)))
 }
 
 fn advance_gate(alpha: &TestRuntime, ship_required: bool) -> Gate {
@@ -89,9 +98,7 @@ fn fast_forward_registers_gates_on_open_claim_tick_and_renews_ship_evidence() {
 
     tick(&alpha, &config, &instance);
     let mut daemon = common::daemon::spawn_daemon(&alpha, &config).unwrap();
-    let before = wait_for_claim(&mut daemon, &db, &id, |s| {
-        !s.evidence.is_empty() && approval(&db, &id).is_some()
-    });
+    let before = wait_for_claim(&mut daemon, &db, &id, awaiting_approval);
     drop(daemon);
     let gate = before
         .gates
@@ -138,10 +145,10 @@ fn fast_forward_registers_gates_on_open_claim_tick_and_renews_ship_evidence() {
     assert_eq!(synced.plan, before.plan);
     assert!(synced.decisions.is_empty());
     let mut daemon = common::daemon::spawn_daemon(&alpha, &config).unwrap();
-    let after = wait_for_claim(&mut daemon, &db, &id, |s| {
-        s.ship_candidates.len() == 2
-            && s.evidence.len() > before.evidence.len()
-            && approval(&db, &id).is_some()
+    let after = wait_for_claim(&mut daemon, &db, &id, |view| {
+        view.questions
+            .iter()
+            .any(|q| matches!(q,Question::FinalApproval(ship) if ship!=&old.id))
     });
     let new = after
         .ship_candidates
@@ -166,10 +173,100 @@ fn fast_forward_registers_gates_on_open_claim_tick_and_renews_ship_evidence() {
         );
     }
     approve(&alpha, &config, &id, approval(&db, &id).unwrap());
-    let done = wait_for_claim(&mut daemon, &db, &id, |s| s.claim.closure.is_some());
+    let done = wait_for_claim(&mut daemon, &db, &id, |view| view.closed);
     assert!(matches!(done.claim.closure, Some(Closure::Done(_))));
     drop(daemon);
     advance_gate(&alpha, false);
     tick(&alpha, &config, &instance);
     assert_eq!(facts::load_claim_facts(&db, &id).unwrap().gates, done.gates);
+}
+
+#[test]
+fn beta_merges_during_alpha_fetch_then_alpha_jobs_read_the_new_objects() {
+    use std::os::unix::fs::PermissionsExt;
+    use thala_domain::candidate::CandidateIdentity;
+
+    let alpha = TestRuntime::new().unwrap();
+    let beta = TestRuntime::new().unwrap();
+    let (mut config, _) = setup(&alpha);
+    register_both(&mut config, &alpha, &beta);
+    let db = common::launch::open_test_store(&alpha).unwrap();
+    let a = submit(&db, &alpha, &config, &alpha, ALPHA).claim;
+    let b = submit(&db, &alpha, &config, &beta, BETA).claim;
+
+    let source = TestRuntime::new().unwrap();
+    source
+        .git_fixture(&["fetch", alpha.repo_dir.to_str().unwrap(), "main"])
+        .unwrap();
+    source
+        .git_fixture(&["reset", "--hard", "FETCH_HEAD"])
+        .unwrap();
+    fs::write(source.repo_dir.join("upstream.txt"), "alpha").unwrap();
+    fs::write(
+        source.repo_dir.join("expected.py"),
+        "from pathlib import Path\nREPO = Path('upstream.txt').read_text()\n",
+    )
+    .unwrap();
+    source.git_fixture(&["add", "."]).unwrap();
+    source.git_fixture(&["commit", "-qm", "upstream"]).unwrap();
+    let new = common::worktree::checkout(&source);
+
+    let mut daemon = std::thread::scope(|scope| {
+        // 只暫停同步 CLI 的 fetch，測試失敗時也會刪除暫存檔並釋放子程序。
+        let hold = tempfile::NamedTempFile::new_in(alpha.root.path()).unwrap();
+        let wrapper = hold.path().with_extension("sh");
+        fs::write(
+            &wrapper,
+            r#"#!/bin/sh
+for arg do
+    if [ "$arg" = fetch ]; then
+        touch "$0.started"
+        while [ -f "${0%.sh}" ]; do sleep 0.05; done
+    fi
+done
+exec git "$@"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cli = config.clone();
+        cli.inherited_env
+            .insert("THALA_GIT_BIN".into(), wrapper.to_str().unwrap().into());
+        let source_path = source.repo_dir.to_str().unwrap();
+        let deploy = &alpha;
+        let sync = scope.spawn(move || {
+            common::cli::run(deploy, &cli, &["sync-target", "--repo", ALPHA, source_path]).unwrap()
+        });
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !wrapper.with_extension("sh.started").exists() {
+            if sync.is_finished() {
+                panic!("未執行 fetch {:?}", sync.join().unwrap());
+            }
+            assert!(Instant::now() < deadline, "等待 fetch 逾時");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let mut daemon = common::daemon::spawn_daemon(&alpha, &config).unwrap();
+        wait_for_claim(&mut daemon, &db, &b, awaiting_approval);
+        approve(&alpha, &config, &b, approval(&db, &b).unwrap());
+        let done = wait_for_claim(&mut daemon, &db, &b, |view| view.closed);
+        let Some(Closure::Done(record)) = done.claim.closure else {
+            panic!("beta 未合併");
+        };
+        assert_eq!(common::worktree::checkout(&beta), record.merge_commit);
+        assert!(facts::load_jobs(&db, &a).unwrap().is_empty());
+        assert!(!sync.is_finished());
+        drop(hold);
+        let output = sync.join().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        daemon
+    });
+    let resumed = wait_for_claim(&mut daemon, &db, &a, awaiting_approval);
+    assert!(
+        matches!(&resumed.candidates[0].identity, CandidateIdentity::Git { base, .. } if base == &new)
+    );
+    assert!(resumed
+        .jobs
+        .iter()
+        .any(|j| j.stage.as_ref() == "integration-gate"
+            && matches!(j.state, JobState::Terminal { collected: true })));
 }

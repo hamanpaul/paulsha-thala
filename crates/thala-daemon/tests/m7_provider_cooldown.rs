@@ -149,11 +149,14 @@ fn provider_returns_at_deadline_unless_actual_quota_is_exhausted() {
     assert_eq!(recovered.selected.as_ref().unwrap().harness, "claude");
     assert!(!has_reason(&recovered, Kind::RateLimited));
     assert!(!has_reason(&recovered, Kind::FiveHourExhausted));
-    let exhausted = dispatch(120, true);
-    assert_eq!(
-        exhausted.selected,
-        Some(thala_testkit::builders::builder_model())
-    );
-    assert!(has_reason(&exhausted, Kind::FiveHourExhausted));
-    assert!(!has_reason(&exhausted, Kind::RateLimited));
+    // 實際額度已耗盡時，重疊的冷卻不能蓋掉額度紀錄。
+    for elapsed in [119, 120] {
+        let exhausted = dispatch(elapsed, true);
+        assert_eq!(
+            exhausted.selected,
+            Some(thala_testkit::builders::builder_model())
+        );
+        assert!(has_reason(&exhausted, Kind::FiveHourExhausted));
+        assert!(!has_reason(&exhausted, Kind::RateLimited));
+    }
 }

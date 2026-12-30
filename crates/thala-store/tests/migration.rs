@@ -428,8 +428,8 @@ fn table_names_equal_schema_tables_constant() {
     assert_eq!(names_of(&conn, "table"), set_of(TABLES));
     assert_eq!(
         TABLES.len(),
-        95,
-        "M1～M3 的 34 張表、0005 的 20 張表、0006 的 38 張表及 0007 的 3 張表"
+        96,
+        "M1～M3 的 34 張表、0005 的 20 張表、0006 的 38 張表、0007 的 3 張表及 0008 的 1 張表"
     );
 }
 
@@ -500,8 +500,8 @@ fn failed_first_migration_rolls_back_everything() {
 }
 
 #[test]
-fn shipped_migration_list_is_exactly_0001_to_0007() {
-    assert_eq!(MIGRATIONS.len(), 7);
+fn shipped_migration_list_is_exactly_0001_to_0008() {
+    assert_eq!(MIGRATIONS.len(), 8);
     assert_eq!(MIGRATIONS[0].0, 1);
     assert_eq!(MIGRATIONS[0].1, INIT_SQL);
     assert_eq!(MIGRATIONS[1].0, 2);
@@ -517,6 +517,10 @@ fn shipped_migration_list_is_exactly_0001_to_0007() {
     assert_eq!(
         MIGRATIONS[6],
         (7, include_str!("../migrations/0007_m6.sql"))
+    );
+    assert_eq!(
+        MIGRATIONS[7],
+        (8, include_str!("../migrations/0008_pauses.sql"))
     );
 }
 

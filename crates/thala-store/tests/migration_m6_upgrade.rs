@@ -75,7 +75,7 @@ fn upgrade_preserves_selection_trace_and_old_rows() {
     ];
     let counts: Vec<_> = tables.iter().map(|table| count(&conn, table)).collect();
     migrate(&mut conn).unwrap();
-    assert_eq!(version(&conn), 7);
+    assert_eq!(version(&conn), 8);
     assert_eq!(
         counts,
         tables
@@ -106,13 +106,13 @@ fn release_upgrade_backup_and_old_image_restore() {
             .unwrap();
     }
     let latest = SchemaRangeRecord {
-        readable_max: 7,
-        writable_max: 7,
+        readable_max: 8,
+        writable_max: 8,
         ..OLD
     };
     drop(open_checked(&path, &latest, true).unwrap());
     let conn = open_for_migration(&path, Some("promotion-test"), None).unwrap();
-    assert_eq!(version(&conn), 7);
+    assert_eq!(version(&conn), 8);
     assert_eq!(count(&conn, "claims"), 2);
     drop(conn);
     assert_eq!(version(&Connection::open(&backup).unwrap()), 6);
@@ -120,7 +120,7 @@ fn release_upgrade_backup_and_old_image_restore() {
         assert!(matches!(
             open_checked(&path, &OLD, write),
             Err(StoreError::SchemaNewerThanBinary {
-                db: 7,
+                db: 8,
                 max_known: 6
             })
         ));
@@ -145,7 +145,7 @@ fn release_upgrade_backup_and_old_image_restore() {
 
 #[test]
 fn fixture_version_follows_shipped_versions() {
-    assert_eq!(fixture_schema_version(), 8);
+    assert_eq!(fixture_schema_version(), 9);
     assert_eq!(fixture_schema_version(), MIGRATIONS.last().unwrap().0 + 1);
     let registered = registered_migrations();
     assert!(registered.windows(2).all(|pair| pair[0].0 < pair[1].0));
@@ -156,8 +156,8 @@ fn fixture_version_follows_shipped_versions() {
 fn fixture_migration_has_distinct_compatibility() {
     let mut conn = Connection::open_in_memory().unwrap();
     migrate_with(&mut conn, &registered_migrations(), None).unwrap();
-    assert_eq!(version(&conn), 8);
-    for v in [7, 8] {
+    assert_eq!(version(&conn), 9);
+    for v in [7, 8, 9] {
         let compat: (u32, u32, u32) = conn
             .query_row(
                 "SELECT version, min_reader, min_writer FROM schema_compat WHERE version = ?1",

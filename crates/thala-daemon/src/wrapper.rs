@@ -2043,6 +2043,46 @@ mod launch_validation_tests {
         })).unwrap()
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn job_reap_errors_are_logged_once_and_keep_child_status() {
+        use std::process::Command;
+
+        // 由獨立測試程序擷取 wrapper 自己的 stderr，不混入 agent 的輸出。
+        if std::env::var_os("THALA_TEST_REAP_ERROR").is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .env("THALA_TEST_REAP_ERROR", "1")
+                .output()
+                .unwrap();
+            let log = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{log}");
+            assert_eq!(log.matches("回收孤兒程序失敗").count(), 1, "{log}");
+            return;
+        }
+
+        // 沒有授權的程序每次回收都會失敗，讓 agent 跨過兩次掃描。
+        let root = tempfile::tempdir().unwrap();
+        let mut launch = g20_launch(root.path());
+        launch.timeout_secs = 10;
+        let mut stderr = tempfile::tempfile().unwrap();
+        let result = super::run_child(
+            Command::new("sh").args(["-c", "sleep 1.2; exit 17"]),
+            &launch,
+            root.path(),
+            &mut tempfile::tempfile().unwrap(),
+            &mut stderr,
+            None,
+        )
+        .unwrap();
+        assert_eq!(result, (Some(17), false));
+        assert_eq!(stderr.metadata().unwrap().len(), 0);
+    }
+
     #[cfg(all(target_os = "linux", feature = "test-support"))]
     #[test]
     fn job_reaps_exited_orphans_and_preserves_live_children() {

@@ -21,6 +21,10 @@ pub(crate) use git_env::isolated_git_command;
 
 #[derive(Debug, Error)]
 pub enum GitCliError {
+    #[error("無法啟動 git 查詢：{command}: {source}")]
+    Start { command: String, source: io::Error },
+    #[error("{0}")]
+    History(String),
     #[error("git 子程序失敗：{command}: {stderr}")]
     Command { command: String, stderr: String },
     #[error("git 輸出無法解析：{0}")]
@@ -75,8 +79,20 @@ impl GitCli {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
+        self.run_with_env(args, &[])
+    }
+
+    pub(crate) fn run_with_env<I, S>(
+        &self,
+        args: I,
+        env: &[(&str, OsString)],
+    ) -> Result<Output, GitCliError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
         let args = collect_args(args);
-        let output = self.run_raw(args.iter().cloned())?;
+        let output = self.run_raw_with_env(&args, env)?;
         if output.status.success() {
             Ok(output)
         } else {
@@ -409,9 +425,9 @@ impl GitCli {
                 .stderr(Stdio::piped())
                 .spawn()
         })
-        .map_err(|error| GitCliError::Command {
+        .map_err(|source| GitCliError::Start {
             command: self.command_label(&args),
-            stderr: error.to_string(),
+            source,
         })?;
         let mut stdin = child
             .stdin
@@ -449,9 +465,9 @@ impl GitCli {
     {
         let args = collect_args(args);
         let (mut command, _global_config) = self.command(&args, extra_env)?;
-        with_etxtbsy_retry(|| command.output()).map_err(|error| GitCliError::Command {
+        with_etxtbsy_retry(|| command.output()).map_err(|source| GitCliError::Start {
             command: self.command_label(&args),
-            stderr: error.to_string(),
+            source,
         })
     }
 
@@ -466,7 +482,10 @@ impl GitCli {
             args.iter().cloned(),
             extra_env,
         )
-        .map_err(|error| GitCliError::Parse(format!("無法建立隔離的 git 環境：{error}")))
+        .map_err(|source| GitCliError::Start {
+            command: self.command_label(args),
+            source,
+        })
     }
 
     pub(crate) fn command_error<I, S>(&self, args: I, stderr: &[u8]) -> GitCliError

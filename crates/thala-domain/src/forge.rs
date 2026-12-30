@@ -11,6 +11,18 @@ use std::collections::BTreeSet;
 #[serde(transparent)]
 pub struct ForgeObjectKey(pub String);
 
+impl ForgeObjectKey {
+    /// 僅供清單模式的 SQLite 請求及快取使用。已驗證的 repo_id 不含冒號。
+    pub fn for_repo(&self, repo_id: &str) -> Self {
+        Self(format!("repo:{repo_id}:{}", self.0))
+    }
+
+    /// 拆出登記識別與原有的 forge 物件鍵。舊單 repo 沒有前綴。
+    pub fn repo_object(&self) -> Option<(&str, &str)> {
+        self.0.strip_prefix("repo:")?.split_once(':')
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ForgeRefreshReason {

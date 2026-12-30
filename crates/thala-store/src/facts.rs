@@ -3090,6 +3090,11 @@ fn load_latest_snapshots(
         let mut rows = statement.query([kind_name.as_str()])?;
         while let Some(row) = rows.next()? {
             let id: String = row.get(0)?;
+            if matches!(kind, SnapshotKind::PullRequest | SnapshotKind::ProviderStatus)
+                && !crate::forge::snapshot_matches_repo(connection, &id, claim.repo.as_ref())?
+            {
+                continue;
+            }
             let body_json: String = row.get(1)?;
             let body: SnapshotBody = decode(&body_json).map_err(|error| {
                 StoreError::InvalidData(format!("snapshot {id} body 錯誤：{error}"))
@@ -4555,23 +4560,7 @@ pub fn load_active_forge_dependency_keys(
     connection: &Connection,
     repo_slug: &str,
 ) -> Result<Vec<thala_domain::forge::ForgeObjectKey>, StoreError> {
-    let mut statement = connection.prepare(
-        "SELECT DISTINCT operation.result_pr_number
-         FROM git_operations AS operation
-         JOIN claims ON claims.claim_id = operation.claim_id
-         WHERE operation.kind = 'create_pull_request'
-           AND operation.result_kind = 'succeeded'
-           AND operation.result_pr_number IS NOT NULL
-           AND claims.closure_kind IS NULL
-         ORDER BY operation.result_pr_number",
-    )?;
-    let keys = statement
-        .query_map([], |row| row.get::<_, u64>(0))?
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .map(|number| thala_domain::forge::ForgeObjectKey(format!("pr:{repo_slug}#{number}")))
-        .collect();
-    Ok(keys)
+    crate::forge::load_active_forge_dependency_keys(connection, repo_slug, None)
 }
 
 /// Whether an ETag's linked snapshot still decodes and satisfies its immutable identity.

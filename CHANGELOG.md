@@ -30,6 +30,7 @@
 
 ### Fixed
 
+- 取消或退回 claim 後，`status` 立即顯示已結案，不再列出結案前的下一步或提示投影過舊。
 - 多 repo 的同 UID 直接部署可用 `trial isolation list` 與 `resolve` 裁決隔離事故。未裁決時暫停該 claim 的啟動，重派與清理使用該 repo 的 checkout 和 worktree。
 - 多 repo 可查核預留、JEV、凍結與 shadow，登記介入、確認程序離場、壓縮稽核，並在停機後還原共用資料庫。
 - 登入、執行設定或無隔離事故的沙箱失敗，修復環境並明確修訂該 claim 授權後可再派一次。自動還原、補子額度和父授權收窄不會觸發重派。

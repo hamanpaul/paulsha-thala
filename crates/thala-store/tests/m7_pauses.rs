@@ -57,3 +57,170 @@ fn upgrade_keeps_closed_claims_and_rejects_older_readers_and_writers() {
         ));
     }
 }
+
+use common::m3::{dispatch_record, seeded_m3};
+use thala_domain::ids::{ClaimId, Seq};
+use thala_domain::job::JobIsolation;
+use thala_domain::merge_queue::MergeQueueEvent;
+use thala_domain::projection::PauseKey;
+use thala_store::merge_queue;
+use thala_store::write::{self, pauses::*, DispatchOutcome};
+
+#[test]
+fn overlapping_pauses_are_idempotent_and_cannot_resume_a_newer_pause() {
+    let (db, f, _) = seeded_m3(2);
+    let claim = PauseKey::Claim(f.claim.id.clone());
+    let repo = PauseKey::Repo(f.claim.repo.clone());
+    for reason in [" ", "換\n行", &"字".repeat(257)] {
+        assert!(pause(&db, &claim, "cli", reason).is_err());
+    }
+    assert!(pause(
+        &db,
+        &PauseKey::Claim(ClaimId::from("missing")),
+        "cli",
+        "檢查"
+    )
+    .is_err());
+    let first = pause(&db, &claim, "cli", "最初原因").unwrap();
+    assert!(first.changed);
+    let seq = first.active[0].opened_seq;
+    let changes = || {
+        db.query_row("SELECT total_changes()", [], |r| r.get::<_, u64>(0))
+            .unwrap()
+    };
+    let writes = changes();
+    let again = pause(&db, &claim, "other", "不同原因").unwrap();
+    assert!(!again.changed);
+    assert_eq!(again.active, first.active);
+    assert_eq!(writes, changes());
+    assert_eq!(pause(&db, &repo, "cli", "維護").unwrap().active.len(), 2);
+    let still = resume(&db, &claim, "cli", None).unwrap();
+    assert!(still.changed);
+    assert_eq!(still.active.len(), 1);
+    assert_eq!(still.active[0].scope, repo);
+    let writes = changes();
+    assert!(!resume(&db, &claim, "cli", Some(seq)).unwrap().changed);
+    assert_eq!(writes, changes());
+    pause(&db, &claim, "cli", "第二次").unwrap();
+    assert!(resume(&db, &claim, "cli", Some(seq)).is_err());
+    assert_eq!(
+        resume(&db, &repo, "cli", None).unwrap().active[0].scope,
+        claim
+    );
+    assert!(is_paused(&db, &f.claim.id).unwrap());
+    write::cancel_claim(&db, &f.claim.id, "撤回", 42, 0).unwrap();
+    assert!(active(&db, None).unwrap().is_empty());
+    assert!(pause(&db, &claim, "cli", "已撤回").is_err());
+    assert!(facts::witness_check(&db).unwrap().is_empty());
+    assert!(facts::mutation_audit_findings(&db).unwrap().is_empty());
+    assert!(db.execute("DELETE FROM pauses", []).is_err());
+    assert!(db.execute("UPDATE pauses SET closed_by='x'", []).is_err());
+}
+
+#[test]
+fn pause_releases_ready_and_queue_position_without_spending_a_retry() {
+    let (db, f, budget) = seeded_m3(2);
+    let id = &f.claim.id;
+    let repo = PauseKey::Repo(f.claim.repo.clone());
+    let key = merge_queue::key_for(f.claim.repo.clone(), f.claim.target_branch.clone());
+    let queue = || {
+        let (q, _) = merge_queue::apply_event(
+            &db,
+            &key,
+            &MergeQueueEvent::ClaimReady {
+                claim: id.clone(),
+                seq: Seq(0),
+            },
+        )
+        .unwrap();
+        q.entries
+    };
+    let first = queue()[0].ready_seq;
+    let job = dispatch_record(&f, &budget, "paused", 1);
+    write::dispatch_job(&db, &job, 8, 10).unwrap();
+    assert!(pause(&db, &repo, "cli", "確認")
+        .unwrap()
+        .pending
+        .jobs
+        .is_empty());
+    assert!(!write::begin_launch(&db, &job.job.r#ref, JobIsolation::UidSeparated).unwrap());
+    let after = facts::load_claim_facts(&db, id).unwrap();
+    assert!(!after.jobs[0].current);
+    assert_eq!(after.jobs[0].state, thala_domain::job::JobState::Ready);
+    assert_eq!(after.resources.subscription_reservations.len(), 1);
+    assert!(after.resources.subscription_reservations[0]
+        .released_seq
+        .is_some());
+    assert_eq!(
+        facts::load_ledger(&db, id).unwrap().last().unwrap().kind,
+        thala_domain::budget::LedgerKind::Release
+    );
+    let next = dispatch_record(&f, &budget, "resumed", 2);
+    assert_eq!(
+        write::dispatch_job(&db, &next, 8, 11).unwrap(),
+        DispatchOutcome::CapacityFull
+    );
+    assert!(queue().is_empty());
+    resume(&db, &repo, "cli", None).unwrap();
+    assert!(queue()[0].ready_seq > first);
+    assert_eq!(
+        write::dispatch_job(&db, &next, 8, 12).unwrap(),
+        DispatchOutcome::Dispatched
+    );
+}
+
+#[test]
+fn launch_committed_first_remains_reserved_until_confirmed_not_started() {
+    let (db, f, budget) = seeded_m3(2);
+    let job = dispatch_record(&f, &budget, "starting", 1);
+    let reference = &job.job.r#ref;
+    write::dispatch_job(&db, &job, 8, 10).unwrap();
+    assert!(write::begin_launch(&db, reference, JobIsolation::UidSeparated).unwrap());
+    let scope = PauseKey::Claim(f.claim.id.clone());
+    let receipt = pause(&db, &scope, "cli", "等待").unwrap();
+    assert_eq!(receipt.pending.jobs, [reference.clone()]);
+    assert!(!write::begin_launch(&db, reference, JobIsolation::UidSeparated).unwrap());
+    let running = facts::load_claim_facts(&db, &f.claim.id).unwrap();
+    assert_eq!(running.resources.subscription_reservations.len(), 1);
+    assert!(running.resources.subscription_reservations[0]
+        .released_seq
+        .is_none());
+    write::clear_launch_pending(&db, reference).unwrap();
+    assert!(pending(&db, &scope).unwrap().jobs.is_empty());
+    let current = facts::load_claim_facts(&db, &f.claim.id).unwrap();
+    assert!(!current.jobs[0].current);
+    assert!(current.resources.subscription_reservations[0]
+        .released_seq
+        .is_some());
+}
+
+#[test]
+fn resume_leaves_drain_intact_and_release_switch_refuses_both_mutations() {
+    use thala_domain::release::DispatchGateReason::{Drain, ReleaseSwitch};
+    let (db, f, budget) = seeded_m3(2);
+    let repo = PauseKey::Repo(f.claim.repo.clone());
+    let gate = |kind, open| write::set_dispatch_gate(&db, kind, "operator", "維護", open).unwrap();
+    gate(Drain, true);
+    pause(&db, &repo, "cli", "檢查").unwrap();
+    gate(ReleaseSwitch, true);
+    assert!(matches!(
+        resume(&db, &repo, "cli", None),
+        Err(thala_store::connection::StoreError::ReleaseSwitchInProgress)
+    ));
+    assert!(matches!(
+        pause(&db, &PauseKey::Claim(f.claim.id.clone()), "cli", "檢查"),
+        Err(thala_store::connection::StoreError::ReleaseSwitchInProgress)
+    ));
+    gate(ReleaseSwitch, false);
+    resume(&db, &repo, "cli", None).unwrap();
+    let job = dispatch_record(&f, &budget, "after-resume", 1);
+    assert_eq!(
+        write::dispatch_job(&db, &job, 8, 20).unwrap(),
+        DispatchOutcome::CapacityFull
+    );
+    gate(Drain, false);
+    assert_eq!(
+        write::dispatch_job(&db, &job, 8, 21).unwrap(),
+        DispatchOutcome::Dispatched
+    );
+}

@@ -359,6 +359,9 @@ pub fn reselect_ready_job(
             return Ok(ReselectOutcome::Stale);
         }
         let claim = ClaimId::from(claim);
+        if super::pauses::is_paused(tx, &claim)? {
+            return Ok(ReselectOutcome::Stale);
+        }
         let Some((reason, facts)) = ready_reselect_reason_tx(tx, &claim, old)? else {
             return Ok(ReselectOutcome::Stale);
         };

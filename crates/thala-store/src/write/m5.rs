@@ -2155,6 +2155,7 @@ pub fn spawn_child_claim(
         ));
     }
     immediate(connection, |tx| {
+        super::pauses::require_running(tx, &intent.parent)?;
         let parent = m5_facts::claim_row(tx, &intent.parent)?;
         if parent.closure.is_some() {
             return Err(refused("父 claim 已結案"));

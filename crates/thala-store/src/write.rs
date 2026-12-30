@@ -62,6 +62,7 @@ use crate::facts::gate_scope;
 use crate::merge_queue;
 
 mod m5;
+pub mod pauses;
 use crate::seq::next_seq;
 pub use m5::*;
 mod scheduling;
@@ -4130,7 +4131,7 @@ pub(crate) fn dispatch_job_tx(
             ));
         }
 
-        if !launch_gate_open_tx(tx)? {
+        if !launch_gate_open_tx(tx)? || pauses::is_paused(tx, &record.job.claim)? {
             return Ok(DispatchReportRecord::refused(
                 DispatchRefusalKind::LaunchGateClosed,
             ));
@@ -5081,6 +5082,9 @@ fn begin_launch_tx(
         return Ok(false);
     }
     let claim = ClaimId::from(claim_text);
+    if pauses::is_paused(tx, &claim)? {
+        return Ok(false);
+    }
     let facts = crate::facts::load_claim_facts_in_transaction(tx, &claim)?;
     m5::require_measurement_authorization(
         tx,
@@ -5191,6 +5195,9 @@ fn begin_launch_with_uid_pool_tx(
         return Ok(false);
     }
     let claim = ClaimId::from(claim_text);
+    if pauses::is_paused(tx, &claim)? {
+        return Ok(false);
+    }
     let facts = crate::facts::load_claim_facts_in_transaction(tx, &claim)?;
     m5::require_measurement_authorization(
         tx,
@@ -6078,6 +6085,13 @@ pub fn record_merge_intent(
     intent: &thala_domain::merge_queue::MergeIntentRecord,
 ) -> Result<(), StoreError> {
     immediate(connection, |tx| {
+        // 每次 CAS 都須通過，包括重啟後重用已持久化的合併意圖。
+        let claim: String = tx.query_row(
+            "SELECT claim_id FROM git_operations WHERE operation_id=?1",
+            [intent.operation.as_ref()],
+            |r| r.get(0),
+        )?;
+        pauses::require_running(tx, &claim.into())?;
         let existing: Option<(String, String, String, String, i64)> = tx
             .query_row(
                 "SELECT planned_commit, planned_tree, expected_old, strategy, created_seq
@@ -6668,6 +6682,8 @@ pub fn clear_launch_pending(
         if is_current == 0 || !crate::facts::load_claim_row_is_open(tx, &claim)? {
             release_unlaunched_uid_lease_tx(tx, job)?;
             release_unlaunched_api_reservation_tx(tx, job, &claim)?;
+        } else if pauses::is_paused(tx, &claim)? {
+            return supersede_ready_job_tx(tx, job, current_unix_seconds());
         }
         insert_notification_tx(
             tx,
@@ -7927,6 +7943,9 @@ pub fn insert_git_operation(
     operation: &GitOperation,
 ) -> Result<(), StoreError> {
     immediate(connection, |tx| {
+        if operation.result.is_none() {
+            pauses::require_running(tx, &operation.claim)?;
+        }
         insert_git_operation_tx(tx, operation)?;
         insert_notification_tx(
             tx,
@@ -9142,6 +9161,9 @@ pub fn close_claim_with_retention(
 ) -> Result<(), StoreError> {
     let retain_until = candidate_ref_deadline(closure_unix, retention_secs)?;
     immediate(connection, |tx| {
+        if matches!(closure, Closure::Done(_)) {
+            pauses::require_running(tx, claim)?;
+        }
         close_claim_tx(tx, claim, closure, closure_unix, retain_until)
     })
 }
@@ -9178,6 +9200,7 @@ fn close_claim_tx(
             "claim 不存在或已結案：{claim}"
         )));
     }
+    pauses::close_claim(tx, claim, seq, closure_unix)?;
     let (repo, branch) = tx.query_row(
         "SELECT repo, target_branch FROM claims WHERE claim_id = ?1",
         [claim.as_ref()],
@@ -9413,6 +9436,7 @@ pub fn admit(
     thala_domain::projection::admit(step, requested)
         .map_err(|error| StoreError::InvalidData(error.to_string()))?;
     immediate(connection, |tx| {
+        pauses::require_running(tx, &facts.claim.id)?;
         if let Some(event) = &step.trace.queue_event {
             let key =
                 merge_queue::key_for(facts.claim.repo.clone(), facts.claim.target_branch.clone());
@@ -9564,6 +9588,9 @@ pub fn apply_answer_request_for_tick(
             return Ok(false);
         }
         let claim = ClaimId::from(claim_text);
+        if pauses::is_paused(tx, &claim)? && crate::facts::load_claim_row_is_open(tx, &claim)? {
+            return Ok(false);
+        }
         let origin: DecisionOrigin =
             serde_json::from_value(serde_json::Value::String(origin_text.clone()))?;
         let question: thala_domain::next_step::Question =

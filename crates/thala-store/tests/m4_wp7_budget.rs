@@ -752,3 +752,41 @@ fn s12a_quota_reservation_skips_to_next_before_overrun() {
         ("claude".into(), 5)
     );
 }
+
+#[test]
+fn pause_before_launch_returns_api_budget_and_creates_no_usage() {
+    let (db, facts, claim_budget) = seeded_m3(4);
+    insert_budget(&db, &api_budget("p", 1, 200)).unwrap();
+    let record = pi_record(&facts, &claim_budget, "pi-paused");
+    let outcome = dispatch_job_with_api_budget(
+        &db,
+        &record,
+        8,
+        10,
+        Some("p"),
+        Some(Units(100)),
+        &common::m3::pi_provider_mapping(&record.job.agent_model),
+    )
+    .unwrap();
+    assert_eq!(outcome, DispatchOutcome::Dispatched);
+    assert_eq!(
+        load_api_budget_remaining_by_profile(&db).unwrap()["p"],
+        Units(100)
+    );
+    thala_store::write::pauses::pause(
+        &db,
+        &thala_domain::projection::PauseKey::Claim(facts.claim.id),
+        "cli",
+        "等候",
+    )
+    .unwrap();
+    assert_eq!(
+        load_api_budget_remaining_by_profile(&db).unwrap()["p"],
+        Units(200)
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM job_usage", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}

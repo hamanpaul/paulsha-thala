@@ -25,6 +25,18 @@ struct Case {
 
 const CASES: &[Case] = &[
     Case {
+        trigger: "pauses_close_once",
+        setup: "INSERT INTO pauses(repo,opened_seq,opened_unix,opened_by,reason) VALUES ('a',1,1,'cli','檢查')",
+        action: "UPDATE pauses SET reason='改寫', closed_seq=2, closed_unix=2, closed_by='cli'",
+        needle: "暫停紀錄只能解除一次",
+    },
+    Case {
+        trigger: "pauses_no_delete",
+        setup: "INSERT INTO pauses(repo,opened_seq,opened_unix,opened_by,reason) VALUES ('a',1,1,'cli','檢查')",
+        action: "DELETE FROM pauses",
+        needle: "不可刪除暫停紀錄",
+    },
+    Case {
         trigger: "specs_immutable",
         setup: r#"INSERT INTO specs(spec_id, version, content_json, content_digest, created_seq)
                   VALUES ('spec-2', 1, '{}', 'd-s2', 2);"#,

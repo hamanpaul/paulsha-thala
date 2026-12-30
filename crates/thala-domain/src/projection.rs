@@ -21,6 +21,23 @@ use crate::workflow::{ComparisonSchedule, KindParams, Workflow, WorkflowIdentity
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PauseKey {
+    Claim(ClaimId),
+    Repo(RepoId),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PauseRecord {
+    pub scope: PauseKey,
+    pub opened_seq: Seq,
+    pub opened_unix: u64,
+    pub opened_by: String,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NextStepView {

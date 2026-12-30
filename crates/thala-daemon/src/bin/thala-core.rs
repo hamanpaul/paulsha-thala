@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use thala_daemon::config::{load_config as load_config_file, DaemonConfig};
+use thala_daemon::config::{load_runtime_config as load_config_file, DaemonConfig};
 
 fn load_config(path: impl AsRef<std::path::Path>) -> std::io::Result<DaemonConfig> {
     let mut config = load_config_file(path)?;

@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- 直接部署可在 `daemon.json` 登記 repo 清單，依 repo 與目標分支驗證提交。舊單 repo 設定沿用原目錄與提交規則。
+
 ## [0.0.3] - 2026-12-30
 
 效能版。PATCH 版號對應一個功能批次完成；資料庫版本與通訊協定都沒有變更。量測方法與適用範圍見 `docs/performance.md`。

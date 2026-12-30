@@ -394,6 +394,16 @@ pub(crate) fn run_with_output(
             return 4;
         }
     };
+    // 尚未能依 repo 選取 checkout 的操作，不可使用空的舊版 repo_dir。
+    if !config.repos.is_empty()
+        && !matches!(
+            cli.command,
+            Commands::Submit { .. } | Commands::M4(crate::cli_m4::M4Command::Admin(_))
+        )
+    {
+        let _ = writeln!(stderr, "這個命令尚未支援多 repo");
+        return 3;
+    }
     match handle_command(&config, cli.command, &environment) {
         Ok(output) => {
             let _ = writeln!(stdout, "{output}");
@@ -668,7 +678,17 @@ pub(crate) fn validate_submit_record(record: &SubmitRecord) -> Result<(), CliErr
 }
 
 fn builtin_smoke_record(config: &DaemonConfig, claim: &str) -> Result<SubmitRecord, CliError> {
-    smoke_submit_record(&config.repo_id, claim, false)
+    match config.repos.as_slice() {
+        [] => smoke_submit_record(&config.repo_id, claim, false),
+        [repo] => {
+            let mut record = smoke_submit_record(&repo.repo_id, claim, false)?;
+            if let Some(branch) = &repo.target_branch {
+                record.target_branch.clone_from(branch);
+            }
+            Ok(record)
+        }
+        _ => Err(CliError::Input("多 repo 的 smoke 需要 --file 指定 repo")),
+    }
 }
 
 pub(crate) fn smoke_submit_record(
@@ -813,7 +833,10 @@ fn submit(
     let input = read_json_file(&file)?;
     let record: SubmitRecord =
         serde_json::from_value(input).map_err(|_| CliError::Input("SubmitRecord 格式錯誤"))?;
-    if !config.repo_id.is_empty() && record.repo != config.repo_id {
+    if !config.accepts_target(&record.repo, &record.target_branch) {
+        if !config.repos.is_empty() {
+            return Err(CliError::Input("claim 的 repo 或目標分支未登記"));
+        }
         return Err(CliError::Input("claim 的 repo 與 daemon 的 repo id 不符"));
     }
     validate_claim_id(record.claim.as_ref())?;

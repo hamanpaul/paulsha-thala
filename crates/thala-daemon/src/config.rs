@@ -125,12 +125,129 @@ pub struct MonitorConsumerRecord {
     pub gid: u32,
 }
 
+/// 清單模式中的單一 repo。每筆只宣告該 repo 擁有的設定。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepoConfig {
+    pub repo_id: String,
+    pub repo_dir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forge: Option<ForgeAccessRecord>,
+}
+
+// 明寫空陣列或 null 不可退回舊版的無識別模式。
+fn registered_repos<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<RepoConfig>, D::Error> {
+    let repos = Vec::<RepoConfig>::deserialize(d)?;
+    if repos.is_empty() {
+        return Err(serde::de::Error::custom("repos 至少要登記一個 repo"));
+    }
+    Ok(repos)
+}
+
+fn valid_repo_id(id: &str) -> bool {
+    id.split('/').count() <= 2
+        && id.split('/').all(|part| {
+            !matches!(part, "" | "." | ".." | ".git")
+                && !part.ends_with('.')
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        })
+}
+
+fn overlap(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+impl DaemonConfig {
+    fn validate_repos(&self) -> io::Result<()> {
+        if self.repos.is_empty() {
+            if self.repo_dir.trim().is_empty() {
+                return Err(invalid_config("repo_dir must not be empty"));
+            }
+            return Ok(());
+        }
+        if !self.repo_dir.is_empty() || !self.repo_id.is_empty() || self.forge.is_some() {
+            return Err(invalid_config(
+                "repos 不可與頂層 repo_id、repo_dir 或 forge 混用",
+            ));
+        }
+        let mut seen: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for repo in &self.repos {
+            let id = repo.repo_id.to_ascii_lowercase();
+            let dir = Path::new(&repo.repo_dir);
+            if !valid_repo_id(&id)
+                || !dir.is_absolute()
+                || repo.repo_dir.contains(['\0', '\n', '\r'])
+                || repo.repo_dir.starts_with("//")
+                || dir.parent().is_none()
+                || dir
+                    .components()
+                    .any(|c| c == std::path::Component::ParentDir)
+                || repo
+                    .target_branch
+                    .as_deref()
+                    .is_some_and(|branch| branch.trim().is_empty())
+            {
+                return Err(invalid_config(
+                    "repos 的 repo_id、repo_dir 或 target_branch 無效",
+                ));
+            }
+            let id = PathBuf::from(id);
+            let dir = PathBuf::from(repo.repo_dir.to_lowercase());
+            if seen
+                .iter()
+                .any(|(other_id, other_dir)| overlap(&id, other_id) || overlap(&dir, other_dir))
+            {
+                return Err(invalid_config("repos 的識別或目錄重複或互相包含"));
+            }
+            seen.push((id, dir));
+        }
+        Ok(())
+    }
+
+    /// 舊版沒有 repo_id 的設定維持既有行為。清單模式一律核對完整識別。
+    pub fn accepts_target(&self, repo_id: &str, branch: &str) -> bool {
+        if self.repos.is_empty() {
+            self.repo_id.is_empty() || repo_id == self.repo_id
+        } else {
+            self.repos.iter().any(|repo| {
+                repo.repo_id == repo_id
+                    && repo
+                        .target_branch
+                        .as_deref()
+                        .map_or(true, |target| target == branch)
+            })
+        }
+    }
+}
+
+/// 尚未支援逐 repo 解析的執行入口不可將空路徑解讀成目前目錄。
+pub fn load_runtime_config(path: impl AsRef<Path>) -> io::Result<DaemonConfig> {
+    let config = load_config(path)?;
+    if !config.repos.is_empty() {
+        return Err(invalid_config(
+            "目前版本僅支援多 repo 設定檢查與提交，尚未開放派工",
+        ));
+    }
+    Ok(config)
+}
+
 /// Fully injected daemon settings. Environment discovery belongs to bin main.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DaemonConfig {
     pub paths: RuntimePaths,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub repo_dir: String,
+    #[serde(
+        default,
+        deserialize_with = "registered_repos",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub repos: Vec<RepoConfig>,
     pub harness_tables: Vec<HarnessCommandTable>,
     /// Resolved absolute harness executable paths selected by bin main.
     #[serde(default)]
@@ -591,9 +708,7 @@ impl DaemonConfig {
         if self.job_task_limit == Some(0) {
             return Err(invalid_config("job_task_limit must be positive"));
         }
-        if self.repo_dir.trim().is_empty() {
-            return Err(invalid_config("repo_dir must not be empty"));
-        }
+        self.validate_repos()?;
         for (harness, executable) in &self.harness_executables {
             if !Path::new(executable).is_absolute() {
                 return Err(invalid_config(format!(
@@ -1092,6 +1207,21 @@ mod tests {
             {"repo_id":"team/beta", "repo_dir":beta, "target_branch":"main"}
         ]);
         fs::write(&config, raw.to_string()).unwrap();
+        let mut output = Vec::new();
+        assert_eq!(
+            run_with_output(
+                ["admin".into(), "check-config".into()],
+                Some(config.clone().into_os_string()),
+                BTreeMap::new(),
+                &mut output,
+                &mut Vec::new(),
+            ),
+            0
+        );
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "OK 設定可載入\nrepo=alpha\nrepo=team/beta\n"
+        );
         assert_eq!(submit("after", "alpha", "stable"), 0);
         assert_eq!(submit("other", "team/beta", "main"), 0);
         assert_eq!(submit("wrong", "team/beta", "stable"), 2);

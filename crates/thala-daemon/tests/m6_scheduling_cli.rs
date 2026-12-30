@@ -88,6 +88,7 @@ fn test_config(root: &Path) -> DaemonConfig {
     ))
     .unwrap();
     DaemonConfig {
+        repos: Vec::new(),
         run_dir: None,
         paths,
         repo_dir: dir("repo"),

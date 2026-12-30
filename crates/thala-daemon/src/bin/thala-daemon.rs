@@ -10,7 +10,9 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use thala_daemon::config::{load_config, resolve_harness_executables, DaemonConfig};
+use thala_daemon::config::{
+    load_runtime_config as load_config, resolve_harness_executables, DaemonConfig,
+};
 use thala_daemon::platform::ProcessTreePort;
 use thala_domain::digest::Digest;
 use thala_domain::job::{JobIsolation, RuntimeInstanceSource};

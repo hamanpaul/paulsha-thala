@@ -51,7 +51,7 @@ mod linux {
     use std::time::{Duration, Instant};
     use thala_domain::ids::CommitId;
     use thala_git::cli::GitCli;
-    use thala_store::connection::{open_checked, Connection};
+    use thala_store::connection::Connection;
 
     pub(crate) fn run(
         config: &DaemonConfig,
@@ -103,12 +103,7 @@ mod linux {
         if (metadata.uid(), metadata.gid()) != owner {
             return Err(CliError::Rejected("請以受管 repo 的擁有者執行同步"));
         }
-        let db = open_checked(
-            Path::new(&config.paths.state_db),
-            &crate::cli::current_schema_range(),
-            false,
-        )
-        .map_err(|_| CliError::Store)?;
+        let db = crate::cli::read_only_store(config)?;
         // 舊設定可沒有 repo_id，其所有 claim 共用此 checkout。
         let filter = (!config.repos.is_empty()).then_some(id);
         drain(&db, filter, timeout.saturating_sub(start.elapsed()))?;

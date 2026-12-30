@@ -2,12 +2,11 @@
 //! WP5-12：mutation audit 壓縮（彙總成對相鄰範圍並刪除明細）。
 
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::Connection;
 use thala_domain::intervention::MutationAuditRollupRecord;
-use thala_store::connection::{open_checked, StoreError};
+use thala_store::connection::StoreError;
 use thala_store::facts::load_active_measurement_freeze;
 use thala_store::write::compact_mutation_audit;
 
@@ -28,12 +27,7 @@ pub(crate) fn run(
     config: &DaemonConfig,
     _environment: &BTreeMap<String, String>,
 ) -> Result<String, CliError> {
-    let connection = open_checked(
-        Path::new(&config.paths.state_db),
-        &crate::cli::current_schema_range(),
-        true,
-    )
-    .map_err(|_| CliError::Store)?;
+    let connection = crate::cli::open_checked_state(config)?;
 
     let now = unix_now();
     execute_compact_audit_tx(&connection, args.keep_rows, now)

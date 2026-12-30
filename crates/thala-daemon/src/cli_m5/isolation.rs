@@ -8,12 +8,11 @@
 //! store 錯→`CliError::Store`（退出 4）。
 
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Subcommand, ValueEnum};
 use serde_json::{json, Value};
-use thala_store::connection::{open_checked, StoreConnectionReceipt, StoreError};
+use thala_store::connection::{StoreConnectionReceipt, StoreError};
 use thala_store::facts::load_isolation_incidents;
 use thala_store::write::resolve_isolation_incident;
 
@@ -174,12 +173,7 @@ fn keyed_rows(
 }
 
 fn open_store(config: &DaemonConfig, want_write: bool) -> Result<StoreConnectionReceipt, CliError> {
-    open_checked(
-        Path::new(&config.paths.state_db),
-        &crate::cli::current_schema_range(),
-        want_write,
-    )
-    .map_err(|_| CliError::Store)
+    crate::cli::checked_store(config, want_write)
 }
 
 /// store 的拒絕原因（未知事故、相反裁決、claim 已結案不收 retry）先印到 stderr，再回 `REFUSED`。

@@ -324,8 +324,7 @@ fn repair_targets(config: &DaemonConfig, core: (u32, u32)) -> Vec<RepairTarget> 
 }
 
 fn claims(config: &DaemonConfig) -> Result<String, CliError> {
-    let connection = thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
-        .map_err(|_| CliError::Store)?;
+    let connection = crate::cli::read_only_store(config)?;
     let mut statement = connection
         .prepare("SELECT claim_id, closure_kind FROM claims ORDER BY claim_id")
         .map_err(|_| CliError::Store)?;

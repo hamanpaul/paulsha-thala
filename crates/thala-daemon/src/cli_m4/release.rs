@@ -54,7 +54,7 @@ pub(crate) fn run(
         &crate::release::daemon_schema_range(),
         !matches!(args.command, ReleaseCommand::Status),
     )
-    .map_err(|_| CliError::Store)?;
+    .map_err(CliError::store_open)?;
     if matches!(args.command, ReleaseCommand::Status) {
         let status = crate::monitor::m4::release::load(&connection).map_err(|_| CliError::Store)?;
         let runtime =

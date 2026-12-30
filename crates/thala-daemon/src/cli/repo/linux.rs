@@ -8,7 +8,7 @@ use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::time::Duration;
 use thala_git::cli::GitCli;
-use thala_store::connection::{open_checked, StoreConnectionReceipt};
+use thala_store::connection::StoreConnectionReceipt;
 
 mod add;
 mod remove;
@@ -27,12 +27,7 @@ pub(crate) fn config_lock(path: &Path, shared: bool) -> Result<File, CliError> {
 }
 
 fn database(config: &DaemonConfig) -> Result<StoreConnectionReceipt, CliError> {
-    open_checked(
-        Path::new(&config.paths.state_db),
-        &crate::cli::current_schema_range(),
-        false,
-    )
-    .map_err(|_| CliError::Store)
+    crate::cli::read_only_store(config)
 }
 
 #[allow(clippy::incompatible_msrv)]

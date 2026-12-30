@@ -59,7 +59,7 @@ pub(crate) fn run(
                 &adopt_schema_range(),
                 false,
             )
-            .map_err(|_| CliError::Store)?;
+            .map_err(CliError::store_open)?;
             let roots = vec![
                 (
                     thala_domain::projection::VolumeKind::State,

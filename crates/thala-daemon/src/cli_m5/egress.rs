@@ -6,7 +6,6 @@
 
 use std::collections::BTreeSet;
 use std::io::{self, Read};
-use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -93,12 +92,7 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
     }
 
     let service_uids = config.service_uid_set();
-    let connection = thala_store::connection::open_checked(
-        Path::new(&config.paths.state_db),
-        &crate::cli::current_schema_range(),
-        false,
-    )
-    .map_err(|_| CliError::Store)?;
+    let connection = crate::cli::read_only_store(config)?;
     super::trial::limit_scan_cache(&connection);
     // 全部 DB 讀取共享同一 snapshot；讀取失敗時尚未寫 doctor 或任何判定。
     let tx = connection
@@ -366,12 +360,7 @@ pub(super) fn run(config: &DaemonConfig) -> Result<String, CliError> {
         ));
     }
     if !fresh.is_empty() {
-        let writer = thala_store::connection::open_checked(
-            Path::new(&config.paths.state_db),
-            &crate::cli::current_schema_range(),
-            true,
-        )
-        .map_err(|_| CliError::Store)?;
+        let writer = crate::cli::open_checked_state(config)?;
         thala_store::write::record_egress_verdicts(&writer, &fresh).map_err(|_| CliError::Store)?;
     }
     drop(fresh);

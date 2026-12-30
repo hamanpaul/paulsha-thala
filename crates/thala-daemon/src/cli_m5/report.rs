@@ -96,8 +96,7 @@ pub(crate) fn run(
     if !config.repos.is_empty() {
         return Err(CliError::Rejected("M5 試跑報表需要單一 repo"));
     }
-    let connection = thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
-        .map_err(|_| CliError::Store)?;
+    let connection = crate::cli::read_only_store(config)?;
     // Refuse a missing freeze, a non-trial audit target or a trial/inject checkout before the sole
     // write exception (follow-up refresh requests).
     let Some((active, installed_at)) =

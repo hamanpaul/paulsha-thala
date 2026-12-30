@@ -342,6 +342,7 @@ pub(crate) enum CliError {
         pending_git_operations: Vec<String>,
     },
     Store,
+    StoreOpen(String),
     Io,
     /// A local read or Git query failed; `stage` names the step and `detail` is its error text,
     /// printed on stderr so a failing run can be diagnosed from its output alone.
@@ -362,12 +363,31 @@ pub(crate) enum CliError {
 }
 
 impl CliError {
+    pub(crate) fn store_open(error: StoreError) -> Self {
+        let reason = match error {
+            StoreError::MaintenanceInProgress => "資料庫維護中，請稍後重試".to_owned(),
+            StoreError::SchemaNewerThanBinary { db, max_known } if db > max_known => format!(
+                "資料庫 schema 較新（db={db}, binary_max={max_known}），請改用相符版本的 binary"
+            ),
+            // CLI 不執行 migration。低於可讀下限且未宣告 migrates_to 時，store 也回傳 TooNew。
+            StoreError::SchemaNewerThanBinary { .. } | StoreError::SchemaNeedsMigration { .. } => {
+                "資料庫需要 migration，請由 Core 升級".to_owned()
+            }
+            _ => return Self::Store,
+        };
+        Self::StoreOpen(reason)
+    }
+
     fn exit_code(&self) -> u8 {
         match self {
             Self::Input(_) => 2,
             Self::Rejected(_) | Self::ConfigRejected(_) => 3,
             Self::DrainTimeout { .. } => 5,
-            Self::Store | Self::Io | Self::IoAt { .. } | Self::DiscoveryUnavailable { .. } => 4,
+            Self::Store
+            | Self::StoreOpen(_)
+            | Self::Io
+            | Self::IoAt { .. }
+            | Self::DiscoveryUnavailable { .. } => 4,
             Self::Health { code, .. } => *code,
         }
     }
@@ -375,7 +395,7 @@ impl CliError {
     fn message(&self) -> &str {
         match self {
             Self::Input(message) | Self::Rejected(message) => message,
-            Self::ConfigRejected(message) => message,
+            Self::ConfigRejected(message) | Self::StoreOpen(message) => message,
             Self::Health { detail, .. } => detail,
             Self::DrainTimeout { .. } => "排空逾時",
             Self::Store => "資料庫操作失敗",
@@ -1402,9 +1422,8 @@ fn cancel(
     }
 }
 
-fn read_only_store(config: &DaemonConfig) -> Result<StoreConnectionReceipt, CliError> {
-    thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
-        .map_err(|_| CliError::Store)
+pub(crate) fn read_only_store(config: &DaemonConfig) -> Result<StoreConnectionReceipt, CliError> {
+    checked_store(config, false)
 }
 
 // monitor v3 保留原有格式。只有清單模式的 CLI 才從 claim 補回舊投影未記錄的 repo。
@@ -2126,8 +2145,7 @@ fn confirm_absent_job(
         job: JobId::from(job),
         attempt,
     };
-    let connection = thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
-        .map_err(|_| CliError::Store)?;
+    let connection = read_only_store(config)?;
     let claim: Option<String> = connection
         .query_row(
             "SELECT claim_id FROM jobs WHERE job_id = ?1 AND attempt = ?2",
@@ -3262,10 +3280,22 @@ fn json_output(value: &impl serde::Serialize) -> Result<String, CliError> {
     serde_json::to_string_pretty(value).map_err(|_| CliError::Store)
 }
 
-fn open_checked_state(config: &DaemonConfig) -> Result<StoreConnectionReceipt, CliError> {
-    let range = current_schema_range();
-    thala_store::connection::open_checked(Path::new(&config.paths.state_db), &range, true)
-        .map_err(|_| CliError::Store)
+pub(crate) fn open_checked_state(
+    config: &DaemonConfig,
+) -> Result<StoreConnectionReceipt, CliError> {
+    checked_store(config, true)
+}
+
+pub(crate) fn checked_store(
+    config: &DaemonConfig,
+    want_write: bool,
+) -> Result<StoreConnectionReceipt, CliError> {
+    thala_store::connection::open_checked(
+        Path::new(&config.paths.state_db),
+        &current_schema_range(),
+        want_write,
+    )
+    .map_err(CliError::store_open)
 }
 
 pub fn current_schema_range() -> thala_domain::release::SchemaRangeRecord {

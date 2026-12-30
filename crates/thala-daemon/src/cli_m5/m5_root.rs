@@ -33,12 +33,7 @@ fn uid_probe(config: &DaemonConfig, is_root: bool) -> Result<String, CliError> {
     if !is_root {
         return Err(CliError::Rejected("uid-probe 需要容器內 root"));
     }
-    let connection = thala_store::connection::open_checked(
-        std::path::Path::new(&config.paths.state_db),
-        &crate::cli::current_schema_range(),
-        false,
-    )
-    .map_err(|_| CliError::Store)?;
+    let connection = crate::cli::read_only_store(config)?;
     probe_leases(&connection, config, crate::isolation_run::run_probe)
 }
 

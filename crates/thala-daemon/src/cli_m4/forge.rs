@@ -2,7 +2,6 @@
 //! 實作的包只改本檔；`mod.rs` 的 match 與 cli.rs 分派已寫定。
 
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::cli::CliError;
@@ -23,12 +22,7 @@ pub(crate) fn run(
     if limit.is_none() && config.repos.is_empty() {
         return Ok(render_status(None, 0));
     }
-    let connection = thala_store::connection::open_checked(
-        Path::new(&config.paths.state_db),
-        &crate::cli::current_schema_range(),
-        false,
-    )
-    .map_err(|_| CliError::Store)?;
+    let connection = crate::cli::read_only_store(config)?;
     let pending = thala_store::facts::load_forge_refresh_requests(&connection, true)
         .map_err(|_| CliError::Store)?;
     let budget = limit

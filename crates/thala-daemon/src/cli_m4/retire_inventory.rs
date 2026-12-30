@@ -2,6 +2,7 @@
 use crate::{cli::CliError, config::DaemonConfig};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use std::path::Path;
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -133,8 +134,7 @@ fn inventory(
     })
 }
 pub(crate) fn run(config: &DaemonConfig) -> Result<String, CliError> {
-    let db = thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
-        .map_err(|_| CliError::Store)?;
+    let db = crate::cli::read_only_store(config)?;
     let tx = db.unchecked_transaction().map_err(|_| CliError::Store)?;
     let git = thala_git::cli::GitCli::open(&config.repo_dir).map_err(|error| CliError::IoAt {
         stage: "打開 Git 倉庫",

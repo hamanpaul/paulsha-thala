@@ -124,6 +124,28 @@ fn m7_cli_schema_errors_keep_store_exit_code_and_missing_db_message() {
             .unwrap();
         check(&message);
     }
+
+    // 相容表允許舊版讀取但不允許寫入，open_checked 回傳 SchemaNeedsMigration。
+    let conn = Connection::open(&db).unwrap();
+    conn.pragma_update(None, "user_version", max + 1).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE schema_compat(version INTEGER, min_reader INTEGER, min_writer INTEGER);",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO schema_compat VALUES(?1, ?2, ?1)",
+        (max + 1, max),
+    )
+    .unwrap();
+    drop(conn);
+    assert_eq!(
+        invoke(&config, &["refresh", "--skills"]),
+        (
+            4,
+            String::new(),
+            "資料庫需要 migration，請由 Core 升級\n".to_owned()
+        )
+    );
 }
 
 #[test]

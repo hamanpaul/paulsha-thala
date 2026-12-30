@@ -37,7 +37,7 @@ pub(super) fn refresh(
             &crate::cli::current_schema_range(),
             true,
         )
-        .map_err(|_| CliError::Store)?;
+        .map_err(CliError::store_open)?;
         for record in &follow_ups {
             thala_store::write::request_follow_up_issue_refresh(&writer, &record.issue)
                 .map_err(|_| CliError::Store)?;

@@ -10,7 +10,7 @@ use crate::config::DaemonConfig;
 use clap::ValueEnum;
 use rusqlite::OptionalExtension;
 use thala_domain::release::{DispatchGateReason, DispatchGateRecord};
-use thala_store::connection::{open_checked, StoreConnectionReceipt};
+use thala_store::connection::StoreConnectionReceipt;
 
 /// `thala drain` flags and the read-only status subcommand.
 #[derive(Debug, clap::Args)]
@@ -242,8 +242,7 @@ pub(crate) fn run(
 }
 
 fn open_database(config: &DaemonConfig) -> Result<StoreConnectionReceipt, CliError> {
-    let range = crate::cli::current_schema_range();
-    open_checked(Path::new(&config.paths.state_db), &range, true).map_err(|_| CliError::Store)
+    crate::cli::open_checked_state(config)
 }
 
 pub(crate) fn active_job_ids(

@@ -16,7 +16,7 @@ use thala_domain::intervention::{
     CommandClassRecord, InterventionActionKind, InterventionKind, OperatorActionClassKind,
     OperatorActionRecord, OperatorAuditVerdict, OpsChainReceipt, WitnessVerdict,
 };
-use thala_store::connection::{open_checked, StoreError};
+use thala_store::connection::StoreError;
 use thala_store::facts::{load_active_measurement_freeze, load_decisions, load_ops_chain_receipts};
 use thala_store::write::record_ops_chain_receipt;
 
@@ -135,12 +135,7 @@ fn handle_receipt(args: &ReceiptArgs, config: &DaemonConfig) -> Result<String, C
     validate_op_id(op)?;
     validate_head_hash(head)?;
 
-    let connection = open_checked(
-        Path::new(&config.paths.state_db),
-        &crate::cli::current_schema_range(),
-        true,
-    )
-    .map_err(|_| CliError::Store)?;
+    let connection = crate::cli::open_checked_state(config)?;
 
     let now = unix_now();
     match record_ops_chain_receipt(&connection, op, head, now) {

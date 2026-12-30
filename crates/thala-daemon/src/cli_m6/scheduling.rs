@@ -235,8 +235,7 @@ pub(super) fn cross_validate(
 pub(super) fn open_read(
     config: &DaemonConfig,
 ) -> Result<thala_store::connection::StoreConnectionReceipt, CliError> {
-    thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
-        .map_err(|_| CliError::Store)
+    crate::cli::read_only_store(config)
 }
 
 fn now_unix() -> u64 {
@@ -553,12 +552,7 @@ fn apply(
     };
     // 驗證失敗在此回傳，尚未開任何寫入連線。
     let (policy, warnings) = validated(config, file, text)?;
-    let connection = thala_store::connection::open_checked(
-        Path::new(&config.paths.state_db),
-        &crate::cli::current_schema_range(),
-        true,
-    )
-    .map_err(|_| CliError::Store)?;
+    let connection = crate::cli::open_checked_state(config)?;
     let now = now_unix();
     let recorded = thala_store::write::record_scheduling_policy_version(&connection, &policy, now)
         .map_err(|e| store_error(e, config, text))?;
@@ -597,12 +591,7 @@ fn deactivate(
     text: bool,
 ) -> Result<String, CliError> {
     let reason = NonEmptyString::new(reason).map_err(|_| CliError::Input("--reason 不得為空"))?;
-    let connection = thala_store::connection::open_checked(
-        Path::new(&config.paths.state_db),
-        &crate::cli::current_schema_range(),
-        true,
-    )
-    .map_err(|_| CliError::Store)?;
+    let connection = crate::cli::open_checked_state(config)?;
     let outcome = thala_store::write::deactivate_scheduling_policy(
         &connection,
         expected,

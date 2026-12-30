@@ -23,9 +23,7 @@ pub(crate) fn run(config: &DaemonConfig) -> Result<String, CliError> {
         || runtime_facts(config),
         || super::exit_gate::exit_gate_view(config).map(|(_, verdict)| verdict),
         || {
-            let connection =
-                thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
-                    .map_err(|_| CliError::Store)?;
+            let connection = crate::cli::read_only_store(config)?;
             let git =
                 thala_git::cli::GitCli::open(&config.repo_dir).map_err(|error| CliError::IoAt {
                     stage: "打開 Git 倉庫",
@@ -173,8 +171,7 @@ fn restore_owner(
 }
 
 fn runtime_facts(config: &DaemonConfig) -> Result<(bool, u32), CliError> {
-    let connection = thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
-        .map_err(|_| CliError::Store)?;
+    let connection = crate::cli::read_only_store(config)?;
     let runtime = crate::release::runtime_facts(&connection, config).map_err(|_| CliError::Io)?;
     Ok((runtime.drain_gate_active, runtime.active_jobs))
 }

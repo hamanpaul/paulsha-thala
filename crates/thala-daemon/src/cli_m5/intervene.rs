@@ -26,7 +26,7 @@ use thala_domain::intervention::{
     InterventionSourceKind, OperatorActionRecord, OperatorAuditVerdict,
 };
 use thala_domain::measurement::{cohort_item_key, TAXONOMY_REVISION};
-use thala_store::connection::{open_checked, StoreConnectionReceipt, StoreError};
+use thala_store::connection::{StoreConnectionReceipt, StoreError};
 use thala_store::facts::{
     load_active_measurement_freeze, load_claim_facts, load_derived_view, load_intervention,
     load_intervention_follow_ups, load_interventions,
@@ -241,12 +241,7 @@ fn handle_unclassified(
     if actions.is_empty() {
         return Err(ops_load_refused(OpsLoadError::Missing));
     }
-    let receipt = open_checked(
-        Path::new(&config.paths.state_db),
-        &crate::cli::current_schema_range(),
-        true,
-    )
-    .map_err(|_| CliError::Store)?;
+    let receipt = crate::cli::open_checked_state(config)?;
     let (command_map, taxonomy_revision) =
         match load_active_measurement_freeze(&receipt).map_err(|_| CliError::Store)? {
             Some((freeze, _)) => (freeze.command_map, freeze.taxonomy_revision),
@@ -603,12 +598,7 @@ fn kind_names(kinds: &BTreeSet<InterventionKind>) -> String {
 fn handle_follow_up(args: &FollowUpArgs, config: &DaemonConfig) -> Result<String, CliError> {
     validate_issue_number(&args.issue)?;
 
-    let receipt = open_checked(
-        Path::new(&config.paths.state_db),
-        &crate::cli::current_schema_range(),
-        true,
-    )
-    .map_err(|_| CliError::Store)?;
+    let receipt = crate::cli::open_checked_state(config)?;
     let frozen_repo = load_active_measurement_freeze(&receipt)
         .map_err(|_| CliError::Store)?
         .map(|(freeze, _)| freeze.source_repo);
@@ -769,9 +759,7 @@ fn handle_record(
     }
 
     // 開啟一次連線，讓載入問題、寫介入與寫 decision 同一條連線（record_intervention 內部再開 IMMEDIATE 交易）。
-    let range = crate::cli::current_schema_range();
-    let receipt = open_checked(Path::new(&config.paths.state_db), &range, true)
-        .map_err(|_| CliError::Store)?;
+    let receipt = crate::cli::open_checked_state(config)?;
 
     // `--answer FILE --question N`：比照 cli.rs decide 載入 derived view／claim facts，
     // 用 decision_for_answer 產生 Decision（origin=ManualRecovery），傳給 record_intervention。
@@ -836,12 +824,7 @@ fn handle_confirm_witness(
 ) -> Result<String, CliError> {
     let note = NonEmptyString::new(&args.note)
         .map_err(|_| CliError::Input("重設 witness 基線必須提供非空 note"))?;
-    let receipt = open_checked(
-        Path::new(&config.paths.state_db),
-        &crate::cli::current_schema_range(),
-        true,
-    )
-    .map_err(|_| CliError::Store)?;
+    let receipt = crate::cli::open_checked_state(config)?;
     let detected = load_intervention(&receipt, &args.intervention)
         .map_err(|_| CliError::Store)?
         .ok_or(CliError::Rejected("介入列不存在（REFUSED）"))?;
@@ -900,12 +883,7 @@ fn handle_retract(args: &RetractArgs, config: &DaemonConfig) -> Result<String, C
         ))?;
     let reason =
         NonEmptyString::new(&args.reason).map_err(|_| CliError::Input("沖銷原因不能為空"))?;
-    let receipt = open_checked(
-        Path::new(&config.paths.state_db),
-        &crate::cli::current_schema_range(),
-        true,
-    )
-    .map_err(|_| CliError::Store)?;
+    let receipt = crate::cli::open_checked_state(config)?;
     let written = retract_intervention(
         &receipt,
         &args.intervention,

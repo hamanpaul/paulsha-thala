@@ -334,8 +334,7 @@ pub fn spawn_wrapper_with_executable(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::from(stderr_log));
-    let child = child
-        .spawn()
+    let child = super::spawn_without_discovery_pipes(&mut child)
         .map_err(|error| LaunchError::Spawn(error.to_string()))?;
     windows_job::make_job_object_handle_noninheritable(&job)
         .map_err(|error| LaunchError::Platform(error.to_string()))?;

@@ -854,6 +854,11 @@ mod discovery_tests {
     use std::sync::{mpsc, Arc, Condvar, Mutex};
     use std::thread;
     use std::time::{Duration, Instant};
+    use thala_domain::authorization::AgentModel;
+    use thala_domain::digest::Digest;
+    use thala_domain::ids::{ClaimId, JobId, StageId};
+    use thala_domain::job::{JobIsolation, JobRef, LaunchKind, LaunchRecord, Shell};
+    use thala_domain::persona::Persona;
     use windows_sys::Win32::System::Threading::SuspendThread;
 
     #[derive(Default)]
@@ -971,17 +976,18 @@ mod discovery_tests {
         assert!(String::from_utf8_lossy(&output).contains("codex fake 0.1.0"));
     }
 
-    #[test]
-    fn windows_discovery_pipes_are_not_inherited_by_long_running_children() {
+    /// 探測管線已建立、探測程序還沒建立時，由另一個執行緒啟動長時間執行的子程序。
+    /// 沒有互斥時它會立即啟動並拿到寫入端；有互斥時要等寫入端關閉後才啟動。
+    fn assert_discovery_ends_beside(
+        start: impl FnOnce(
+                &std::path::Path,
+                BTreeMap<String, String>,
+                &std::path::Path,
+            ) -> std::process::Child
+            + Send
+            + 'static,
+    ) {
         let directory = tempfile::tempdir().unwrap();
-        let slow_scenario = directory.path().join("slow-scenario.json");
-        let normal_scenario = directory.path().join("normal-scenario.json");
-        std::fs::write(
-            &slow_scenario,
-            serde_json::json!({"sleep_ms": 30_000}).to_string(),
-        )
-        .unwrap();
-        std::fs::write(&normal_scenario, "{}").unwrap();
         let executable = current_executable_path().unwrap();
         let fake = executable
             .parent()
@@ -990,43 +996,38 @@ mod discovery_tests {
             .join("thala-fake-harness.exe");
         assert!(fake.is_file(), "fake harness binary is missing");
         let home = directory.path().to_string_lossy().into_owned();
-        let environment = |scenario: &std::path::Path| {
+        let environment = |name: &str, scenario: serde_json::Value| {
+            let path = directory.path().join(name);
+            std::fs::write(&path, scenario.to_string()).unwrap();
             BTreeMap::from([
                 ("HOME".to_owned(), home.clone()),
                 ("USERPROFILE".to_owned(), home.clone()),
                 ("THALA_FAKE_AS".to_owned(), "codex".to_owned()),
                 (
                     "THALA_FAKE_SCENARIO".to_owned(),
-                    scenario.to_string_lossy().into_owned(),
+                    path.to_string_lossy().into_owned(),
                 ),
             ])
         };
+        let slow = environment("slow.json", serde_json::json!({"sleep_ms": 30_000}));
+        let normal = environment("normal.json", serde_json::json!({}));
         let job = create_named_job_object(&format!(
-            r"Local\thala-discovery-inherit-{}",
-            std::process::id()
+            r"Local\thala-discovery-inherit-{}-{}",
+            std::process::id(),
+            directory.path().file_name().unwrap().to_string_lossy()
         ))
         .unwrap();
-        let mut long_running = std::process::Command::new(&fake);
-        long_running
-            .arg("--version")
-            .env_clear()
-            .envs(environment(&slow_scenario))
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        let (spawned_sender, spawned) = mpsc::channel();
+        let (started_sender, started) = mpsc::channel();
+        let (program, root) = (fake.clone(), directory.path().to_path_buf());
 
-        // 管線已建立、探測程序還沒建立時，另一個執行緒啟動長時間執行的子程序。
-        // 沒有互斥時它會立即啟動並拿到寫入端；有互斥時要等寫入端關閉後才啟動。
         let mut discovery = spawn_discovery_process_with_before_create_and_assignment(
             &fake.to_string_lossy(),
             &["--version".into()],
-            &environment(&normal_scenario),
+            &normal,
             &job,
             || {
                 thread::spawn(move || {
-                    let child = crate::platform::spawn_without_discovery_pipes(&mut long_running);
-                    let _ = spawned_sender.send(child);
+                    let _ = started_sender.send(start(&program, slow, &root));
                 });
                 thread::sleep(Duration::from_secs(1));
                 Ok(())
@@ -1034,10 +1035,9 @@ mod discovery_tests {
             |_| Ok(()),
         )
         .unwrap();
-        let mut long_running = spawned
+        let mut long_running = started
             .recv_timeout(Duration::from_secs(10))
-            .expect("long-running child was not started")
-            .unwrap();
+            .expect("long-running child was not started");
 
         let mut stdout = discovery.2.take().unwrap();
         let (output_sender, output) = mpsc::channel();
@@ -1054,6 +1054,72 @@ mod discovery_tests {
             .expect("discovery stdout must reach EOF while the long-running child is alive")
             .unwrap();
         assert!(String::from_utf8_lossy(&output).contains("codex fake 0.1.0"));
+    }
+
+    #[test]
+    fn windows_discovery_pipes_are_not_inherited_by_core() {
+        assert_discovery_ends_beside(|program, environment, _| {
+            let mut command = std::process::Command::new(program);
+            command
+                .arg("--version")
+                .env_clear()
+                .envs(environment)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            crate::platform::spawn_without_discovery_pipes(&mut command).unwrap()
+        });
+    }
+
+    #[test]
+    fn windows_discovery_pipes_are_not_inherited_by_job_wrapper() {
+        assert_discovery_ends_beside(|program, environment, root| {
+            let digest = Digest::of(&"discovery-pipes");
+            let launch = LaunchRecord {
+                format_version: 1,
+                job: JobRef {
+                    job: JobId::from("discovery-pipes"),
+                    attempt: 1,
+                },
+                claim: ClaimId::from("discovery-pipes"),
+                stage: StageId::from("discovery-pipes"),
+                persona: Persona::Builder,
+                kind: LaunchKind::Harness,
+                agent_model: AgentModel {
+                    harness: "codex".into(),
+                    model: "fake".into(),
+                },
+                shell: Shell::PowerShell,
+                shell_program: "pwsh".into(),
+                stage_contract_digest: digest,
+                input_manifest_digest: digest,
+                skill_list_digest: digest,
+                materialized_skills: Vec::new(),
+                skill_mount: root.join("mounts").to_string_lossy().into_owned(),
+                runtime_instance_id: "discovery-pipes".into(),
+                nonce: std::process::id().to_string(),
+                isolation: JobIsolation::SameUidOptIn,
+                worktree_path: None,
+                job_home: root.to_string_lossy().into_owned(),
+                argv: Vec::new(),
+                env: BTreeMap::new(),
+                uid_gid: None,
+                timeout_secs: 30,
+                launch_commit: None,
+                worktrees_before: std::collections::BTreeSet::new(),
+                seed_digests: BTreeMap::new(),
+                checkout_baseline_digest: None,
+                build_input: None,
+            };
+            crate::platform::windows::spawn_wrapper_with_executable(
+                program,
+                &root.join("launch.json").to_string_lossy(),
+                &root.join("daemon.json").to_string_lossy(),
+                &launch,
+                &environment,
+            )
+            .unwrap()
+        });
     }
 
     #[test]

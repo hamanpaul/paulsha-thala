@@ -335,6 +335,10 @@ fn append_repair_feedback(prompt: &mut String, facts: &ClaimFacts, stage: &Stage
     let text = serde_json::to_string_pretty(&feedback).expect("feedback serializes");
     prompt.push_str(&crate::feedback::scrub(&text, &BTreeMap::new()));
     prompt.push('\n');
+    prompt.push_str(r#"若待修復的 finding 與 spec 或 scope 衝突，或無法靠檔案變更滿足（例如僅要求改 commit 訊息），保留原檔案與 HEAD，請主 agent 決定。不要修改 spec、擴大範圍或為此建立空 commit。
+只在這兩種情況使用下列 payload，引用上方同一筆 evidence 與 finding 的原始 id，reason 必須寫明理由。kind 選 spec_conflict 或 not_fixable_by_file_changes。一次回報一筆，不得同時提交檔案變更。一般修復仍照常提交。
+{"blocker":{"kind":"spec_conflict","evidence":"<evidence>","finding":"<finding id>","reason":"<具體理由>"}}
+"#);
 }
 
 /// M5 出關 R101-B（F8）：本 stage 最新一次已收取的 builder attempt 若以 harvest 層失敗

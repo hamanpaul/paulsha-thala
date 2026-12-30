@@ -209,6 +209,29 @@ fn assert_repair((path, prompt): &(&str, String), present: &[&str], absent: &[&s
 
 /// (a) gate Fail → builder 無變更 → P1 的 gate 重跑仍 Fail：帶最新那次 gate 的 findings。
 #[test]
+fn m7_builder_blocker_contract_only_accompanies_repair_feedback() {
+    let (mut facts, _) = fixture("repair-blocker");
+    for (_, prompt) in builder_prompts(&facts) {
+        assert!(!prompt.contains("not_fixable_by_file_changes"));
+    }
+    seed_fixture_seq(&mut facts);
+    push_evidence(&mut facts, false, "review-blocker", 2, fail(REVIEW), 100);
+    for prompt in builder_prompts(&facts) {
+        assert_repair(
+            &prompt,
+            &[
+                REVIEW,
+                "review-blocker",
+                "spec_conflict",
+                "not_fixable_by_file_changes",
+                "\"blocker\"",
+            ],
+            &[],
+        );
+    }
+}
+
+#[test]
 fn m5_exit_p7_gate_refail_after_unchanged_builder_carries_latest_gate_findings() {
     let (mut facts, candidate) = fixture("claim-p7-gate-refail");
     seed_fixture_seq(&mut facts);

@@ -170,7 +170,9 @@ M4 以單一 Docker 容器部署（`tini` → `thala-init` → `thala-daemon` �
 
 `setup`、`drain`、`intake`、`budget`、`retention`、`forge`、`volume`、`restore` 在 clap 定義中標為 `hide = true`，不出現在 `thala --help` 的子命令列表，但仍可直接呼叫（`setup` 除外，仍是 stub）。`thala` 退出碼：2 為輸入錯誤、3 為拒絕、4 為資料庫或本機讀寫失敗、5 為 `drain --wait` 逾時；`health` 另用 1（unhealthy）與 2（degraded）。事件串流不是 CLI 子命令，屬 monitor 協定查詢（`MonitorQuery::Events`）。
 
-`retry_limit`（authorization 欄）為允許的 attempt 總數（含首次）；0 表示該 stage 不可執行（不得派工）。
+`retry_limit` 限制同一 stage 的重試計數。計數達上限就停止派工，設為 0 時連首次也不派。
+已預留但尚未啟動就被取代的 job 會占用 attempt 編號，不扣重試次數。例如 `retry_limit=1` 時，未啟動的 gate 第 1 次被取代後仍能派第 2 次。
+[Core 回歸測試](crates/thala-daemon/tests/m7_git_retry/core_loop_tests.rs) 同時核對 attempt 編號和重試計數。
 
 ### 測試
 

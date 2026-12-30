@@ -1342,23 +1342,19 @@ fn derive_core_step_for_tick_once(
                 .retain(|model| model.harness != "pi" || !excluded.contains_key(model));
         }
     }
-    let derive = |facts: &ClaimFacts, git: &mut GitCli| {
-        derive_core_step_with_gate(
-            Some(connection),
-            facts,
-            git,
-            &config.harness_tables,
-            &config.inherited_env,
-        )
-    };
+    // 冷卻只改變選模條件，各次推導都要能完成同一個 claim 的 Git 查詢。
+    let mut history = ConflictPreviewHistory::new(facts, git, Some(connection));
+    history.scrub_environment = Some(&config.inherited_env);
+    let derive =
+        |facts: &ClaimFacts| derive_core_step_with_history(facts, &history, &config.harness_tables);
     let mut derivation = if overlays.is_empty() {
-        derive(&available_facts, git)
+        derive(&available_facts)
     } else {
-        let kept_cooling = matches!(derive(&available_facts, git), Derivation::Continue(step)
+        let kept_cooling = matches!(derive(&available_facts), Derivation::Continue(step)
             if thala_domain::next_step::repair_kept_model(&available_facts, &step)
                 .is_some_and(|model| overlays.iter().any(|(cooling, _, _)| *cooling == model)));
         let mut overlaid = available_facts.into_owned();
-        let mut derive_overlaid = |overlaid: &mut ClaimFacts, retry_after_wait: bool| {
+        let derive_overlaid = |overlaid: &mut ClaimFacts, retry_after_wait: bool| {
             // The domain treats an allowed model without a subscription row as
             // available when it is the first candidate, but only picks a row
             // that says so as the alternative for an unavailable one. Mirror
@@ -1440,7 +1436,7 @@ fn derive_core_step_for_tick_once(
                         Some(row.five_hour_reset_unix.map_or(*until, |v| v.max(*until)));
                 }
             }
-            derive(overlaid, git)
+            derive(overlaid)
         };
         let first = derive_overlaid(&mut overlaid, kept_cooling);
         let needs_wait = !kept_cooling
@@ -1461,6 +1457,11 @@ fn derive_core_step_for_tick_once(
             first
         }
     };
+    // GitHistoryPort 以空 tip 或 false 表示查無資料。查詢未執行時，這些值不可靠，
+    // 不能讓 PlanInvalid 取代預留中的 gate 或觸發重派，留給下一輪重新推導。
+    if let Some(error) = history.query_error.take() {
+        return Err(git_error(error));
+    }
     if let Derivation::Continue(step) = &mut derivation {
         for trace in step.selection_traces.values_mut() {
             trace.excluded.extend(
@@ -1482,6 +1483,7 @@ fn derive_core_step(
     derive_core_step_with_gate(None, facts, git, harness_tables, &BTreeMap::new())
 }
 
+#[cfg(test)]
 fn derive_core_step_with_gate(
     connection: Option<&Connection>,
     facts: &ClaimFacts,
@@ -1491,8 +1493,15 @@ fn derive_core_step_with_gate(
 ) -> Derivation {
     let mut history = ConflictPreviewHistory::new(facts, git, connection);
     history.scrub_environment = Some(environment);
-    let initial =
-        thala_domain::next_step::derive_next_step(facts, &history, &DeterministicFallback);
+    derive_core_step_with_history(facts, &history, harness_tables)
+}
+
+fn derive_core_step_with_history(
+    facts: &ClaimFacts,
+    history: &dyn thala_domain::ports::GitHistoryPort,
+    harness_tables: &[HarnessCommandTable],
+) -> Derivation {
+    let initial = thala_domain::next_step::derive_next_step(facts, history, &DeterministicFallback);
     let Derivation::Continue(step) = initial else {
         return initial;
     };
@@ -1572,7 +1581,7 @@ fn derive_core_step_with_gate(
             })
         });
     }
-    thala_domain::next_step::derive_next_step(&eligible_facts, &history, &DeterministicFallback)
+    thala_domain::next_step::derive_next_step(&eligible_facts, history, &DeterministicFallback)
 }
 
 /// How often a persistent, identical lookup failure is summarized on stderr.
@@ -1715,6 +1724,7 @@ static LOOKUP_FAILURES: std::sync::Mutex<LookupFailureLog> =
 
 struct ConflictPreviewHistory<'a> {
     git: &'a GitCli,
+    query_error: Cell<Option<thala_git::cli::GitCliError>>,
     scrub_environment: Option<&'a BTreeMap<String, String>>,
     connection: Option<&'a Connection>,
     merge_intent: io::Result<Option<thala_domain::merge_queue::MergeIntentRecord>>,
@@ -1787,6 +1797,7 @@ impl<'a> ConflictPreviewHistory<'a> {
             .collect();
         Self {
             git,
+            query_error: Cell::new(None),
             scrub_environment: None,
             connection,
             merge_intent,
@@ -1804,19 +1815,27 @@ impl<'a> ConflictPreviewHistory<'a> {
 impl thala_domain::ports::GitHistoryPort for ConflictPreviewHistory<'_> {
     fn tip(
         &self,
-        repo: &thala_domain::ids::RepoId,
+        _repo: &thala_domain::ids::RepoId,
         branch: &thala_domain::ids::BranchName,
     ) -> thala_domain::ids::CommitId {
-        thala_domain::ports::GitHistoryPort::tip(self.git, repo, branch)
+        self.git.branch_tip(branch).unwrap_or_else(|error| {
+            self.query_error.set(Some(error));
+            thala_domain::ids::CommitId::from("")
+        })
     }
 
     fn contains(
         &self,
-        repo: &thala_domain::ids::RepoId,
+        _repo: &thala_domain::ids::RepoId,
         branch: &thala_domain::ids::BranchName,
         commit: &thala_domain::ids::CommitId,
     ) -> bool {
-        thala_domain::ports::GitHistoryPort::contains(self.git, repo, branch, commit)
+        self.git
+            .branch_contains(branch, commit)
+            .unwrap_or_else(|error| {
+                self.query_error.set(Some(error));
+                false
+            })
     }
 
     fn tree_of(&self, commit: &thala_domain::ids::CommitId) -> Option<thala_domain::ids::TreeId> {
@@ -12199,6 +12218,10 @@ mod m5_exit_p10b_tests;
 #[cfg(test)]
 #[path = "../tests/m5_r102_f20/core_loop_tests.rs"]
 mod m5_r102_f20_tests;
+
+#[cfg(test)]
+#[path = "../tests/m7_git_retry/core_loop_tests.rs"]
+mod m7_git_retry_tests;
 
 #[cfg(test)]
 #[path = "../tests/m5_v8_merge_queue/core_loop_tests.rs"]

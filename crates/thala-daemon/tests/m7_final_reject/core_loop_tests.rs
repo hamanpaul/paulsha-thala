@@ -93,3 +93,65 @@ fn m7_final_reject_closes_head_and_advances_queue() {
         Some(base)
     );
 }
+
+#[test]
+fn m7_final_approval_cannot_be_overridden_by_a_queued_reject() {
+    let mut fixture = RepoFixture::init(false);
+    let db = thala_store::connection::open_fixture_in_memory().unwrap();
+    let base = fixture.cli.resolve_ref("refs/heads/main").unwrap().unwrap();
+    let first = queue_claim(&mut fixture, &db, "first", &base, b"a\n", true, false);
+    let config = m4_fixture_config(&fixture, &first);
+    std::fs::create_dir_all(&config.paths.skills_root).unwrap();
+    std::fs::create_dir_all(&config.paths.skill_cache_root).unwrap();
+    let mut tips = TargetTipWatch::default();
+    tick(&db, &config, &mut fixture, &mut tips);
+    let claim = &first.claim.id;
+    let question = Question::FinalApproval(first.ship_candidates[0].id.clone());
+    let view = load_derived_view(&db, claim).unwrap().unwrap();
+    assert!(view.questions.contains(&question));
+
+    let request = AnswerRequest {
+        claim: claim.clone(),
+        question,
+        answer: AnswerRecord::Approve,
+        origin: DecisionOrigin::MainAgentCli,
+    };
+    let approved = request_answer(&db, &request).unwrap();
+    let rejected = request_answer(
+        &db,
+        &AnswerRequest {
+            answer: AnswerRecord::Reject {
+                reason: NonEmptyString::new("較晚送達的拒絕").unwrap(),
+            },
+            ..request
+        },
+    )
+    .unwrap();
+    tick(&db, &config, &mut fixture, &mut tips);
+    let facts = load_claim_facts(&db, claim).unwrap();
+    assert!(facts.claim.closure.is_none(), "{:?}", facts.claim.closure);
+    assert!(facts.merge_queue.is_head);
+    assert!(facts.decisions.iter().any(|decision| {
+        decision.id == DecisionId::from(format!("answer-{approved}"))
+            && matches!(decision.kind, DecisionKind::FinalApproval(_))
+    }));
+
+    // 下一輪從持久資料重讀，前一輪已失效的回答不得重新結案。
+    tick(&db, &config, &mut fixture, &mut TargetTipWatch::default());
+    let facts = load_claim_facts(&db, claim).unwrap();
+    assert!(!matches!(facts.claim.closure, Some(Closure::Reject { .. })));
+    assert!(!facts
+        .decisions
+        .iter()
+        .any(|decision| { decision.id == DecisionId::from(format!("answer-{rejected}")) }));
+    for (id, expected) in [(approved, "applied"), (rejected, "question_not_open")] {
+        let outcome: String = db
+            .query_row(
+                "SELECT outcome FROM answer_requests WHERE request_id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(outcome, expected);
+    }
+}

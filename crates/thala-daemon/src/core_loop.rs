@@ -10283,24 +10283,25 @@ mod cleanup {
         )
     }
 
+    fn pending_branch_claims(connection: &Connection) -> io::Result<Vec<String>> {
+        let mut statement = connection
+            .prepare(
+                "SELECT DISTINCT claim_id FROM worktrees WHERE deleted_seq IS NOT NULL AND branch IS NOT NULL AND branch LIKE 'thala/%' ORDER BY claim_id",
+            )
+            .map_err(store_error)?;
+        let rows = statement
+            .query_map([], |row| row.get(0))
+            .map_err(store_error)?;
+        rows.collect::<Result<_, _>>().map_err(store_error)
+    }
+
     /// Apply Core-owned Git operations after the daemon has durably retired and removed a worktree.
     pub(super) fn run(
         connection: &Connection,
         config: &DaemonConfig,
         checkouts: &mut TickGit,
     ) -> io::Result<()> {
-        let claims = {
-            let mut statement = connection
-                .prepare(
-                    "SELECT DISTINCT claim_id FROM worktrees WHERE deleted_seq IS NOT NULL AND branch IS NOT NULL AND branch LIKE 'thala/%' ORDER BY claim_id",
-                )
-                .map_err(|error| io::Error::other(error.to_string()))?;
-            let rows = statement
-                .query_map([], |row| row.get::<_, String>(0))
-                .map_err(|error| io::Error::other(error.to_string()))?;
-            rows.collect::<Result<Vec<_>, _>>()
-                .map_err(|error| io::Error::other(error.to_string()))?
-        };
+        let claims = pending_branch_claims(connection)?;
         reconcile_pending_candidate_refs(connection, checkouts)?;
         for claim in claims {
             let claim = thala_domain::ids::ClaimId::from(claim);
@@ -10961,6 +10962,88 @@ mod cleanup {
 
     fn store_error(error: impl std::fmt::Display) -> io::Error {
         io::Error::other(error.to_string())
+    }
+
+    #[cfg(test)]
+    mod selection_tests {
+        use super::*;
+
+        // 只替換清單查詢的輸入。欄位取自正式 migration，完整回收流程另由 m5_exit_cleanup 與 worktree 驗證。
+        fn history() -> Connection {
+            let db = thala_store::connection::open_fixture_in_memory().unwrap();
+            for table in [
+                "claims",
+                "candidate_refs",
+                "evidence",
+                "ship_candidates",
+                "worktrees",
+                "git_operations",
+            ] {
+                db.execute_batch(&format!(
+                    "CREATE TEMP TABLE {table} AS SELECT * FROM main.{table} WHERE 0"
+                ))
+                .unwrap();
+            }
+            db
+        }
+
+        #[test]
+        fn retained_refs_do_not_load_facts_but_pending_recycle_still_does() {
+            let db = history();
+            db.execute_batch(
+                "INSERT INTO claims(claim_id, closure_kind) VALUES ('c','cancelled'), ('d','cancelled');
+                 INSERT INTO candidate_refs(claim_id, candidate_id, retain_until_unix)
+                 VALUES ('c','a',1), ('c','b',1), ('c','c',1), ('c','d',1), ('c','e',2),
+                        ('d','f',1), ('d','g',1);
+                 INSERT INTO evidence(claim_id, subject_kind, subject_id, subject_right_id)
+                 VALUES ('c','candidate','a',NULL), ('c','candidate_pair','b','c'),
+                        ('c','ship_candidate','ship',NULL), ('d','candidate','f',NULL),
+                        ('c','candidate','g',NULL), ('d','spec','g',NULL);
+                 INSERT INTO ship_candidates(claim_id, ship_candidate_id, source_candidate_id)
+                 VALUES ('c','ship','d');",
+            ).unwrap();
+            let due = |now| expired_candidate_ref_claims(&db, now).unwrap();
+            assert_eq!(due(1), [thala_domain::ids::ClaimId::from("d")]);
+            assert_eq!(due(2).len(), 2, "同張 claim 另有一個 ref 剛到期");
+            db.execute(
+                "INSERT INTO git_operations(claim_id,kind,candidate_id)
+                        VALUES ('c','recycle_candidate_ref','a')",
+                [],
+            )
+            .unwrap();
+            assert_eq!(due(1).len(), 2, "即使被引用也要對帳未完成的操作");
+        }
+
+        #[test]
+        fn deleted_branches_use_the_last_operation_per_claim_and_branch() {
+            let db = history();
+            db.execute_batch(
+                "INSERT INTO worktrees(claim_id,branch,deleted_seq) VALUES
+                 ('c','thala/c/a',1), ('c','thala/c/b',1), ('c','thala/c/live',NULL),
+                 ('c','external/c',1), ('d','thala/d/a',1);
+                 INSERT INTO git_operations(claim_id, kind, target_branch, requested_seq, operation_id, result_kind)
+                 VALUES ('c','delete_branch','thala/c/a',1,'a','succeeded'),
+                        ('c','delete_branch','thala/c/a',2,'b',NULL),
+                        ('c','delete_branch','thala/c/b',1,'c','succeeded'),
+                        ('c','delete_branch','thala/d/a',1,'d','succeeded');",
+            ).unwrap();
+            let pending = || pending_branch_claims(&db).unwrap();
+            assert_eq!(pending(), ["c", "d"]);
+            let fail = |code: &str| {
+                let failure = GitOperationFailure::ProviderRejected {
+                    code: code.to_owned(),
+                    message: "測試".into(),
+                };
+                db.execute("UPDATE git_operations SET result_kind='failed', failure_json=?1 WHERE operation_id='b'",
+                           [serde_json::to_string(&failure).unwrap()]).unwrap();
+            };
+            fail(DELETE_BRANCH_RETRYABLE_CODE);
+            assert_eq!(pending(), ["c", "d"]);
+            fail("permanent");
+            assert_eq!(pending(), ["d"]);
+            db.execute("UPDATE git_operations SET result_kind='succeeded', failure_json=NULL WHERE operation_id='b'", []).unwrap();
+            assert_eq!(pending(), ["d"]);
+        }
     }
 
     /// b0freezewire：keep_pending 的 job 以已提交的選模紀錄呈現；不需要 Git 子程序。

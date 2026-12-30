@@ -2946,7 +2946,14 @@ fn load_claim_base(
     let unresolved_isolation_incidents =
         m5::load_claim_unresolved_isolation_incidents(connection, id)?;
     let isolation_retried_attempts = m5::load_claim_isolation_retried_attempts(connection, id)?;
-    let authorization_revisions = scheduling::load_authorization_revisions(connection, id)?;
+    let (authorization_revisions, automatic) = scheduling::authorization_sources(
+        connection,
+        id,
+        authorization_latest_seq.is_some() && spawn_record.is_some(),
+    )?;
+    let authorization_latest_automatic = automatic || decisions.iter().any(|decision| {
+        matches!(decision.kind, DecisionKind::AuthorizationChanged { version } if version == authorization_latest_version)
+    });
     let mut gates = Vec::new();
     let mut gate_sources = BTreeMap::new();
     visit_gate_records(connection, &claim.repo, &mut |record| {
@@ -2979,6 +2986,7 @@ fn load_claim_base(
         authorization_latest_version,
         latest_authorization,
         authorization_latest_seq,
+        authorization_latest_automatic,
         plan_adoption_authorization,
         authorization,
         plan,
@@ -3009,6 +3017,7 @@ fn load_claim_base(
         cleanup_candidate_references,
         exited_process_trees: BTreeSet::new(),
         launch_pending_jobs: BTreeSet::new(),
+        api_reserved_jobs: BTreeSet::new(),
         adopted_skill_list: None,
         child_spawns,
         spawn_record,
@@ -3109,7 +3118,13 @@ fn load_latest_snapshots(
             StoreError::InvalidData(format!("snapshot kind {kind_name} 錯誤：{error}"))
         })?;
         let mut rows = statement.query([kind_name.as_str()])?;
-        while let Some(row) = rows.next()? {
+        while let Some(row) = rows.next().map_err(|error| {
+            if kind == SnapshotKind::Quota {
+                runtime_snapshots::locate_unreadable(connection, &kind_name, error)
+            } else {
+                error.into()
+            }
+        })? {
             let id: String = row.get(0)?;
             if matches!(
                 kind,
@@ -3652,7 +3667,10 @@ fn load_stored_subscriptions(
     )?;
     let mut rows = statement.query([])?;
     let mut subscriptions = BTreeMap::<(String, AgentModel), SubscriptionAvailability>::new();
-    while let Some(row) = rows.next()? {
+    while let Some(row) = rows
+        .next()
+        .map_err(|error| runtime_snapshots::locate_unreadable(connection, "quota", error))?
+    {
         let body: SnapshotBody = decode(&text_column(row, 0)?)?;
         if let SnapshotBody::Quota(value) = body {
             subscriptions
@@ -3791,6 +3809,31 @@ pub(crate) fn api_budget_version(budget_id: &str) -> Option<u32> {
 pub fn load_api_budget_remaining_by_profile(
     connection: &Connection,
 ) -> Result<BTreeMap<String, Units>, StoreError> {
+    Ok(load_api_budget_by_profile(connection)?
+        .into_iter()
+        .map(|(profile, budget)| (profile, budget.remaining_after_release(Units(0))))
+        .collect())
+}
+
+pub struct ApiProfileBudgetFacts {
+    limit: Units,
+    consumed: Units,
+    overrun: Units,
+}
+
+impl ApiProfileBudgetFacts {
+    /// 先扣回本次預留，再套用現役總上限，避免上限降低或超支時高估餘額。
+    pub fn remaining_after_release(&self, reserved: Units) -> Units {
+        let Some(consumed) = self.consumed.0.checked_sub(reserved.0) else {
+            return Units(0);
+        };
+        thala_domain::budget::api_profile_remaining(self.limit, Units(consumed), self.overrun)
+    }
+}
+
+pub fn load_api_budget_by_profile(
+    connection: &Connection,
+) -> Result<BTreeMap<String, ApiProfileBudgetFacts>, StoreError> {
     let mut statement = connection.prepare(
         "SELECT DISTINCT provider FROM budgets
          WHERE scope = 'api' AND provider LIKE 'pi:%' AND unit_kind = 'kilo_tokens'
@@ -3854,11 +3897,11 @@ pub fn load_api_budget_remaining_by_profile(
             .map_err(|_| StoreError::InvalidData("API budget overrun 超出範圍".into()))?;
         profiles.insert(
             profile.to_owned(),
-            thala_domain::budget::api_profile_remaining(
-                Units(active_limit),
-                Units(consumed),
-                Units(overrun),
-            ),
+            ApiProfileBudgetFacts {
+                limit: Units(active_limit),
+                consumed: Units(consumed),
+                overrun: Units(overrun),
+            },
         );
     }
     Ok(profiles)

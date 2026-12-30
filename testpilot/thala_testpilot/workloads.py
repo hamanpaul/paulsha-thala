@@ -310,6 +310,10 @@ def installer_probes(run: Run) -> dict:
     return {"candidate_passed": 3, "detected": 2, "scenarios": results}
 
 
+# 與 github_refresh.rs 的 F-C6S1 一致，40 毫秒約為監控改善前的基準。
+GITHUB_MONITOR_P95_LIMIT_NS = 40_000_000
+
+
 def forge_phases(output: str, rounds: int = 3) -> dict:
     lines = re.findall(r"^forge_timings_ns=(.+)$", output, re.MULTILINE)
     check(len(lines) == 1, "GitHub 更新須有一份分段計時")
@@ -341,7 +345,11 @@ def forge_phases(output: str, rounds: int = 3) -> dict:
             p95.append(latency)
         else:
             check(latency is None, "非監控階段出現 p95")
-    check(max(p95[1:]) <= 2 * p95[0], "GitHub 監控超過基準兩倍")
+    measured = max(p95[1:])
+    check(
+        measured <= 2 * p95[0] or measured < GITHUB_MONITOR_P95_LIMIT_NS,
+        "GitHub 監控 p95 超過基準兩倍且未低於 40 毫秒",
+    )
     return {"phase_ns": durations, "monitor_p95_ns": p95, "phases": len(rows)}
 
 

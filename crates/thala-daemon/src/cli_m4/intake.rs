@@ -1,6 +1,7 @@
 //! Intake gate controls (spec §5.7).
 
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::path::Path;
 
 use crate::cli::CliError;
@@ -28,13 +29,7 @@ pub(crate) fn run(
 ) -> Result<String, CliError> {
     match args.command {
         IntakeCommand::Close => {
-            let range = crate::cli::current_schema_range();
-            let connection = thala_store::connection::open_checked(
-                Path::new(&config.paths.state_db),
-                &range,
-                true,
-            )
-            .map_err(|_| CliError::Store)?;
+            let connection = crate::cli::open_checked_state(config)?;
             thala_store::write::set_dispatch_gate_checked(
                 &connection,
                 DispatchGateReason::IntakeClosed,
@@ -51,13 +46,7 @@ pub(crate) fn run(
             Ok("intake 已關閉".to_owned())
         }
         IntakeCommand::Open => {
-            let range = crate::cli::current_schema_range();
-            let connection = thala_store::connection::open_checked(
-                Path::new(&config.paths.state_db),
-                &range,
-                true,
-            )
-            .map_err(|_| CliError::Store)?;
+            let connection = crate::cli::open_checked_state(config)?;
             thala_store::write::set_dispatch_gate_checked(
                 &connection,
                 DispatchGateReason::IntakeClosed,

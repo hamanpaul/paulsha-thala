@@ -190,6 +190,15 @@ impl CtlTarget {
             })
             .collect()
     }
+    pub(in crate::installer) fn seed_bundle(&self) -> Result<(), InstallerError> {
+        let bundle = self.state.join("fixture.bundle");
+        self.command(&[
+            "seed-repo",
+            "--if-same",
+            bundle.to_str().ok_or(InstallerError::OutsideRoot)?,
+        ])?;
+        Ok(())
+    }
     pub(in crate::installer) fn install_mode(
         &self,
         progress: &InstallProgressRecord,
@@ -234,12 +243,7 @@ impl InstallTargetPort for CtlTarget {
         self.install_mode(progress, mode)
     }
     fn seed_repo(&self) -> Result<(), InstallerError> {
-        let bundle = self.state.join("fixture.bundle");
-        self.command(&[
-            "seed-repo",
-            "--if-same",
-            bundle.to_str().ok_or(InstallerError::OutsideRoot)?,
-        ])?;
+        self.seed_bundle()?;
         self.command(&["reload"])?;
         Ok(())
     }

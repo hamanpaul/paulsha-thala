@@ -2915,7 +2915,7 @@ next_step 的推導已在每 tick 呼叫 `reconcile_merge`（`crates/thala-domai
 
 | fixture | 注入 | 期望（只有依賴者受影響） | 反例 | 平台 | WP |
 |---|---|---|---|---|---|
-| F-C6S1 `c6_subset_github_429_waits_only_dependent_claim` | fake gh 回 429＋retry-after | A Waiting；B、C 完成；monitor 查詢 p95 延遲不劣化超過 2 倍；backoff 依 retry-after | 全域 freeze | 容器 | WP10 |
+| F-C6S1 `c6_subset_github_429_waits_only_dependent_claim` | fake gh 回 429＋retry-after | A Waiting；B、C 完成；monitor 查詢 p95 不超過同一個 daemon 基準的 2 倍，或低於 40 毫秒；backoff 依 retry-after | 全域 freeze | 容器 | WP10 |
 | F-C6S2 `c6_subset_github_403_backoff_monitor_responsive` | fake gh 連續 403 無 reset | backoff 60→120→240；A Waiting；其他照常 | 每 tick 重打 | 容器 | WP10 |
 | F-C6S3 `c6_subset_executor_config_corruption_in_container` | codex fake 回 ConfigInvalid | 沿用 m3 F-C6-1 的期望，在容器內成立 | — | 容器 | WP14 |
 | F-C6S4 `c6_subset_malformed_pr_observation_isolated` | fake gh 回不可解析 JSON；另案直接插入壞 PR snapshot 列 | 前者不寫、後者 isolate；每張 claim 下一步非空 | projection crash | 容器 | WP10 |

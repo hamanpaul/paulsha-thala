@@ -2,18 +2,17 @@
 //! `trial isolation list`（host 經 `thala-ctl exec trial isolation …` 以 thala-core 執行）。
 //!
 //! resolve 只呼叫 store 的 [`resolve_isolation_incident`]：裁決與 job／claim 收尾在 store 同一交易完成，
-//! 重送相同裁決冪等、相反裁決 `REFUSED`；現場清理由 root daemon 執行（ISO-4），本 CLI 不做任何 root 動作。
+//! 重送相同裁決冪等，相反裁決 `REFUSED`。現場清理由 daemon 執行（ISO-4），本 CLI 不做任何 root 動作。
 //! hook 傳入的 `THALA_OP_ID` 由 store 寫進 withdraw 撤回 decision 的 `decision_clock.op_id`。
 //! 回傳：用法錯→`CliError::Input`（退出 2）、`REFUSED`→`CliError::Rejected`（退出 3）、
 //! store 錯→`CliError::Store`（退出 4）。
 
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Subcommand, ValueEnum};
 use serde_json::{json, Value};
-use thala_store::connection::{open_checked, StoreConnectionReceipt, StoreError};
+use thala_store::connection::{StoreConnectionReceipt, StoreError};
 use thala_store::facts::load_isolation_incidents;
 use thala_store::write::resolve_isolation_incident;
 
@@ -29,12 +28,12 @@ pub(super) struct IsolationArgs {
 
 #[derive(Debug, Subcommand)]
 enum IsolationCommand {
-    /// owner 裁決隔離事故；重送相同裁決冪等，相反裁決 REFUSED。現場清理由 root daemon 執行。
+    /// owner 裁決隔離事故。重送相同裁決冪等，相反裁決 REFUSED。現場清理由 daemon 執行。
     Resolve {
         /// 隔離事故 id（見 `trial isolation list`）。
         #[arg(long)]
         incident: String,
-        /// retry：讓事故 attempt 不再是 current，Core 之後推導新 attempt；withdraw：撤回並結案 claim。
+        /// retry 讓事故 attempt 不再是 current，由 Core 推導新 attempt。withdraw 撤回並結案 claim。
         #[arg(long, value_enum)]
         resolution: Resolution,
         /// 裁決說明（非空；host ops 紀錄只記旗標名）。
@@ -102,7 +101,7 @@ fn resolve(
         "incident": incident,
         "resolution": resolution.as_str(),
         "resolved_seq": resolved_seq.0,
-        "訊息": "已記錄裁決；現場清理由 root daemon 執行",
+        "訊息": "已記錄裁決，現場清理由 daemon 執行",
     }))
 }
 
@@ -174,12 +173,7 @@ fn keyed_rows(
 }
 
 fn open_store(config: &DaemonConfig, want_write: bool) -> Result<StoreConnectionReceipt, CliError> {
-    open_checked(
-        Path::new(&config.paths.state_db),
-        &crate::cli::current_schema_range(),
-        want_write,
-    )
-    .map_err(|_| CliError::Store)
+    crate::cli::checked_store(config, want_write)
 }
 
 /// store 的拒絕原因（未知事故、相反裁決、claim 已結案不收 retry）先印到 stderr，再回 `REFUSED`。

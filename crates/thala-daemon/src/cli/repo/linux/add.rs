@@ -152,7 +152,7 @@ pub(super) fn run(
     let forge: Option<ForgeAccessRecord> = forge_path
         .map(read_json)
         .transpose()
-        .map_err(io_at("讀取 forge 設定"))?;
+        .map_err(config_at("讀取 forge 設定"))?;
     if forge.as_ref().is_some_and(|a| {
         !crate::github::forge_enabled(a)
             || a.token_file.is_empty()
@@ -163,8 +163,15 @@ pub(super) fn run(
         return Err(CliError::Input("forge 設定或 token_file 相對路徑無效"));
     }
     let registered = next.repos.iter().find(|r| r.repo_id == id);
+    let retained = if registered.is_none() {
+        remove::retained_checkout(path, &id)?
+    } else {
+        None
+    };
+    let reuse = retained.is_some();
     let dest = registered
         .map(|r| PathBuf::from(&r.repo_dir))
+        .or(retained)
         .unwrap_or_else(|| {
             parent(Path::new(&config.paths.state_dir))
                 .join("git")
@@ -187,7 +194,7 @@ pub(super) fn run(
         next.repos.push(entry.clone());
     }
     next.validate()
-        .map_err(|e| CliError::ConfigRejected(e.to_string()))?;
+        .map_err(|e| CliError::ConfigRejected(crate::cli::config_diagnostic(&e)))?;
     next.scoped_repo(&entry, true)
         .map_err(io_at("檢查種入目錄"))?;
     let existing = match fs::read_dir(&dest) {
@@ -200,6 +207,7 @@ pub(super) fn run(
         (None, seed(&next, &id, source, true)?)
     } else {
         if already
+            || reuse
             || database(config)?
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM claims WHERE repo=?1)",

@@ -4310,10 +4310,7 @@ pub(crate) fn dispatch_job_tx(
         }
 
         if let Some((budget, api_reserve)) = api_budget {
-            let reservation = thala_domain::ids::ReservationId::from(format!(
-                "api:{}:{}",
-                record.job.r#ref.job, record.job.r#ref.attempt
-            ));
+            let reservation = thala_domain::budget::api_reservation_id(&record.job.r#ref);
             let estimate = LedgerEntry {
                 id: LedgerEntryId::from(format!(
                     "{}:{}:api-estimate",
@@ -4356,7 +4353,7 @@ pub(crate) fn dispatch_job_tx(
                     record.job.r#ref.job.as_ref(),
                     record.job.r#ref.attempt,
                     budget.id.as_ref(),
-                    format!("api:{}:{}", record.job.r#ref.job, record.job.r#ref.attempt),
+                    api_reserved.reservation.as_ref(),
                     api_profile.unwrap_or_default(),
                 ],
             )?)?;
@@ -6855,7 +6852,7 @@ fn job_usage_settlement_tx(
                 "job API reservation 的 budget 類型不一致".into(),
             ));
         }
-        if reservation_id != format!("api:{}:{}", usage.job.job, usage.job.attempt) {
+        if reservation_id != thala_domain::budget::api_reservation_id(&usage.job).as_ref() {
             return Err(StoreError::InvalidData(
                 "job API reservation id 與 attempt 不一致".into(),
             ));

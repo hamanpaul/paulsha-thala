@@ -2057,6 +2057,10 @@ pub enum Question {
         evidence: EvidenceId,
         finding: String,
     },
+    BuilderBlocker {
+        job: JobRef,
+        blocker: crate::job::BuilderBlockerRecord,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -2953,9 +2957,17 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
     for job in &contract_violation_jobs {
         retry_jobs.insert(job, (None, true));
     }
+    // 有效回報仍保留 CandidateNotRetained 供回收 worktree，並不消耗修復次數。
+    let reported = applied_results
+        .iter()
+        .filter(|result| result.outcome.builder_blocker().is_some())
+        .map(|result| &result.binding.job)
+        .collect::<BTreeSet<_>>();
     for decision in &facts.decisions {
         if let DecisionKind::CandidateNotRetained { job, .. } = &decision.kind {
-            retry_jobs.entry(job).or_default();
+            if !reported.contains(job) {
+                retry_jobs.entry(job).or_default();
+            }
         }
     }
     // 量測失敗的 builder 仍要靠 CandidateNotRetained 清理 worktree，不能因此扣重試。
@@ -3884,6 +3896,19 @@ fn find_producers_with_trace(
     } else {
         find_producers_inner(facts, reconciled, definitions, evaluations, git, judgment)
     };
+    if let Some((stage, question)) = builder_blocker_question(facts, reconciled, evaluations) {
+        let mut asked = false;
+        trace.0.retain(|producer| {
+            if matches!(producer, Producer::Stage { stage: id, .. } if id == stage) {
+                asked = true;
+                return false;
+            }
+            true
+        });
+        if asked {
+            trace.0.push(Producer::Ask(question));
+        }
+    }
     let mut pending_kinds = facts
         .git_operations
         .iter()
@@ -5629,8 +5654,8 @@ fn conflict_builder_unchanged_attempts(
     if builder.persona != Persona::Builder {
         return None;
     }
-    // 只算最新生效授權版本之後的嘗試：owner 以 revise-authorization 提交新版後歸零、可再試
-    // （與重試上限取最新授權同一時點：最新版本高於 claim 綁定版本即生效）。
+    // 只有衝突後未產生變更的次數按授權版本分開計算。
+    // 一般重試次數與對抗審查輪數沿用完整紀錄，修訂授權只能調整上限。
     let authorization_floor = facts.authorization_latest_seq;
     let mut attempts = BTreeSet::new();
     for decision in &facts.decisions {
@@ -5646,7 +5671,9 @@ fn conflict_builder_unchanged_attempts(
         if record.stage != *stage
             || record.input.ship_candidate_input.as_ref() != Some(&ship.id)
             || !facts.pending_results.iter().any(|result| {
-                &result.binding.job == job && matches!(result.outcome, JobOutcome::Completed { .. })
+                &result.binding.job == job
+                    && matches!(result.outcome, JobOutcome::Completed { .. })
+                    && result.outcome.builder_blocker().is_none()
             })
         {
             continue;
@@ -5761,7 +5788,9 @@ pub(crate) fn apply_authorization(
                     removed.push((producer, BlockedReason::RetryExhausted(stage)));
                     continue;
                 }
-                if let Some((class, failed_attempt)) = latest_stage_failure(facts, &stage) {
+                if let Some((class, failed_attempt, failed_at)) =
+                    latest_stage_failure_with_seq(facts, &stage)
+                {
                     if class == FailureClass::ExecutorConfig
                         && reconciled.history_only.iter().any(|(job, mismatches)| {
                             job == &failed_attempt && mismatches == &[BindingMismatch::BuildId]
@@ -5780,6 +5809,7 @@ pub(crate) fn apply_authorization(
                         }
                     } else if stage_failure_recovery(facts, &class, &failed_attempt)
                         == Recovery::Blocked
+                        && !explicit_authorization_after(facts, failed_at)
                     {
                         removed.push((producer, BlockedReason::JobRecoveryBlocked(class)));
                         continue;
@@ -6473,7 +6503,7 @@ pub(crate) fn schedule_resources(
                 }
                 if !gate_stage && agent_model.harness == "pi" {
                     if facts.authorization.api_fallback != ApiFallback::AllowedAfterSubscriptions
-                        || facts.resources.api_budget_remaining.0 == 0
+                        || !pi_budget_available(facts, &stage, &agent_model)
                         || policy.is_some_and(|p| {
                             crate::scheduling::policy_eligibility(
                                 p,
@@ -6623,7 +6653,6 @@ pub(crate) fn schedule_resources(
                             waits.push(WaitingCondition::AgentCapacity);
                         } else if facts.authorization.api_fallback
                             == ApiFallback::AllowedAfterSubscriptions
-                            && facts.resources.api_budget_remaining.0 > 0
                         {
                             if let Some(api) =
                                 facts
@@ -6632,6 +6661,7 @@ pub(crate) fn schedule_resources(
                                     .iter()
                                     .find(|model| {
                                         model.harness == "pi"
+                                            && pi_budget_available(facts, &stage, model)
                                             && policy.map_or(true, |p| {
                                                 crate::scheduling::policy_eligibility(
                                                     p, persona, model,
@@ -7514,6 +7544,23 @@ fn dismissed_review_producer(
             finding: finding.id.clone(),
         }));
     }
+    // 機器 gate 的 Fail 只能由同一 gate 的新結果取代。
+    if let EvidenceProducer::Gate { identity } = failed.producer {
+        let gate = facts
+            .gates
+            .iter()
+            .find(|gate| gate.identity() == identity)?;
+        let stage = plan.stages.iter().find(|s| {
+            s.outputs.contains(&StageOutput::Evidence {
+                gate: gate.id.clone(),
+            })
+        })?;
+        return Some(Producer::Stage {
+            stage: stage.id.clone(),
+            input: preferred_stage_input(stage),
+            reason: stage_reason_for_facts(facts, reconciled, &stage.id),
+        });
+    }
     let stage = comparison_stage(plan)?;
     let reason = match resolution {
         Some(id) if !stage_running_current(facts, reconciled, &stage.id) => {
@@ -8099,14 +8146,8 @@ fn m5_builder_currently_available(facts: &ClaimFacts, stage: &StageId, model: &A
 
 // 與 reconcile_pending_ready 的排序一致：同 stage 多筆時選 attempt 最小者，
 // attempt 相同時以 JobRef 決定順序。
-pub(crate) fn stage_quota_demand<'a>(
-    facts: &'a ClaimFacts,
-    stage: &StageId,
-    persona: Persona,
-) -> crate::resource::QuotaDemandFacts<'a> {
-    let mut demand =
-        crate::resource::QuotaDemandFacts::new(facts.resources.reservation_quota_pct_for(persona));
-    demand.release = facts
+fn stage_ready_job<'a>(facts: &'a ClaimFacts, stage: &StageId) -> Option<&'a Job> {
+    facts
         .jobs
         .iter()
         .filter(|job| {
@@ -8121,7 +8162,24 @@ pub(crate) fn stage_quota_demand<'a>(
                 .cmp(&b.r#ref.attempt)
                 .then_with(|| a.r#ref.cmp(&b.r#ref))
         })
-        .map(|job| &job.r#ref);
+}
+
+fn pi_budget_available(facts: &ClaimFacts, stage: &StageId, model: &AgentModel) -> bool {
+    facts.resources.api_budget_remaining.0 > 0
+        || (facts.scheduling.is_none()
+            && stage_ready_job(facts, stage).is_some_and(|job| {
+                &job.agent_model == model && facts.api_reserved_jobs.contains(&job.r#ref)
+            }))
+}
+
+pub(crate) fn stage_quota_demand<'a>(
+    facts: &'a ClaimFacts,
+    stage: &StageId,
+    persona: Persona,
+) -> crate::resource::QuotaDemandFacts<'a> {
+    let mut demand =
+        crate::resource::QuotaDemandFacts::new(facts.resources.reservation_quota_pct_for(persona));
+    demand.release = stage_ready_job(facts, stage).map(|job| &job.r#ref);
     demand
 }
 
@@ -8673,6 +8731,111 @@ fn stage_reason_for_facts(
     }
 }
 
+/// 修復提示與阻塞回報只使用主 agent 處置後仍須修復的 finding。
+pub fn repair_findings<'a>(
+    facts: &'a ClaimFacts,
+    item: &'a Evidence,
+) -> impl Iterator<Item = crate::evidence::Finding> + 'a {
+    let findings = match &item.verdict {
+        EvidenceVerdict::Fail { findings } => findings.as_slice(),
+        _ => &[],
+    };
+    findings_with_override(facts, &item.id, findings)
+        .filter(|(finding, value)| {
+            *value.unwrap_or(&finding.disposition) == FindingDisposition::Repair
+        })
+        .map(|(finding, _)| crate::evidence::Finding {
+            id: finding.id.clone(),
+            disposition: FindingDisposition::Repair,
+        })
+}
+
+/// 只有目前失敗且仍待修復的 finding 才能成為阻塞。收取與下一步共用同一項檢查。
+pub fn builder_blocker_is_applicable(
+    facts: &ClaimFacts,
+    job: &Job,
+    blocker: &crate::job::BuilderBlockerRecord,
+) -> bool {
+    blocker_matches_repair(facts, job, blocker, &evaluate_criteria_for_progress(facts))
+}
+
+fn blocker_matches_repair(
+    facts: &ClaimFacts,
+    job: &Job,
+    blocker: &crate::job::BuilderBlockerRecord,
+    evaluations: &[AcceptanceCriterionEvaluation],
+) -> bool {
+    let Some(stage) = facts.plan.as_ref().and_then(builder_stage) else {
+        return false;
+    };
+    if job.claim != facts.claim.id || job.persona != Persona::Builder || job.stage != stage.id
+        || job.stage_contract_digest != stage.contract_digest()
+        || !evaluations.iter().any(|evaluation| matches!(
+            &evaluation.verdict, CriterionVerdict::Failed { evidence, .. } if evidence == &blocker.evidence
+        )) {
+        return false;
+    }
+    let Some(item) = facts
+        .evidence
+        .iter()
+        .find(|item| item.id == blocker.evidence && item.claim == job.claim && item.accepted)
+    else {
+        return false;
+    };
+    let same_input = match &item.subject {
+        EvidenceSubject::Candidate(id) => job.input.candidate_input.as_ref() == Some(id),
+        EvidenceSubject::ShipCandidate(id) => job.input.ship_candidate_input.as_ref() == Some(id),
+        _ => false,
+    };
+    same_input && repair_findings(facts, item).any(|finding| finding.id == blocker.finding)
+}
+
+fn builder_blocker_question<'a>(
+    facts: &'a ClaimFacts,
+    reconciled: &Reconciled,
+    evaluations: &[AcceptanceCriterionEvaluation],
+) -> Option<(&'a StageId, Question)> {
+    let stage = builder_stage(facts.plan.as_ref()?)?;
+    let job = facts
+        .jobs
+        .iter()
+        .filter(|job| job.stage == stage.id && job.claim == facts.claim.id)
+        .max_by_key(|job| job.r#ref.attempt)?;
+    if !job.current || !matches!(job.state, JobState::Terminal { collected: true }) {
+        return None;
+    }
+    let result = reconciled
+        .applied_results
+        .iter()
+        .rev()
+        .find(|r| r.binding.job == job.r#ref)?;
+    let blocker = result.outcome.builder_blocker()?;
+    if !blocker_matches_repair(facts, job, &blocker, evaluations)
+        || !facts.decisions.iter().any(|d| {
+            matches!(
+                &d.kind, DecisionKind::CandidateNotRetained { job: id, .. } if id == &job.r#ref
+            )
+        })
+        || facts.decisions.iter().any(|d| {
+            d.claim.as_ref() == Some(&facts.claim.id)
+                && d.seq > result.result_seq
+                && matches!(&d.kind,
+                    DecisionKind::FindingDispositionOverride {evidence, finding, ..}
+                        if evidence == &blocker.evidence && finding == &blocker.finding
+                )
+        })
+    {
+        return None;
+    }
+    Some((
+        &job.stage,
+        Question::BuilderBlocker {
+            job: job.r#ref.clone(),
+            blocker,
+        },
+    ))
+}
+
 /// owner R61（issue #38）：gate 偶發失敗後，builder 判斷不需修改時改派 gate 重跑，不再派 builder。
 /// 三項全部成立才重跑：
 /// 1. 失敗的 evidence 由 Gate 產生；
@@ -8718,6 +8881,7 @@ fn gate_rerun_after_unchanged_builder(
         .max_by_key(|result| result.result_seq)
         .is_some_and(|result| {
             matches!(result.outcome, JobOutcome::Completed { .. })
+                && result.outcome.builder_blocker().is_none()
                 && matches!(
                     crate::agent::harvest_acceptance(latest, result),
                     crate::job::ResultAcceptance::Applied
@@ -8778,7 +8942,25 @@ fn resync_reason_for_stage(facts: &ClaimFacts, stage_id: &StageId) -> Option<Pro
     })
 }
 
+// 由操作者在失敗後明確修訂本 claim 的授權才可再派。啟動前的修訂、到期還原、
+// 自動收窄與補子額度都不算。隔離事故在套用最新授權前就已攔下。
+fn explicit_authorization_after(facts: &ClaimFacts, failed_at: Seq) -> bool {
+    facts.authorization.version > facts.claim.authorization_version
+        && facts.authorization.version == facts.authorization_latest_version
+        && !facts.authorization_latest_automatic
+        && facts
+            .authorization_latest_seq
+            .is_some_and(|seq| seq > failed_at)
+}
+
 fn latest_stage_failure(facts: &ClaimFacts, stage: &StageId) -> Option<(FailureClass, JobRef)> {
+    latest_stage_failure_with_seq(facts, stage).map(|(class, job, _)| (class, job))
+}
+
+fn latest_stage_failure_with_seq(
+    facts: &ClaimFacts,
+    stage: &StageId,
+) -> Option<(FailureClass, JobRef, Seq)> {
     if facts.pending_results.is_empty() {
         return None;
     }
@@ -8804,8 +8986,8 @@ fn latest_stage_failure(facts: &ClaimFacts, stage: &StageId) -> Option<(FailureC
             Some(((job.r#ref.attempt, result.result_seq, &job.r#ref), failure))
         })
         .max_by_key(|(key, _)| *key)?;
-    let ((_, _, job), failure) = latest;
-    failure.map(|failure| (failure, job.clone()))
+    let ((_, seq, job), failure) = latest;
+    failure.map(|failure| (failure, job.clone(), seq))
 }
 
 // 最大 attempt 可能只是尚無結果的預留 job，不能代表造成本次改派的失敗。
@@ -8890,7 +9072,7 @@ fn model_ineligible(facts: &ClaimFacts, stage: &Stage, model: &AgentModel) -> Op
     }
     if model.harness == "pi"
         && !(facts.authorization.api_fallback == ApiFallback::AllowedAfterSubscriptions
-            && facts.resources.api_budget_remaining.0 > 0)
+            && pi_budget_available(facts, &stage.id, model))
     {
         return Some("pi 沒有 API 授權或預算");
     }
@@ -9472,9 +9654,7 @@ fn api_lane_pi(
     reassign_from: Option<&AgentModel>,
     semantic_model: Option<&AgentModel>,
 ) -> Option<AgentModel> {
-    if facts.authorization.api_fallback != ApiFallback::AllowedAfterSubscriptions
-        || facts.resources.api_budget_remaining.0 == 0
-    {
+    if facts.authorization.api_fallback != ApiFallback::AllowedAfterSubscriptions {
         return None;
     }
     facts
@@ -9483,6 +9663,7 @@ fn api_lane_pi(
         .iter()
         .find(|model| {
             model.harness == "pi"
+                && pi_budget_available(facts, &stage.id, model)
                 && reassign_from != Some(*model)
                 && semantic_model.map_or(true, |previous| *model == previous)
                 && model_independent(facts, reconciled, stage, model)

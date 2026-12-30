@@ -37,6 +37,8 @@ use thala_store::facts::{
 };
 
 mod repo;
+#[cfg(target_os = "linux")]
+mod submit_template;
 mod sync_target;
 
 const WORKFLOW_FIXTURES: [(&str, &str); 8] = [
@@ -147,6 +149,10 @@ enum Commands {
     Submit {
         #[arg(long, value_name = "PATH", help = "SubmitRecord JSON 檔案")]
         file: Option<PathBuf>,
+        #[arg(long, requires = "file", conflicts_with_all = ["smoke", "revise_spec", "revise_authorization"], help = "使用已登記 repo 的授權範本展開簡式送件")]
+        from_template: bool,
+        #[arg(long, requires = "file", conflicts_with_all = ["text", "smoke", "revise_spec", "revise_authorization"], help = "只輸出完整 SubmitRecord JSON，不寫入資料庫")]
+        dry_run: bool,
         #[arg(long, value_name = "CLAIM", help = "修訂指定 claim 的 spec")]
         revise_spec: Option<String>,
         #[arg(long, value_name = "CLAIM", help = "修訂指定 claim 的授權")]
@@ -274,6 +280,44 @@ enum Commands {
     M6(crate::cli_m6::M6Command),
 }
 
+impl Commands {
+    // 需要單一 checkout 的安裝、試跑與驗收命令不可使用清單的空 repo_dir。
+    fn supports_multi_repo(&self) -> bool {
+        use crate::cli_m4::M4Command;
+        use crate::cli_m5::M5Command;
+        match self {
+            Self::M4(M4Command::Volume(args)) => args.is_restore(),
+            Self::M5(M5Command::Trial(args)) => args.supports_multi_repo(),
+            Self::Submit { .. }
+            | Self::Repo(_)
+            | Self::SyncTarget(_)
+            | Self::M4(
+                M4Command::Admin(_)
+                | M4Command::Drain(_)
+                | M4Command::Intake(_)
+                | M4Command::Budget(_)
+                | M4Command::Retention(_)
+                | M4Command::Forge(_)
+                | M4Command::Health(_)
+                | M4Command::Release(_),
+            )
+            | Self::M5(M5Command::Ops(_) | M5Command::Intervene(_) | M5Command::Shadow(_))
+            | Self::M6(_)
+            | Self::Inspect { .. }
+            | Self::Decide { .. }
+            | Self::Cancel { .. }
+            | Self::Refresh { .. }
+            | Self::Status { .. }
+            | Self::DecisionQueue { .. }
+            | Self::NextStep { .. }
+            | Self::Doctor {
+                exit_gate: false, ..
+            } => true,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum DoctorSubcommand {
     #[command(about = "壓縮已彙總的 mutation audit 明細")]
@@ -298,6 +342,7 @@ pub(crate) enum CliError {
         pending_git_operations: Vec<String>,
     },
     Store,
+    StoreOpen(String),
     Io,
     /// A local read or Git query failed; `stage` names the step and `detail` is its error text,
     /// printed on stderr so a failing run can be diagnosed from its output alone.
@@ -318,12 +363,31 @@ pub(crate) enum CliError {
 }
 
 impl CliError {
+    pub(crate) fn store_open(error: StoreError) -> Self {
+        let reason = match error {
+            StoreError::MaintenanceInProgress => "資料庫維護中，請稍後重試".to_owned(),
+            StoreError::SchemaNewerThanBinary { db, max_known } if db > max_known => format!(
+                "資料庫 schema 較新（db={db}, binary_max={max_known}），請改用相符版本的 binary"
+            ),
+            // CLI 不執行 migration。低於可讀下限且未宣告 migrates_to 時，store 也回傳 TooNew。
+            StoreError::SchemaNewerThanBinary { .. } | StoreError::SchemaNeedsMigration { .. } => {
+                "資料庫需要 migration，請由 Core 升級".to_owned()
+            }
+            _ => return Self::Store,
+        };
+        Self::StoreOpen(reason)
+    }
+
     fn exit_code(&self) -> u8 {
         match self {
             Self::Input(_) => 2,
             Self::Rejected(_) | Self::ConfigRejected(_) => 3,
             Self::DrainTimeout { .. } => 5,
-            Self::Store | Self::Io | Self::IoAt { .. } | Self::DiscoveryUnavailable { .. } => 4,
+            Self::Store
+            | Self::StoreOpen(_)
+            | Self::Io
+            | Self::IoAt { .. }
+            | Self::DiscoveryUnavailable { .. } => 4,
             Self::Health { code, .. } => *code,
         }
     }
@@ -331,7 +395,7 @@ impl CliError {
     fn message(&self) -> &str {
         match self {
             Self::Input(message) | Self::Rejected(message) => message,
-            Self::ConfigRejected(message) => message,
+            Self::ConfigRejected(message) | Self::StoreOpen(message) => message,
             Self::Health { detail, .. } => detail,
             Self::DrainTimeout { .. } => "排空逾時",
             Self::Store => "資料庫操作失敗",
@@ -398,51 +462,17 @@ pub(crate) fn run_with_output(
     };
     let config = match load_runtime_config(&config_path) {
         Ok(config) => config,
-        Err(_) => {
+        Err(error) => {
             let _ = writeln!(stderr, "設定檔無法讀取或內容無效");
+            let _ = writeln!(stderr, "診斷：{}", config_diagnostic(&error));
             return 4;
         }
     };
-    // 需要單一 checkout 的安裝、試跑與驗收命令不可使用清單的空 repo_dir。
-    use crate::cli_m4::M4Command;
-    use crate::cli_m5::M5Command;
-    if !config.repos.is_empty()
-        && !matches!(
-            cli.command,
-            Commands::Submit { .. }
-                | Commands::Repo(_)
-                | Commands::SyncTarget(_)
-                | Commands::M4(
-                    M4Command::Admin(_)
-                        | M4Command::Drain(_)
-                        | M4Command::Intake(_)
-                        | M4Command::Budget(_)
-                        | M4Command::Retention(_)
-                        | M4Command::Forge(_)
-                        | M4Command::Health(_)
-                        | M4Command::Release(_)
-                )
-                | Commands::M5(M5Command::Ops(_))
-                | Commands::M6(_)
-                | Commands::Inspect { .. }
-                | Commands::Decide { .. }
-                | Commands::Cancel { .. }
-                | Commands::Refresh { .. }
-                | Commands::Status { .. }
-                | Commands::DecisionQueue { .. }
-                | Commands::NextStep { .. }
-                | Commands::Doctor {
-                    subcommand: None,
-                    exit_gate: false,
-                    confirm_absent: None,
-                    ..
-                }
-        )
-    {
+    if !config.repos.is_empty() && !cli.command.supports_multi_repo() {
         let _ = writeln!(stderr, "這個命令尚未支援多 repo");
         return 3;
     }
-    match handle_command(&config, &config_path, cli.command, &environment) {
+    match handle_command(&config, &config_path, cli.command, &environment, stderr) {
         Ok(output) => {
             let _ = writeln!(stdout, "{output}");
             0
@@ -469,6 +499,50 @@ pub(crate) fn run_with_output(
             }
             error.exit_code()
         }
+    }
+}
+
+// serde 的錯誤文字可能包含輸入值或未知鍵。只取錯誤類別與位置。
+fn json_diagnostic(error: &serde_json::Error) -> String {
+    if let Some(kind) = error.io_error_kind() {
+        return format!("無法讀取（{kind:?}）");
+    }
+    let reason = if error.is_data() {
+        "JSON 欄位或型別錯誤"
+    } else {
+        "JSON 格式錯誤"
+    };
+    if error.line() == 0 {
+        return reason.into();
+    }
+    format!(
+        "{reason}（line {} column {}）",
+        error.line(),
+        error.column()
+    )
+}
+
+fn config_diagnostic(error: &io::Error) -> String {
+    if let Some(inner) = error.get_ref() {
+        if let Some(json) = inner.downcast_ref::<serde_json::Error>() {
+            return json_diagnostic(json);
+        }
+        if let Some(setting) = inner.downcast_ref::<crate::config::InvalidSetting>() {
+            return format!("內容無效：{}", setting.field);
+        }
+    }
+    if error.kind() == io::ErrorKind::InvalidData {
+        format!("內容無效：{error}")
+    } else {
+        format!("無法開啟（{:?}）", error.kind())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn config_at(stage: &'static str) -> impl FnOnce(io::Error) -> CliError {
+    move |error| CliError::IoAt {
+        stage,
+        detail: config_diagnostic(&error),
     }
 }
 
@@ -501,17 +575,18 @@ fn handle_command(
     config_path: &Path,
     command: Commands,
     environment: &BTreeMap<String, String>,
+    stderr: &mut impl Write,
 ) -> Result<String, CliError> {
-    // 送件在設定目錄共享鎖內重讀，持有至 SQLite 提交。從不反向取得 repo 鎖。
+    // 正式送件在設定目錄共享鎖內重讀，持有至 SQLite 提交。預覽不取鎖，也不開資料庫。
     #[cfg(target_os = "linux")]
-    let (_guard, current) = if matches!(command, Commands::Submit { .. })
+    let (_guard, current) = if matches!(command, Commands::Submit { dry_run: false, .. })
         && crate::gates::supports_sync(config)
         && !config_path.as_os_str().is_empty()
     {
         let guard = repo::config_lock(config_path, true)?;
         (
             Some(guard),
-            Some(load_runtime_config(config_path).map_err(io_at("重讀 repo 登記"))?),
+            Some(load_runtime_config(config_path).map_err(config_at("重讀 repo 登記"))?),
         )
     } else {
         (None, None)
@@ -523,6 +598,8 @@ fn handle_command(
         Commands::SyncTarget(args) => sync_target::run(config, config_path, &args),
         Commands::Submit {
             file,
+            from_template,
+            dry_run,
             revise_spec,
             revise_authorization,
             smoke,
@@ -533,6 +610,8 @@ fn handle_command(
         } => submit(
             config,
             file,
+            from_template.then_some(config_path),
+            dry_run,
             revise_spec,
             revise_authorization,
             smoke,
@@ -551,6 +630,9 @@ fn handle_command(
             }
             let claim = claim.map(ClaimId::from);
             let mut status = status_view(config, claim.as_ref())?;
+            if status.degraded {
+                report_offline(config, false, stderr)?;
+            }
             let show_repo = !config.repos.is_empty();
             if show_repo {
                 if status.claims.iter().any(|claim| claim.repo.is_none()) {
@@ -667,9 +749,12 @@ fn handle_command(
                 if strict {
                     reject_strict_doctor_file(config)?;
                 }
-                let mut doctor = doctor_view(config)?;
+                let (mut doctor, offline) = doctor_view(config)?;
                 if strict {
                     reject_doctor_errors(config, &doctor.entries)?;
+                }
+                if offline {
+                    report_offline(config, strict, stderr)?;
                 }
                 let repos = add_live_doctor_counts(config, environment, &mut doctor)?;
                 if strict {
@@ -894,6 +979,8 @@ pub(crate) fn smoke_submit_record(
 fn submit(
     config: &DaemonConfig,
     file: Option<PathBuf>,
+    template_config: Option<&Path>,
+    dry_run: bool,
     revise_spec_claim: Option<String>,
     revise_authorization_claim: Option<String>,
     smoke: bool,
@@ -920,9 +1007,28 @@ fn submit(
         (None, None) => {}
     }
     let input = read_json_file(&file)?;
-    let record: SubmitRecord =
-        serde_json::from_value(input).map_err(|_| CliError::Input("SubmitRecord 格式錯誤"))?;
+    let generated = template_config.is_some() && input.get("claim").is_none();
+    let (record, template): (SubmitRecord, Option<PathBuf>) = match template_config {
+        #[cfg(target_os = "linux")]
+        Some(path) => {
+            let (record, source) = submit_template::expand(config, path, input)?;
+            (record, Some(source))
+        }
+        #[cfg(not(target_os = "linux"))]
+        Some(_) => return Err(CliError::Rejected("授權範本只支援 Linux 同 UID 直接部署")),
+        None => (
+            serde_json::from_value(input).map_err(|_| CliError::Input("SubmitRecord 格式錯誤"))?,
+            None,
+        ),
+    };
     if !config.accepts_target(&record.repo, &record.target_branch) {
+        if let Some(path) = &template {
+            return Err(CliError::ConfigRejected(format!(
+                "套用 {} 後，repo {} 的 target_branch 與登記不符",
+                path.display(),
+                record.repo
+            )));
+        }
         if !config.repos.is_empty() {
             return Err(CliError::Input("claim 的 repo 或目標分支未登記"));
         }
@@ -934,8 +1040,34 @@ fn submit(
     }
     validate_submit_record(&record)?;
     let workflow = built_in_workflow(&record.workflow)?;
+    if template.is_some() || dry_run {
+        if record.authorization.version == 0 {
+            return Err(CliError::Input("authorization.version 必須從 1 開始"));
+        }
+        for id in workflow
+            .bindings
+            .iter()
+            .flat_map(|binding| &binding.satisfies)
+        {
+            if !record
+                .spec
+                .acceptance_criteria
+                .iter()
+                .any(|ac| ac.id == *id)
+            {
+                return Err(CliError::ConfigRejected(format!(
+                    "workflow 需要驗收標準 {id}"
+                )));
+            }
+        }
+    }
+    if dry_run {
+        let mut value = serde_json::json!(record);
+        value["authorization"]["same_uid_opt_in"] = record.authorization.same_uid_opt_in.into();
+        return json_output(&value);
+    }
     let connection = open_checked_state(config)?;
-    if smoke {
+    let submitted = if smoke {
         thala_store::write::submit_smoke_claim(&connection, &record, &workflow)
     } else {
         // §4.13 同步清單 6：placement 與登記清單在同一提交交易內套用 validate_submit_m5。無凍結、無 lane、
@@ -949,8 +1081,41 @@ fn submit(
             &registry,
             unix_now(),
         )
+    };
+    if let Err(error) = submitted {
+        // 重送可能先撞上同一份 spec。等交易失敗再查 claim，也涵蓋並行送出與已結案的情形。
+        if generated
+            && matches!(&error, StoreError::Sqlite(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation))
+            && claim_repo(&connection, &record.claim)?.is_some()
+        {
+            return Err(CliError::ConfigRejected(format!(
+                "claim {} 已存在，內容相同，若要重做請在送件檔寫明 `claim`",
+                record.claim
+            )));
+        }
+        return Err(map_submit_write_error(error));
     }
-    .map_err(map_submit_write_error)?;
+    if let Some(path) = template {
+        let auth = &record.authorization;
+        let models = auth
+            .allowed_agent_models
+            .iter()
+            .map(|m| format!("{}/{}", m.harness, m.model))
+            .collect::<Vec<_>>()
+            .join("、");
+        if text {
+            return Ok(format!(
+                "已提交 claim：{}\n範本檔：{}\n目標分支：{}\n允許的模型：{}\nsame_uid_opt_in：{}\nbudget：{}",
+                record.claim, path.display(), record.target_branch, models, auth.same_uid_opt_in,
+                record.budget.limit.0
+            ));
+        }
+        return json_output(&serde_json::json!({
+            "claim":record.claim, "訊息":"已提交", "template_file":path.display().to_string(),
+            "target_branch":record.target_branch, "allowed_agent_models":models,
+            "same_uid_opt_in":auth.same_uid_opt_in, "budget":record.budget.limit,
+        }));
+    }
     if text {
         Ok(format!("已提交 claim：{}", record.claim))
     } else {
@@ -1047,6 +1212,29 @@ fn map_submit_write_error(error: StoreError) -> CliError {
     }
 }
 
+fn revision_connection(
+    config: &DaemonConfig,
+    claim: &str,
+) -> Result<StoreConnectionReceipt, CliError> {
+    let connection = open_checked_state(config)?;
+    if !config.repos.is_empty() {
+        let repo: Option<String> = connection
+            .query_row(
+                "SELECT repo FROM claims WHERE claim_id = ?1",
+                [claim],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| CliError::Store)?;
+        if repo.is_some_and(|id| !config.repos.iter().any(|r| r.repo_id == id)) {
+            return Err(CliError::Rejected(
+                "claim 的 repo 未登記，請先重新加入 repo",
+            ));
+        }
+    }
+    Ok(connection)
+}
+
 fn revise_spec(
     config: &DaemonConfig,
     claim: &str,
@@ -1060,7 +1248,7 @@ fn revise_spec(
     if spec.validate().is_err() {
         return Err(CliError::Input("spec 必須至少包含一項有效的驗收標準"));
     }
-    let connection = open_checked_state(config)?;
+    let connection = revision_connection(config, claim)?;
     let current_spec: Option<(String, u32)> = connection
         .query_row(
             "SELECT spec_id, spec_version FROM claims WHERE claim_id = ?1 AND closure_kind IS NULL",
@@ -1100,7 +1288,7 @@ fn revise_authorization(
     authorization
         .validate()
         .map_err(|_| CliError::Input("授權內容不合法：agent model 重複，或到期條件無效"))?;
-    let connection = open_checked_state(config)?;
+    let connection = revision_connection(config, claim)?;
     let current_version: Option<u32> = connection
         .query_row(
             "SELECT max(version) FROM authorization WHERE claim_id = ?1",
@@ -1241,9 +1429,8 @@ fn cancel(
     }
 }
 
-fn read_only_store(config: &DaemonConfig) -> Result<StoreConnectionReceipt, CliError> {
-    thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
-        .map_err(|_| CliError::Store)
+pub(crate) fn read_only_store(config: &DaemonConfig) -> Result<StoreConnectionReceipt, CliError> {
+    checked_store(config, false)
 }
 
 // monitor v3 保留原有格式。只有清單模式的 CLI 才從 claim 補回舊投影未記錄的 repo。
@@ -1510,13 +1697,27 @@ fn reject_strict_doctor_file(config: &DaemonConfig) -> Result<(), CliError> {
     reject_doctor_errors(config, &entries)
 }
 
-fn doctor_view(config: &DaemonConfig) -> Result<DoctorView, CliError> {
+fn report_offline(
+    config: &DaemonConfig,
+    strict: bool,
+    stderr: &mut impl Write,
+) -> Result<(), CliError> {
+    if let Some(message) = repo::offline_message(config) {
+        if strict {
+            return Err(CliError::Rejected(message));
+        }
+        let _ = writeln!(stderr, "{message}");
+    }
+    Ok(())
+}
+
+fn doctor_view(config: &DaemonConfig) -> Result<(DoctorView, bool), CliError> {
     let request = MonitorRequest {
         protocol: MonitorProtocolVersion(3),
         query: MonitorQuery::Doctor,
     };
     match crate::monitor::client::request(&config.paths.monitor_endpoint, &request) {
-        Ok(MonitorReply::Doctor(view)) => Ok(view),
+        Ok(MonitorReply::Doctor(view)) => Ok((view, false)),
         _ => {
             crate::monitor::m4::api_budget::configure(config);
             crate::monitor::m4::forge::configure(config);
@@ -1527,7 +1728,7 @@ fn doctor_view(config: &DaemonConfig) -> Result<DoctorView, CliError> {
                 Path::new(&config.paths.state_dir),
                 Path::new(&config.paths.runtime_root),
             ) {
-                MonitorReply::Doctor(view) => Ok(view),
+                MonitorReply::Doctor(view) => Ok((view, true)),
                 _ => Err(CliError::Store),
             }
         }
@@ -1965,8 +2166,7 @@ fn confirm_absent_job(
         job: JobId::from(job),
         attempt,
     };
-    let connection = thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
-        .map_err(|_| CliError::Store)?;
+    let connection = read_only_store(config)?;
     let claim: Option<String> = connection
         .query_row(
             "SELECT claim_id FROM jobs WHERE job_id = ?1 AND attempt = ?2",
@@ -2819,10 +3019,14 @@ fn nested_help_preserves_the_top_level_description_and_global_config() {
 }
 
 #[cfg(test)]
+#[path = "../tests/m7_cli_logs/cli.rs"]
+mod m7_cli_tests;
+
+#[cfg(test)]
 mod cc1d_claim_id_tests {
     use super::*;
 
-    fn empty_state_config(root: &Path) -> DaemonConfig {
+    pub(super) fn empty_state_config(root: &Path) -> DaemonConfig {
         let paths = crate::config::runtime_paths_from(root, root);
         serde_json::from_value(serde_json::json!({
             "paths": paths,
@@ -2995,6 +3199,7 @@ mod cc1d_claim_id_tests {
                 Path::new(""),
                 Cli::try_parse_from(args).unwrap().command,
                 &BTreeMap::new(),
+                &mut io::sink(),
             )
         };
         for (time, code) in [(4_000_000_000, 3), (0, 2)] {
@@ -3045,6 +3250,7 @@ mod cc1d_claim_id_tests {
             Path::new(""),
             parsed.command,
             &BTreeMap::new(),
+            &mut io::sink(),
         )
     }
 
@@ -3097,10 +3303,22 @@ fn json_output(value: &impl serde::Serialize) -> Result<String, CliError> {
     serde_json::to_string_pretty(value).map_err(|_| CliError::Store)
 }
 
-fn open_checked_state(config: &DaemonConfig) -> Result<StoreConnectionReceipt, CliError> {
-    let range = current_schema_range();
-    thala_store::connection::open_checked(Path::new(&config.paths.state_db), &range, true)
-        .map_err(|_| CliError::Store)
+pub(crate) fn open_checked_state(
+    config: &DaemonConfig,
+) -> Result<StoreConnectionReceipt, CliError> {
+    checked_store(config, true)
+}
+
+pub(crate) fn checked_store(
+    config: &DaemonConfig,
+    want_write: bool,
+) -> Result<StoreConnectionReceipt, CliError> {
+    thala_store::connection::open_checked(
+        Path::new(&config.paths.state_db),
+        &current_schema_range(),
+        want_write,
+    )
+    .map_err(CliError::store_open)
 }
 
 pub fn current_schema_range() -> thala_domain::release::SchemaRangeRecord {

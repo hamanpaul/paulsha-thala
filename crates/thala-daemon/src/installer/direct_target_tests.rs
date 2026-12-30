@@ -148,7 +148,15 @@ pub(super) fn fake_ctl(root: &Path, env: &mut BTreeMap<String, String>) {
     let ctl = root.join("ctl");
     let script = r##"#!/bin/sh
 printf '%s|%s|%s\n' "$THALA_HOST_ENV" "${THALA_IMAGE-unset}" "$*" >> "${0%/*}/calls"
+dir=${0%/*}
+write_init() {
+  mkdir -p "$dir/run"
+  printf '{"format_version":1,"runtime_instance_id":"same","state":"running","daemon_starts":%s,"window_restarts":0,"last_exit":null,"updated_unix":1}' "$1" > "$dir/run/init-health.json"
+}
 case "$*" in
+  'seed-repo '*) write_init 1 ;;
+  reload) if [ ! -e "$dir/keep-old" ]; then write_init 2; fi ;;
+  health) if [ -e "$dir/not-ready" ]; then rm "$dir/not-ready"; exit 4; fi ;;
   'volume-key --help') echo 'volume_set=' ;;
   'exec --help') echo 'admin claims submit --smoke --claim-id' ;;
   'volume-key') echo 'volume_set=key1' ;;
@@ -166,6 +174,53 @@ esac
         serde_json::to_vec(&super::host::fresh_run()).unwrap(),
     )
     .unwrap();
+}
+
+#[test]
+fn m7_installer_waits_for_reloaded_daemon_before_checking_db() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut env = fixture(root);
+    fake_ctl(root, &mut env);
+    let target = DirectTarget::from_environment(root, &env).unwrap();
+    let mut p = progress();
+    p.volume_set_key = Some(super::VolumeSetKey("key1".into()));
+    p.db_identity = Some("db1".into());
+    fs::write(root.join("status.json"), r#"{"db_identity":"db1"}"#).unwrap();
+    fs::write(
+        root.join("inventory.json"),
+        r#"{"intake_closed":true,"open_claims":[],"closed_claims":[]}"#,
+    )
+    .unwrap();
+    // init 已啟動新的 daemon，但 monitor 第一次仍未就緒。
+    fs::write(root.join("not-ready"), "").unwrap();
+    target.seed_repo().unwrap();
+    target.verify_clean_state(&p).unwrap();
+    let calls = fs::read_to_string(root.join("calls")).unwrap();
+    let commands: Vec<_> = calls
+        .lines()
+        .map(|line| line.rsplit('|').next().unwrap())
+        .collect();
+    assert!(commands[0].starts_with("seed-repo --if-same "));
+    assert_eq!(&commands[1..5], ["reload", "health", "health", "health"]);
+    assert_eq!(commands[5], "volume-key");
+}
+
+#[test]
+fn m7_installer_does_not_accept_old_daemon_health_and_stops_at_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut env = fixture(root);
+    fake_ctl(root, &mut env);
+    let target = DirectTarget::from_environment(root, &env).unwrap();
+    fs::write(root.join("keep-old"), "").unwrap();
+    let err = target
+        .seed_repo_with_timeout(std::time::Duration::from_millis(500))
+        .unwrap_err();
+    assert!(err.to_string().contains("等待 daemon 就緒逾時"), "{err}");
+    let calls = fs::read_to_string(root.join("calls")).unwrap();
+    assert_eq!(calls.matches("|reload\n").count(), 1);
+    assert!(!calls.contains("|health") && !calls.contains("|exec"));
 }
 
 #[test]

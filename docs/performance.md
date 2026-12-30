@@ -108,7 +108,7 @@ Linux 測試會以同一支可執行檔單獨執行 `m5_p8a_r83_held_probe_socke
 
 TestPilot 的 root 驗證使用 Cargo 回報的測試執行檔。`root-layout` 保留所有目標以尋找同名測試。CI、RC 及其餘清單能先確定目標時，只要求 Cargo 建置清單中的目標，仍根據實際執行檔列舉忽略項目。
 
-測試 gate 先讓 Cargo 建置，依回報的測試目標分批交回 Cargo。慢測試清單與完整測試中另外 13 個耗時較長的目標各自排成一批。先啟動離線腳本和跨程序等待，讓函式庫開頭的 JPV8 在磁碟寫入較少時量測。清單中的 `m5_trial_gate` 延後幾批，仍在一般批次之前啟動。`github_refresh` 以基準的兩倍判定監控延遲，等其他批次全部結束才單獨執行。`m6_agy_quota`、`trust` 與 `wp5_periodic` 各有約十秒的等待，排在一般批次之前，以免拖長收尾。清單只影響排程，實際建置清單決定要執行的目標，重複出現的名稱只需分派一次。Linux 同時執行的批數取可用 CPU 數的五分之三，無條件捨去，上限 12 批。未設定 `RUST_TEST_THREADS` 時，`--lib` 批次內最多使用 10 個執行緒，單獨的 `release` 批次最多 6 個，`github_refresh` 批次最多 2 個，錯開三組監控量測的 job 啟動。其餘批次最多 3 個，且均不超過可同時執行的批數。已指定的執行緒數維持原值。每批保留 `--no-fail-fast`，所有批次完成後才回報結果。指定 `RUST_TEST_THREADS=1`、核心不足或非 Linux 時由 Cargo 一次執行。Linux CI 依原有順序對 workspace 和 daemon test-support 各使用一次這個流程，並把測試框架的輸出格式傳給每批測試。預設忽略的 root 測試另依 CI 執行。跨平台編譯檢查不代表原生 Windows 測試。
+測試 gate 先讓 Cargo 建置，依回報的測試目標分批交回 Cargo。慢測試清單與完整測試中另外 13 個耗時較長的目標各自排成一批。先啟動離線腳本和跨程序等待，讓函式庫開頭的 JPV8 在磁碟寫入較少時量測。清單中的 `m5_trial_gate` 延後幾批，仍在一般批次之前啟動。`github_refresh` 等其他批次全部結束才單獨執行，以減少並行工作對監控延遲的影響。`m6_agy_quota`、`trust` 與 `wp5_periodic` 各有約十秒的等待，排在一般批次之前，以免拖長收尾。清單只影響排程，實際建置清單決定要執行的目標，重複出現的名稱只需分派一次。Linux 同時執行的批數取可用 CPU 數的五分之三，無條件捨去，上限 12 批。未設定 `RUST_TEST_THREADS` 時，`--lib` 批次內最多使用 10 個執行緒，單獨的 `release` 批次最多 6 個，`github_refresh` 批次最多 2 個，錯開三組監控量測的 job 啟動。其餘批次最多 3 個，且均不超過可同時執行的批數。已指定的執行緒數維持原值。每批保留 `--no-fail-fast`，所有批次完成後才回報結果。指定 `RUST_TEST_THREADS=1`、核心不足或非 Linux 時由 Cargo 一次執行。Linux CI 依原有順序對 workspace 和 daemon test-support 各使用一次這個流程，並把測試框架的輸出格式傳給每批測試。預設忽略的 root 測試另依 CI 執行。跨平台編譯檢查不代表原生 Windows 測試。
 
 Linux 有 8 個以上可用核心時，`bash scripts/gates.sh . all` 可同時執行各個 gate。Cargo 仍負責協調同一建置目錄的存取。Python 的六組測試各自在隔離的 HOME 執行，沿用原有探索條件與每組的 900 秒期限。輸出依既有順序排列，任何一組失敗都會使整體失敗。需要逐一執行時，可指定 `RUST_TEST_THREADS=1`。
 
@@ -126,7 +126,9 @@ Linux 有 8 個以上可用核心時，`bash scripts/gates.sh . all` 可同時�
 
 `github_refresh` 的 `c6_subset_github_403_backoff_monitor_responsive` 只在 test-support 的這個 daemon 內推進 GitHub 時間。時鐘檔案路徑只由 daemon 入口讀取，不傳給其他 job。每段 403 都要由 worker 呼叫模擬 gh，從回應完成時間算出 60、120、240 秒的期限，並自行寫入 SQLite。測試在每段到期前一秒等到 worker 確實判定退避，核對沒有新增呼叫或計費。前兩段推到到期當秒，要求各發生一次重試。第一段跨過整點。監控的 100 次查詢和 p95、三個 claim 的進度、job 和等候逾時仍在真實時間下驗證。2026-12-29 的 owner 裁決允許在維持測試目的的前提下縮短這 180 秒等待。
 
-`measure-github-refresh` 執行完整的 github_refresh 測試，依測試名稱分開核對 403、429 和無效回應的 26 個階段，各自以同一個 daemon 的基準判定 p95。保留 X8 的 3,000 次獨立請求。
+`measure-github-refresh` 執行完整的 github_refresh 測試，依測試名稱分開核對 403、429 和無效回應的 26 個階段，各自以同一個 daemon 的基準判定監控 p95。保留 X8 的 3,000 次獨立請求。
+
+依 2026-12-30 的 owner 裁決，F-C6S1 及共用這項檢查的案例在每段監控 p95 不超過基準的 2 倍，或低於 40 毫秒時通過。基準已由約 41 毫秒降至約 4 毫秒，若只用 2 倍門檻，容許的延遲也會縮小約十倍。40 毫秒約等於改善前的基準。實測剛好 40 毫秒時仍須符合 2 倍門檻。
 
 TestPilot 的 `measure-github-backoff` 量測同一個快速版的 14 個階段。啟動與監控基準之後，每筆 403 分別記錄回應、100 次監控請求、claim 進度和退避期限。全部斷言完成後才輸出結果。各段時間不含測試結束後的清理。
 

@@ -8315,3 +8315,49 @@ fn r23_model_evidence_keeps_tied_first_reviews_and_validates_later_rows() {
         Err(StoreError::InvalidData(message)) if message=="reported quality 缺 scores"
     ));
 }
+
+#[test]
+fn automatic_revision_after_approval_or_parent_narrowing_does_not_request_dispatch() {
+    let mut parent = parent("resume", None, false);
+    let claim = &parent.facts.claim.id;
+    let question = Question::ApproveChildClaim(ChildName::from("research"));
+    let request = AnswerRequest {
+        claim: claim.clone(),
+        question: question.clone(),
+        answer: AnswerRecord::Approve,
+        origin: DecisionOrigin::MainAgentCli,
+    };
+    let id = write::request_answer(&parent.conn, &request).unwrap();
+    write::apply_answer_request_with_child_allowance_cap(
+        &parent.conn,
+        &id,
+        &step_asking(question),
+        Some(&allowance(&[], 30, 300, 5)),
+    )
+    .unwrap();
+    assert!(
+        facts::load_claim_facts(&parent.conn, claim)
+            .unwrap()
+            .authorization_latest_automatic
+    );
+    parent.spawn("research").unwrap();
+    let claim = &parent.facts.claim.id;
+    let child = ClaimId::from("resume+research");
+    let (_, mut tighter) = latest_authorization(&parent.conn, claim);
+    tighter.version += 1;
+    tighter
+        .allowed_git_operations
+        .remove(&GitOperationKind::Resync);
+    write::insert_authorization_version(&parent.conn, claim, tighter.version, &tighter).unwrap();
+    let narrowed = facts::load_claim_facts(&parent.conn, &child).unwrap();
+    assert!(narrowed.authorization_latest_automatic);
+    assert!(narrowed.authorization_revisions.is_empty());
+    let (_, mut explicit) = latest_authorization(&parent.conn, &child);
+    explicit.version += 1;
+    write::insert_authorization_version(&parent.conn, &child, explicit.version, &explicit).unwrap();
+    assert!(
+        !facts::load_claim_facts(&parent.conn, &child)
+            .unwrap()
+            .authorization_latest_automatic
+    );
+}

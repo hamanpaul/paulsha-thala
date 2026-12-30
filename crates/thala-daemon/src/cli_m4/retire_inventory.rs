@@ -2,6 +2,7 @@
 use crate::{cli::CliError, config::DaemonConfig};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use std::path::Path;
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -132,9 +133,7 @@ fn inventory(
         min_retain_until_unix: db.query_row("SELECT max(retain_until_unix) FROM candidate_refs", [], |r| r.get(0))?, git_refs,
     })
 }
-pub(crate) fn run(config: &DaemonConfig) -> Result<String, CliError> {
-    let db = thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
-        .map_err(|_| CliError::Store)?;
+pub(crate) fn run(config: &DaemonConfig, db: &Connection) -> Result<String, CliError> {
     let tx = db.unchecked_transaction().map_err(|_| CliError::Store)?;
     let git = thala_git::cli::GitCli::open(&config.repo_dir).map_err(|error| CliError::IoAt {
         stage: "打開 Git 倉庫",
@@ -212,8 +211,9 @@ mod tests {
             .status()
             .unwrap()
             .success());
+        let db = thala_store::connection::open_read_only(&path).unwrap();
         let json: serde_json::Value =
-            serde_json::from_str(&run(&test_config(dir.path(), &path)).unwrap()).unwrap();
+            serde_json::from_str(&run(&test_config(dir.path(), &path), &db).unwrap()).unwrap();
         assert_eq!(
             json,
             serde_json::json!({
@@ -349,7 +349,8 @@ mod tests {
             .unwrap()
             .success());
         let before = Sha256::digest(std::fs::read(&path).unwrap());
-        let json = run(&test_config(root, &path)).unwrap();
+        let db = thala_store::connection::open_read_only(&path).unwrap();
+        let json = run(&test_config(root, &path), &db).unwrap();
         let after = Sha256::digest(std::fs::read(&path).unwrap());
         assert_eq!(before, after);
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();

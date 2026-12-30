@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 #[cfg(unix)]
 use std::fs;
+#[cfg(any(unix, test))]
 use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
@@ -103,7 +104,10 @@ pub(crate) fn run(
         AdminCommand::Claims => claims(config),
         _ if !config.repos.is_empty() => Err(CliError::Rejected("這個管理命令需要指定單一 repo")),
         AdminCommand::InitLayout { repair } => init_layout(config, *repair),
-        AdminCommand::RetireInventory => super::retire_inventory::run(config),
+        AdminCommand::RetireInventory => {
+            let db = crate::cli::read_only_store(config)?;
+            super::retire_inventory::run(config, &db)
+        }
         AdminCommand::PostInstallFacts { target_branch } => {
             super::post_install_facts::run(config, target_branch)
         }
@@ -324,8 +328,7 @@ fn repair_targets(config: &DaemonConfig, core: (u32, u32)) -> Vec<RepairTarget> 
 }
 
 fn claims(config: &DaemonConfig) -> Result<String, CliError> {
-    let connection = thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
-        .map_err(|_| CliError::Store)?;
+    let connection = crate::cli::read_only_store(config)?;
     let mut statement = connection
         .prepare("SELECT claim_id, closure_kind FROM claims ORDER BY claim_id")
         .map_err(|_| CliError::Store)?;

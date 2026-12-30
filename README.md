@@ -92,11 +92,15 @@ target/debug/thala-daemon --config "$HOME/.config/thala/daemon.json"
 
 ### 直接部署多個 repo
 
-Linux 同 UID 直接部署可在服務執行中用 `thala-ctl repo add --repo team/beta --target-branch main <來源>` 加入第二個 repo，再用 `thala-ctl repo list` 查看載入狀態與可否派工。首次新增會保存原設定並自動轉成清單，保留原 checkout 與執行中的 job。需保留退回舊版的能力時，請先依[操作手冊](docs/m7-multi-repo-upgrade.md)備份整組部署。相容性詳見[多 repo 設計](docs/plans/m7-multi-repo-plan.md)。
+Linux 同 UID 直接部署可在服務執行中用 `thala-ctl repo add --repo team/beta --target-branch main <來源>` 加入第二個 repo，再用 `thala-ctl repo list` 查看載入狀態與可否派工。首次新增會保存原設定並自動轉成清單，保留原 checkout 與執行中的 job。沒有未結案 claim、未完成 git 操作或存留 worktree 時，可用 `thala-ctl repo remove --repo team/beta` 取消登記，保留 checkout 和歷史。需保留退回舊版的能力時，請先依[操作手冊](docs/m7-multi-repo-upgrade.md)備份整組部署。相容性詳見[多 repo 設計](docs/plans/m7-multi-repo-plan.md)。
 
 每個 repo 從自己的目標分支讀取 `.thala/gates/`，各自依序合併。使用 `thala status`、`thala decision-queue` 或 `thala doctor` 查看每張 claim 的 repo 和個別診斷。離線備援仍可用 `thala admin check-config` 與 `thala-ctl seed-repo <url|bundle> --repo <repo_id>`。容器維持原有單 repo 設定。
 
+Linux 同 UID 受管直接部署若無法連線到 monitor，`thala status` 和 `thala doctor` 仍會讀取唯讀快照，並在標準錯誤輸出提示離線讀取。CLI 沿用 `repo list` 的程序檢查，核對 daemon 的 PID、啟動時間與檔案鎖。自動檢查服務狀態請用 `thala doctor --strict`，離線時會以 3 退出。未受管的 Local 若從未收到 daemon 回報，仍可單獨用 CLI 查閱資料庫。
+
 Linux 同 UID 直接部署用 `thala-ctl sync-target --repo alpha [來源]` 快轉上游同名分支，省略來源時使用既有的 `origin`。同步只暫停指定 repo 的派工和合併，驗證物件與權限後自動恢復。來源、重試及未結案 claim 的影響見[日常同步上游](docs/m7-multi-repo-upgrade.md#sync-target)。
+
+在 Linux 同 UID 直接部署中，可為每個 repo 準備[送件授權範本](docs/m7-repo-template.md)。用 `thala-ctl exec submit --from-template --file request.json --dry-run` 核對目標分支、授權、gate 和 budget。一般完整送件仍用 `submit --file`。
 
 ### 容器部署（M4）
 
@@ -178,9 +182,15 @@ M4 以單一 Docker 容器部署（`tini` → `thala-init` → `thala-daemon` �
 
 `setup`、`drain`、`intake`、`budget`、`retention`、`forge`、`volume`、`restore` 在 clap 定義中標為 `hide = true`，不出現在 `thala --help` 的子命令列表，但仍可直接呼叫（`setup` 除外，仍是 stub）。`thala` 退出碼：2 為輸入錯誤、3 為拒絕、4 為資料庫或本機讀寫失敗、5 為 `drain --wait` 逾時；`health` 另用 1（unhealthy）與 2（degraded）。事件串流不是 CLI 子命令，屬 monitor 協定查詢（`MonitorQuery::Events`）。
 
+builder 在修復時若遇到 spec 衝突（`spec_conflict`）或無法靠檔案變更滿足的 finding（`not_fixable_by_file_changes`），可按修復提示回報 `blocker`。回報須指向這次輸入中待修復的 evidence、finding 並附上理由，不能同時交付檔案變更。若無法確認原檔案未變，或工作樹有新增的未追蹤或忽略檔案，Core 會拒絕回報。只改 commit 訊息不會形成新 candidate。有效回報不計入重試。Core 會清理理由中的敏感資訊，再保留最多 2,000 位元組。`status` 會列出要主 agent 決定的問題。
+
+用 `decide` 回答時，`{"disposition":{"disposition":"repair"}}` 會要求繼續修復，`{"disposition":{"disposition":{"dismissed":{"reason":"已確認不需修改"}}}}` 會略過該 finding。全部確認略過後仍須重新審查或重跑原 gate 才能驗收。只有摘要而沒有結構化回報的無變更 job 依原規則處理。
+
 `retry_limit` 限制同一 stage 的重試計數。計數達上限就停止派工，設為 0 時連首次也不派。
 已預留但尚未啟動就被取代的 job 會占用 attempt 編號，不扣重試次數。例如 `retry_limit=1` 時，未啟動的 gate 第 1 次被取代後仍能派第 2 次。
 [Core 回歸測試](crates/thala-daemon/tests/m7_git_retry/core_loop_tests.rs) 同時核對 attempt 編號和重試計數。
+
+重試與對抗審查達上限時，依 `thala status --text` 顯示的最低值調高對應上限。修好登入等環境問題後，可只提高授權版本再派一次。隔離事故須先裁決。詳見[受阻原因與處理方式](docs/m7-blocked-resume.md)。
 
 Core 啟動 job 時產生的 baseline.json 讀取上限為 256 MiB，其他 runtime 輸入的上限不變。
 若無法讀取或驗證 baseline，或無法量測 worktree，導致缺少預期的 `BuildId`，結果只保留在歷史中，不扣重試次數。

@@ -396,27 +396,34 @@ pub(crate) fn thala_ref_inventory(
     inventory_by_repo(
         connection,
         references.iter().map(|name| (None, name.as_str())),
+        &[],
     )
 }
 
 fn inventory_by_repo<'a>(
     connection: &Connection,
     references: impl Iterator<Item = (Option<&'a str>, &'a str)>,
+    repos: &[crate::config::RepoRegistrationRecord],
 ) -> Result<RefInventory, thala_store::connection::StoreError> {
-    let active_candidates = {
+    // 取消登記只保留歷史，不可把已移除的 checkout 算進現役盤點和最早到期日。
+    let mut active_candidates = BTreeMap::new();
+    let mut earliest_expiry = None;
+    {
         let mut statement = connection.prepare(
-            "SELECT r.ref_name, c.repo FROM candidate_refs r JOIN claims c ON r.claim_id = c.claim_id WHERE r.recycled_by IS NULL"
+            "SELECT r.ref_name, c.repo, r.retain_until_unix FROM candidate_refs r JOIN claims c ON r.claim_id = c.claim_id WHERE r.recycled_by IS NULL"
         )?;
-        let rows = statement.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
-        rows.collect::<Result<BTreeMap<_, _>, _>>()?
-    };
-    let earliest_expiry: Option<i64> = connection.query_row(
-        "SELECT min(retain_until_unix) FROM candidate_refs WHERE recycled_by IS NULL",
-        [],
-        |row| row.get(0),
-    )?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(1)?;
+            if repos.is_empty() || repos.iter().any(|r| r.repo_id == id) {
+                active_candidates.insert(row.get::<_, String>(0)?, id);
+                if let Some(expiry) = row.get::<_, Option<i64>>(2)? {
+                    earliest_expiry =
+                        Some(earliest_expiry.map_or(expiry, |old: i64| old.min(expiry)));
+                }
+            }
+        }
+    }
     let ship_claims = thala_store::facts::load_ship_refs(connection, false)?
         .into_iter()
         .map(|record| (record.reference, record.claim))
@@ -554,7 +561,7 @@ fn collect_sample(config: &DaemonConfig) -> SampleReport {
     }
 }
 
-fn collect_refs(config: &DaemonConfig) -> Result<RefInventory, String> {
+pub(crate) fn collect_refs(config: &DaemonConfig) -> Result<RefInventory, String> {
     let read_refs = |dir: &str| -> Result<Vec<String>, String> {
         let git = thala_git::cli::GitCli::open(dir).map_err(|error| error.to_string())?;
         Ok(git
@@ -588,7 +595,7 @@ fn collect_refs(config: &DaemonConfig) -> Result<RefInventory, String> {
     let references = refs
         .iter()
         .flat_map(|(repo, names)| names.iter().map(move |name| (Some(*repo), name.as_str())));
-    inventory_by_repo(&connection, references).map_err(|error| error.to_string())
+    inventory_by_repo(&connection, references, &config.repos).map_err(|error| error.to_string())
 }
 
 /// 最新的 doctor 磁碟資料（行程內；monitor 在 daemon 行程內讀取）。

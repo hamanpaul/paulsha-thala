@@ -38,6 +38,7 @@ use thala_store::write::{evidence_representable, HarvestRecord};
 
 use crate::config::DaemonConfig;
 use crate::envelope_io::{read_json, read_limited_nofollow};
+use crate::launch::claim_repo_config;
 use crate::platform::ProcessTreePort;
 
 const TERMINAL_LIMIT: usize = 16 * 1024 * 1024;
@@ -91,7 +92,7 @@ pub(crate) fn harvest_ready_jobs<'a>(
         if crate::core_loop::stop_requested(&config.paths.state_dir) {
             break;
         }
-        let result = crate::launch::job_repo_config(connection, config, &job).and_then(|scoped| {
+        let result = claim_repo_config(connection, config, &job.claim).and_then(|scoped| {
             // 清單模式不可沿用其他 repo 的 Git，否則會向錯誤的 checkout 驗證並寫入 candidate。
             let repo_git;
             let git = if config.repos.is_empty() {
@@ -942,6 +943,28 @@ fn planner_invalid_path(value: &serde_json::Value) -> Option<String> {
     Some(safe)
 }
 
+/// builder 回報阻塞時不得同時交付檔案變更。仍由 Core 核對既有 evidence 及 finding，
+/// 只保留可交主 agent 決定的理由，無效回報走原本的輸出錯誤處理。
+fn validate_builder_blocker(
+    facts: &thala_domain::facts::ClaimFacts,
+    job: &Job,
+    outcome: &mut JobOutcome,
+    tree_unchanged: bool,
+) {
+    let Some(blocker) = outcome.builder_blocker().filter(|blocker| {
+        tree_unchanged
+            && thala_domain::next_step::builder_blocker_is_applicable(facts, job, blocker)
+    }) else {
+        *outcome = JobOutcome::Failed(FailureClass::OutputInvalid);
+        return;
+    };
+    if let JobOutcome::Completed { payload } = outcome {
+        let mut reason = crate::feedback::scrub(blocker.reason.as_str().trim(), &BTreeMap::new());
+        crate::feedback::truncate(&mut reason, 2_000);
+        payload["blocker"]["reason"] = serde_json::Value::String(reason);
+    }
+}
+
 /// Validate the builder's detached HEAD again at collection time, then persist its commit through
 /// a Core-owned branch ref and an accepted job-output candidate. A builder that left no new commit
 /// records `CandidateNotRetained` instead.
@@ -997,7 +1020,28 @@ fn builder_candidate_at_harvest(
         record_unretained_builder_output(connection, job, launch, terminal)?;
         return Ok((None, None));
     };
+    let reports_blocker = matches!(&result.outcome, JobOutcome::Completed { payload }
+        if payload.get("blocker").is_some());
+    // HEAD 或 tree 相同仍可能有未提交的修改。baseline 只涵蓋 tracked 檔案，
+    // 另沿用啟動時的檢查找出新增檔案。任一量測缺失都不能採信回報。
+    let blocker_worktree_unchanged = || {
+        launch.checkout_baseline_digest.is_some()
+            && terminal
+                .and_then(|t| t.build_location.as_ref())
+                .is_some_and(|location| location.tracked_matches_baseline)
+            && git
+                .worktree_untracked_or_ignored(worktree_path)
+                .is_ok_and(|paths| paths.is_empty())
+    };
     if head == launch_commit {
+        if reports_blocker {
+            validate_builder_blocker(
+                facts,
+                job,
+                &mut result.outcome,
+                blocker_worktree_unchanged(),
+            );
+        }
         record_candidate_not_retained(connection, job, head)?;
         return Ok((None, None));
     }
@@ -1075,6 +1119,20 @@ fn builder_candidate_at_harvest(
     if !current_is_consistent {
         result.outcome = JobOutcome::Failed(FailureClass::BranchMutation);
         record_unretained_builder_output(connection, job, launch, terminal)?;
+        return Ok((None, None));
+    }
+
+    if reports_blocker {
+        // 只改 commit 訊息不會產生新的檔案內容或 candidate。
+        let unchanged = git.tree_id_of(head).map_err(git_io)?
+            == git.tree_id_of(launch_commit).map_err(git_io)?;
+        validate_builder_blocker(
+            facts,
+            job,
+            &mut result.outcome,
+            unchanged && blocker_worktree_unchanged(),
+        );
+        record_candidate_not_retained(connection, job, head)?;
         return Ok((None, None));
     }
 
@@ -7495,7 +7553,7 @@ mod tests {
     /// 共同（F-RQ1／F-RQ8）：一座 reviewer + Harness 情境，供 quality 相關單元測試复用。
     /// payload 直接喂給 JobResult 的 Completed 資料；evidence 以「含 findings 的 Fail」
     /// 建模（findings 決定 verdict，quality 不影響）。
-    fn reviewer_scenario(
+    pub(super) fn reviewer_scenario(
         claim_id: &str,
         payload: serde_json::Value,
     ) -> (Job, LaunchRecord, JobResult) {
@@ -9620,6 +9678,10 @@ pub(crate) use throttle::tests::{harvest_fixture, run_and_harvest_job, throttle_
 #[cfg(test)]
 #[path = "../tests/m5_r103_fix_lineage/harvest_lineage_tests.rs"]
 mod r103_lineage_tests;
+
+#[cfg(test)]
+#[path = "../tests/m7_builder_blocker/harvest.rs"]
+mod builder_blocker_tests;
 
 #[cfg(test)]
 #[path = "planner_skeleton_tests.rs"]

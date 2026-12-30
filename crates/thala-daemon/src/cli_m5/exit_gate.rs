@@ -10,7 +10,6 @@
 //! 分類器只接收 `refs/thala/*`；`exit_gate_view` 負責 Git 與 store 唯讀查詢。
 use std::collections::BTreeMap;
 use std::io::{self, Write};
-use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::OptionalExtension;
@@ -66,8 +65,7 @@ pub(crate) fn run(config: &DaemonConfig, text: bool) -> Result<String, CliError>
 pub(crate) fn exit_gate_view(
     config: &DaemonConfig,
 ) -> Result<(CleanupGateView, ExitGateVerdict), CliError> {
-    let connection = thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
-        .map_err(|_| CliError::Store)?;
+    let connection = crate::cli::read_only_store(config)?;
     let mut doctor = DoctorView {
         orphan_worktrees: 0,
         residual_local_branches: 0,

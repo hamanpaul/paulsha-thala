@@ -1525,6 +1525,71 @@ fn verified_runtime_reads_follow_the_transaction_and_recheck_corruption() {
     check(700);
 }
 
+fn break_snapshot_overflow(seed: &rusqlite::Connection, path: &std::path::Path) {
+    seed.execute("VACUUM INTO ?1", [path.to_str().unwrap()])
+        .unwrap();
+    let page: usize = seed
+        .pragma_query_value(None, "page_size", |row| row.get(0))
+        .unwrap();
+    let mut bytes = std::fs::read(path).unwrap();
+    // 溢位頁的前 4 個位元組是下一頁的頁碼，其餘都是內容。
+    let overflow = bytes
+        .chunks(page)
+        .enumerate()
+        .filter(|(_, chunk)| chunk[4..].iter().all(|byte| *byte == b'b'))
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    assert!(overflow.len() > 2);
+    bytes[overflow[1] * page..][..4].fill(0);
+    std::fs::write(path, bytes).unwrap();
+}
+
+#[test]
+fn m7_quota_overflow_page_names_the_snapshot_until_isolated() {
+    check_quota_overflow(703);
+}
+
+#[test]
+fn m7_quota_overflow_in_latest_snapshot_can_be_isolated() {
+    check_quota_overflow(700);
+}
+
+fn check_quota_overflow(latest: u64) {
+    use thala_store::connection::{open_path, StoreError};
+    use thala_store::write::insert_snapshot;
+
+    let SnapshotBody::Quota(mut quota) = quota_body(701) else {
+        unreachable!()
+    };
+    quota.subscription = "b".repeat(50_000);
+    let bad = Snapshot::new(SnapshotKind::Quota, Seq(701), SnapshotBody::Quota(quota)).unwrap();
+    let healthy = |at| Snapshot::new(SnapshotKind::Quota, Seq(at), quota_body(at)).unwrap();
+    let (seed, facts, _) = seeded_m3(2);
+    insert_snapshot(&seed, &healthy(700)).unwrap();
+    insert_snapshot(&seed, &bad).unwrap();
+    for at in 702..=latest {
+        insert_snapshot(&seed, &healthy(at)).unwrap();
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    break_snapshot_overflow(&seed, &path);
+    let db = open_path(&path).unwrap();
+    let load = || load_claim_facts_with_runtime(&db, &facts.claim.id, "runtime", 800);
+    let error = load().unwrap_err();
+    let prefix = format!("snapshot {} 無法載入：", bad.id.as_ref());
+    assert!(
+        matches!(&error, StoreError::InvalidData(message) if message.starts_with(&prefix)),
+        "最新有效序號 {latest}，{error}"
+    );
+    isolate_snapshot(&db, &bad.id, "fixture").unwrap();
+    let loaded = load().unwrap();
+    assert_eq!(loaded.snapshots[&SnapshotKind::Quota], healthy(latest));
+    assert_eq!(
+        loaded.resources.subscriptions[0].observed_unix,
+        Some(latest)
+    );
+}
+
 #[test]
 fn unreadable_overflow_page_names_the_snapshot_until_isolated() {
     use thala_store::connection::{open_path, StoreError};
@@ -1576,22 +1641,7 @@ fn unreadable_overflow_page_names_the_snapshot_until_isolated() {
         }
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.db");
-        seed.execute("VACUUM INTO ?1", [path.to_str().unwrap()])
-            .unwrap();
-        let page: usize = seed
-            .pragma_query_value(None, "page_size", |row| row.get(0))
-            .unwrap();
-        let mut bytes = std::fs::read(&path).unwrap();
-        // 溢位頁的前 4 個位元組是下一頁的頁碼，其餘都是內容。
-        let overflow = bytes
-            .chunks(page)
-            .enumerate()
-            .filter(|(_, chunk)| chunk[4..].iter().all(|byte| *byte == b'b'))
-            .map(|(index, _)| index)
-            .collect::<Vec<_>>();
-        assert!(overflow.len() > 2);
-        bytes[overflow[1] * page..][..4].fill(0);
-        std::fs::write(&path, bytes).unwrap();
+        break_snapshot_overflow(&seed, &path);
 
         let db = open_path(&path).unwrap();
         let load = || load_claim_facts_with_runtime(&db, &facts.claim.id, "runtime", 800);

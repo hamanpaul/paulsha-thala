@@ -18,6 +18,12 @@ pub(crate) struct VolumeArgs {
     command: VolumeCommand,
 }
 
+impl VolumeArgs {
+    pub(crate) fn is_restore(&self) -> bool {
+        matches!(self.command, VolumeCommand::Restore(_))
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum VolumeCommand {
     #[command(name = "restore-backup")]
@@ -53,7 +59,7 @@ pub(crate) fn run(
                 &adopt_schema_range(),
                 false,
             )
-            .map_err(|_| CliError::Store)?;
+            .map_err(CliError::store_open)?;
             let roots = vec![
                 (
                     thala_domain::projection::VolumeKind::State,

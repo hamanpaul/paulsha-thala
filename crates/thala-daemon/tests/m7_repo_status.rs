@@ -206,3 +206,110 @@ fn unsupported_multi_repo_runtime_refuses_submit_before_writing() {
     config.same_uid_execution_enabled = true;
     run(&fixture, &config, &submit);
 }
+
+#[test]
+fn multiple_repos_share_the_audit_database_and_job_diagnostics() {
+    let (fixture, config) = two_repos();
+    let call = |args: &[&str]| run(&fixture, &config, args);
+    assert!(json(&fixture, &config, &["trial", "reservation", "audit"]).is_array());
+    assert_eq!(call(&["trial", "freeze", "status"]).trim(), "none");
+    assert!(json(&fixture, &config, &["shadow", "audit"]).is_array());
+    assert_eq!(
+        json(&fixture, &config, &["shadow", "export", "--since", "0"])["since"],
+        0
+    );
+    assert_eq!(call(&["doctor", "compact-audit"]).trim(), "none");
+    let note = call(&[
+        "intervene",
+        "record",
+        "--claim",
+        "monitor-beta",
+        "--kind",
+        "manual_retry",
+        "--detail",
+        "已檢查登入",
+    ]);
+    assert!(note.contains("manual_retry"));
+    let db = fixture.open_database();
+    let count: i64 = db
+        .query_row(
+            "SELECT count(*) FROM interventions WHERE claim_id = 'monitor-beta'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+    // 找不到 job 必須讓原本的檢查拒絕，不能在多 repo 分派時被擋，或默認程序已退出。
+    for (args, reason) in [
+        (
+            &[
+                "doctor",
+                "--confirm-absent",
+                "unknown@1",
+                "--reason",
+                "重查",
+            ][..],
+            "找不到指定 job",
+        ),
+        (&["trial", "judgment-status"][..], "缺少當期 JEV answer"),
+    ] {
+        let out = common::cli::run(&fixture.runtime, &config, args).unwrap();
+        assert_eq!(out.status.code(), Some(3), "{args:?} {out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(reason),
+            "{args:?} {out:?}"
+        );
+    }
+}
+
+// 多 repo 只支援 Linux 直接部署。Windows 對 backup_database 開啟的唯讀檔案
+// 呼叫 sync_all 會拒絕存取，無法進入這裡要驗證的還原與資料遺失檢查。
+#[cfg(target_os = "linux")]
+#[test]
+fn multiple_repos_can_restore_a_stopped_database_with_the_existing_loss_check() {
+    let (fixture, config) = two_repos();
+    let backup = fixture.runtime.root.path().join("backups/both.sqlite");
+    thala_daemon::release::backup_database(Path::new(&config.paths.state_db), &backup).unwrap();
+    fixture.seed_claim_with("after-backup", |f| f.claim.repo = "team/beta".into());
+    let mut args = vec!["volume", "restore-backup", backup.to_str().unwrap()];
+    let refused = common::cli::run(&fixture.runtime, &config, &args).unwrap();
+    assert_eq!(refused.status.code(), Some(3), "{refused:?}");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("--accept-loss"),
+        "{refused:?}"
+    );
+    let ids = || {
+        let db = fixture.open_database();
+        let mut rows = db
+            .prepare("SELECT claim_id FROM claims ORDER BY claim_id")
+            .unwrap();
+        rows.query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    assert_eq!(ids(), ["after-backup", "monitor-beta", "monitor-claim"]);
+    args.push("--accept-loss");
+    assert!(run(&fixture, &config, &args).contains("已還原"));
+    assert_eq!(ids(), ["monitor-beta", "monitor-claim"]);
+}
+
+#[test]
+fn multiple_repos_still_refuse_commands_for_a_single_trial_or_container() {
+    let (fixture, config) = two_repos();
+    for args in [
+        &["trial", "preflight"][..],
+        &["trial", "freeze", "supersede", "--reason", "測試"],
+        &["trial", "egress-verdict"],
+        &["doctor", "--exit-gate"],
+        &["m5", "gc-readback"],
+        &["volume", "adopt", "--discard", "git"],
+    ] {
+        let out = common::cli::run(&fixture.runtime, &config, args).unwrap();
+        assert_eq!(out.status.code(), Some(3), "{args:?} {out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("尚未支援多 repo"),
+            "{args:?} {out:?}"
+        );
+    }
+}

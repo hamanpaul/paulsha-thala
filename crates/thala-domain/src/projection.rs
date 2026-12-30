@@ -20,7 +20,7 @@ use crate::workflow::{ComparisonSchedule, KindParams, Workflow, WorkflowIdentity
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NextStepView {
     pub actions: Vec<String>,
@@ -329,6 +329,20 @@ pub struct DerivedViewRecord {
     pub root: Option<ClaimId>,
 }
 
+fn revise_authorization_hint(claim: &ClaimId) -> String {
+    format!("用 `thala submit --revise-authorization {claim} --file auth.json` 提交完整新版授權")
+}
+
+fn limit_hint(claim: &ClaimId, field: &str, used: u32) -> String {
+    match used.checked_add(1) {
+        Some(minimum) => format!(
+            "請將 {field} 至少調到 {minimum}，再{}。",
+            revise_authorization_hint(claim)
+        ),
+        None => format!("{field} 已無法再提高，可用 `thala cancel` 撤回。"),
+    }
+}
+
 pub fn derived_view_for(
     step: &NextStep,
     facts: &ClaimFacts,
@@ -378,13 +392,66 @@ pub fn derived_view_for(
                 }
             }
         }
+        // 完整步驟在受阻當下就顯示。到期後只補上回答無法解除的提示。
         let reason = match action {
-            NextAction::Blocked { reason }
-            | NextAction::AskMainAgent(Question::ResolveBlocked(reason)) => reason,
+            NextAction::Blocked { reason } => reason,
+            NextAction::AskMainAgent(Question::ResolveBlocked(BlockedReason::RetryExhausted(
+                _,
+            ))) => {
+                *label = "重試已耗盡，回答無法解除。可用 `thala cancel` 撤回。".into();
+                continue;
+            }
+            NextAction::AskMainAgent(Question::ResolveBlocked(
+                BlockedReason::AdversarialReviewExhausted { .. },
+            )) => {
+                *label = "審查輪數不會因回答而減少。可用 `thala cancel` 撤回。".into();
+                continue;
+            }
             _ => continue,
         };
-        let BlockedReason::RetryExhausted(stage) = reason else {
-            continue;
+        let authorization = crate::child_claim::effective_authorization(facts);
+        let stage = match reason {
+            BlockedReason::RetryExhausted(stage) => {
+                let used = step
+                    .trace
+                    .reconciled
+                    .retry_counts
+                    .get(stage)
+                    .copied()
+                    .unwrap_or(0);
+                label.push_str(&format!(
+                    "，已用 {used} 次，上限 {} 次。{}",
+                    authorization.retry_limit,
+                    limit_hint(&facts.claim.id, "retry_limit", used)
+                ));
+                stage
+            }
+            BlockedReason::AdversarialReviewExhausted { rounds } => {
+                *label = format!(
+                    "目前受阻：對抗審查已用 {rounds} 輪，已達 {} 輪上限。{}",
+                    authorization.adversarial_review_limit,
+                    limit_hint(&facts.claim.id, "adversarial_review_limit", *rounds)
+                );
+                continue;
+            }
+            BlockedReason::JobRecoveryBlocked(class) => {
+                let repair = match class {
+                    crate::job::FailureClass::Auth => "修復登入並執行 `thala refresh --agents`",
+                    crate::job::FailureClass::ExecutorConfig => "修正執行設定",
+                    crate::job::FailureClass::Sandbox => "修復沙箱環境",
+                    _ => "修復環境",
+                };
+                *label = format!(
+                    "目前受阻：請先{repair}，再{}。回答核准無法重派。",
+                    revise_authorization_hint(&facts.claim.id)
+                );
+                continue;
+            }
+            BlockedReason::IsolationIncident { .. } => {
+                label.push_str("。用 `thala trial isolation list` 查詢，再以 `thala trial isolation resolve` 裁決。");
+                continue;
+            }
+            _ => continue,
         };
         let latest = facts
             .jobs
@@ -1151,7 +1218,7 @@ pub(crate) fn blocked_label(reason: &BlockedReason) -> String {
 
 /// R101-C（F9）：回答 Approve 也無法前進的問題不提供給主 agent。`RetryExhausted`、`AdversarialReviewExhausted` 的次數只增不減，
 /// 推導不讀 `BlockedResolved`，回答只會多一筆介入、同一個問題再出現；出口是撤回或 owner 提交新版授權
-/// （改 `retry_limit`），所以只在投影（`questions` 與渲染文字）省略，推導與 `NextStep` 動作維持不變。
+/// （調高對應的重試或審查上限），所以只在投影（`questions` 與渲染文字）省略，推導與 `NextStep` 動作維持不變。
 fn question_is_offered(question: &Question) -> bool {
     !matches!(
         question,
@@ -1205,6 +1272,15 @@ pub fn question_label(question: &Question) -> String {
         Question::SelectCandidate { .. } => "請主 agent 選擇 candidate".into(),
         Question::FindingDisposition { finding, .. } => {
             format!("請主 agent 決定發現事項 {finding} 的處置")
+        }
+        Question::BuilderBlocker { blocker, .. } => {
+            use crate::job::BuilderBlockerKind;
+            let kind = match blocker.kind {
+                BuilderBlockerKind::SpecConflict => "與 spec 衝突",
+                BuilderBlockerKind::NotFixableByFileChanges => "無法以檔案變更滿足",
+            };
+            format!("builder 回報{kind}（{}），請主 agent 決定 evidence {} 的 finding {} 如何處置",
+                blocker.reason.as_str(), blocker.evidence, blocker.finding)
         }
     }
 }

@@ -40,6 +40,7 @@ description: 用 thala CLI 提交 claim、查 status、回答開放問題、取�
 - 讀取重點：`下一步`（Core 認可的可執行動作）、`執行中的 job`、`等待啟動的 job`（含未啟動理由）、`待處理回答`（已送出、Core 尚未處理的回答筆數，不是待回答問題數）、最近的回答 outcome。
 - 待回答的問題沒有獨立清單：它們以「請主 agent …」開頭的下一步項目呈現；`decide` 的 INDEX 是這些問題在下一步項目中依出現順序從 0 起算的位置。
 - `monitor 暫不可用，已降級讀取唯讀快照`：資料來自降級讀取，不一定是最新，判斷前先 `refresh` 或等 daemon 恢復。
+- Linux 同 UID 受管直接部署若顯示「目前為離線讀取」，`status` 和 `doctor` 仍可查閱快照，`doctor --strict` 會以 3 退出。請檢查 daemon 和 monitor。
 
 #### 鮮度判讀
 
@@ -91,11 +92,14 @@ description: 用 thala CLI 提交 claim、查 status、回答開放問題、取�
 | 現象 | 退出碼 | 處置 |
 |---|---|---|
 | `缺少 --config 或 THALA_CONFIG` | 2 | 補上設定檔路徑 |
-| `設定檔無法讀取或內容無效` | 4 | 檢查設定檔 JSON 與路徑，不要猜測預設值 |
+| `設定檔無法讀取或內容無效` | 4 | 依診斷行檢查開檔錯誤、JSON 行列位置或無效的設定欄位 |
 | `claim id 格式不安全` | 2 | 修正 claim id 字元或長度 |
 | `spec 必須至少包含一項驗收標準` | 2 | 補上驗收標準後重新 submit |
 | `找不到可修訂的 claim` | 3 | 先用 status 確認 claim id |
 | `目前沒有可回答的問題`／`問題索引不存在或已失效` | 3 | 重新讀 status 取得最新索引 |
+| `資料庫維護中，請稍後重試` | 4 | 等維護結束後重試 |
+| `資料庫 schema 較新（db=…, binary_max=…），請改用相符版本的 binary` | 4 | 換用支援該 schema 的版本 |
+| `資料庫需要 migration，請由 Core 升級` | 4 | 等 Core 完成升級後重試 |
 | `資料庫操作失敗` | 4 | 檢查 state db 路徑與權限，必要時再試一次 |
 | `本機資料讀寫失敗`（附診斷行） | 4 | 依 `診斷：` 的階段與細節處理 |
 | `盤點環境不可用` | 4 | 檢查 harness 執行檔與 discovery 設定，doctor 會有對應紀錄 |

@@ -267,22 +267,45 @@ pub fn load_authorization_revisions(
     conn: &Connection,
     claim: &ClaimId,
 ) -> Result<Vec<AuthorizationRevisionRecord>, StoreError> {
+    Ok(authorization_sources(conn, claim, false)?.0)
+}
+
+/// 已改版的子 claim 即使沒發生過到期還原，也要核對最新版本是否隨父授權收窄。
+/// 只回傳這個判定，啟動中的 job 仍只在發生過還原時才使用整份修訂紀錄。
+pub(super) fn authorization_sources(
+    conn: &Connection,
+    claim: &ClaimId,
+    revised_child: bool,
+) -> Result<(Vec<AuthorizationRevisionRecord>, bool), StoreError> {
     let has_events: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'scheduling_events')",
         [],
         |row| row.get(0),
     )?;
     if !has_events {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     }
     let restored: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM scheduling_events WHERE claim_id = ?1 AND kind = 'authorization_restored')",
         [claim.as_ref()],
         |row| row.get(0),
     )?;
-    if !restored {
-        return Ok(Vec::new());
+    if !restored && !revised_child {
+        return Ok((Vec::new(), false));
     }
+    let records = authorization_history(conn, claim)?;
+    let automatic = records
+        .iter()
+        .filter(|record| record.source != AuthorizationRevisionSourceKind::Parent)
+        .max_by_key(|record| record.authorization.version)
+        .is_some_and(|record| record.source == AuthorizationRevisionSourceKind::Automatic);
+    Ok((if restored { records } else { Vec::new() }, automatic))
+}
+
+fn authorization_history(
+    conn: &Connection,
+    claim: &ClaimId,
+) -> Result<Vec<AuthorizationRevisionRecord>, StoreError> {
     let mut records = load_claim_authorization_versions(conn, claim)?;
     let spawn = super::m5::load_spawn_record(conn, claim)?;
     let (Some(spawn), Some((first, rest))) = (spawn, records.split_first_mut()) else {

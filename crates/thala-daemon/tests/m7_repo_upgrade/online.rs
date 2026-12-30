@@ -8,6 +8,9 @@ use std::process::{Command, Output};
 use thala_daemon::config::load_runtime_config;
 use thala_git::cli::GitCli;
 
+#[path = "remove.rs"]
+mod remove;
+
 fn cli_command(path: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_thala"));
     cmd.arg("--config")
@@ -51,6 +54,95 @@ fn start(alpha: &TestRuntime, config: &DaemonConfig) -> (DaemonProcess, PathBuf)
 
 fn add(path: &Path, beta: &TestRuntime) -> Output {
     add_from(path, &beta.repo_dir)
+}
+
+#[test]
+fn m7_cli_stopped_daemon_keeps_status_readable_but_fails_strict_doctor() {
+    let alpha = TestRuntime::new().unwrap();
+    let (config, _) = setup(&alpha);
+    let (daemon, path) = start(&alpha, &config);
+    let live = cli(&path, &["doctor", "--strict"]);
+    assert!(live.status.success(), "{live:?}");
+    let status = cli(&path, &["status"]);
+    assert!(
+        status.status.success() && status.stderr.is_empty(),
+        "{status:?}"
+    );
+    drop(daemon);
+    assert!(list(&path).contains("請先確認 daemon"));
+    let strict = cli(&path, &["doctor", "--strict"]);
+    let status = cli(&path, &["status"]);
+    let stale: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert!(status.status.success() && stale["degraded"] == true);
+    assert_eq!(
+        strict.status.code(),
+        Some(3),
+        "status={:?}, doctor --strict={:?}",
+        status.status.code(),
+        strict.status.code()
+    );
+    assert!(String::from_utf8_lossy(&strict.stderr).contains("daemon"));
+    for args in [
+        &["status"][..],
+        &["status", "--runtime"],
+        &["status", "--text"],
+        &["doctor"],
+    ] {
+        let output = cli(&path, args);
+        assert!(output.status.success(), "{args:?} {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("離線"),
+            "{args:?} {output:?}"
+        );
+    }
+}
+
+#[test]
+fn m7_cli_strict_doctor_requires_a_monitor_reply_after_daemon_start() {
+    let alpha = TestRuntime::new().unwrap();
+    let (mut config, _) = setup(&alpha);
+    let (_daemon, _) = start(&alpha, &config);
+    config.paths.monitor_endpoint = alpha
+        .root
+        .path()
+        .join("missing.sock")
+        .to_string_lossy()
+        .into_owned();
+    let offline = common::cli::run(&alpha, &config, &["doctor", "--strict"]).unwrap();
+    assert_eq!(offline.status.code(), Some(3), "{offline:?}");
+    assert!(String::from_utf8_lossy(&offline.stderr).contains("monitor"));
+}
+
+#[test]
+fn m7_config_repo_add_forge_error_hides_invalid_values() {
+    let alpha = TestRuntime::new().unwrap();
+    let (config, _) = setup(&alpha);
+    let (_daemon, path) = start(&alpha, &config);
+    let forge = alpha.root.path().join("forge.json");
+    fs::write(
+        &forge,
+        r#"{"token_file":"private-value","private-value":true}"#,
+    )
+    .unwrap();
+    let output = cli(
+        &path,
+        &[
+            "repo",
+            "add",
+            "--repo",
+            BETA,
+            "--forge-config",
+            forge.to_str().unwrap(),
+            "unused",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(4), "{output:?}");
+    let detail = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        detail.contains("forge") && detail.contains("line") && detail.contains("column"),
+        "{detail}"
+    );
+    assert!(!detail.contains("private-value"));
 }
 
 fn add_from(path: &Path, source: &Path) -> Output {
@@ -345,6 +437,49 @@ fn submit_file(runtime: &TestRuntime, repo: &str, claim: &str) -> PathBuf {
     record.authorization.same_uid_opt_in = true;
     fs::write(&file, serde_json::to_vec(&record).unwrap()).unwrap();
     file
+}
+
+#[test]
+fn repo_report_does_not_block_fresh_or_interrupted_direct_install() {
+    use thala_daemon::config::DeploymentKind;
+    use thala_daemon::repo_reload::DAEMON_REPOS;
+    use thala_daemon::volume::check_identity;
+    use thala_domain::release::VolumeSetVerdict;
+
+    let alpha = TestRuntime::new().unwrap();
+    let (mut config, _) = setup(&alpha);
+    config.managed_release = true;
+    let file = alpha.root.path().join("daemon.json");
+    let state = Path::new(&alpha.paths.state_dir);
+    let report = state.join(DAEMON_REPOS);
+    fs::write(&file, serde_json::to_vec(&config).unwrap()).unwrap();
+
+    // 只有容器啟動會檢查多個 volume 是否為空。該模式不會寫出登記回報。
+    let mut container = config.clone();
+    container.deployment = DeploymentKind::Container;
+    container.watch_repos(&file).unwrap();
+    container.report_repos(DAEMON_REPOS);
+    assert!(!report.exists());
+
+    // 刻意讓回報早於資料庫及識別檔出現，再模擬寫入識別檔後、Core 初始化前中斷。
+    config.watch_repos(&file).unwrap();
+    config.report_repos(DAEMON_REPOS);
+    assert!(report.is_file());
+    assert!(!Path::new(&config.paths.state_db).exists());
+    let marker = state.join("volume-set.json");
+    assert!(!marker.exists());
+    assert_eq!(
+        check_identity(&config).unwrap(),
+        VolumeSetVerdict::FreshInit
+    );
+    let first = fs::read(&marker).unwrap();
+    let restarted = load_runtime_config(&file).unwrap();
+    assert!(matches!(
+        check_identity(&restarted).unwrap(),
+        VolumeSetVerdict::ResumeInit { .. }
+    ));
+    assert_eq!(fs::read(&marker).unwrap(), first);
+    assert!(report.is_file());
 }
 
 #[test]

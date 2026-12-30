@@ -85,15 +85,15 @@
       "source": "$HOME/.agents/skills/thala-usage",
       "source_version": {
         "repository": "paulsha-thala",
-        "commit": "18d31b7",
-        "date": "2026-12-24",
+        "commit": "a455fd5",
+        "date": "2026-12-30",
         "content": "owner-authored thin skill; fixed copy at tests/fixtures/canonical-skills/thala-usage"
       },
       "entries": [
         {
           "name": "thala-usage",
-          "digest_linux": "39484df047eee949d2f4c6cd1e0364f1dceda641c87545d9f9e7ca2b0ce619b1",
-          "digest_windows": "39484df047eee949d2f4c6cd1e0364f1dceda641c87545d9f9e7ca2b0ce619b1"
+          "digest_linux": "cfb1efbd4638b8a11fffee2df2f7fc41a217b6234b3369b52a227aaf9a285e99",
+          "digest_windows": "cfb1efbd4638b8a11fffee2df2f7fc41a217b6234b3369b52a227aaf9a285e99"
         }
       ]
     },
@@ -168,8 +168,8 @@
     },
     {
       "entry": "thala-usage",
-      "digest_linux": "39484df047eee949d2f4c6cd1e0364f1dceda641c87545d9f9e7ca2b0ce619b1",
-      "digest_windows": "39484df047eee949d2f4c6cd1e0364f1dceda641c87545d9f9e7ca2b0ce619b1"
+      "digest_linux": "cfb1efbd4638b8a11fffee2df2f7fc41a217b6234b3369b52a227aaf9a285e99",
+      "digest_windows": "cfb1efbd4638b8a11fffee2df2f7fc41a217b6234b3369b52a227aaf9a285e99"
     }
   ]
 }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::cli::{io_at, sync_target::lock_directory};
+use crate::cli::{config_at, io_at, sync_target::lock_directory};
 use crate::config::{load_runtime_config, RepoRegistrationRecord};
 use crate::envelope_io::{read_json, read_runtime_document, rename_json_temporary};
 use crate::repo_reload::{RepoConfigRecord, RepoReportRecord, CORE_REPOS, DAEMON_REPOS};
@@ -8,9 +8,10 @@ use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::time::Duration;
 use thala_git::cli::GitCli;
-use thala_store::connection::{open_checked, StoreConnectionReceipt};
+use thala_store::connection::StoreConnectionReceipt;
 
 mod add;
+mod remove;
 const WAIT: Duration = Duration::from_secs(5);
 const RESTART: &str = "全域設定尚未生效，請先重啟服務再修改 repo 登記";
 
@@ -26,44 +27,63 @@ pub(crate) fn config_lock(path: &Path, shared: bool) -> Result<File, CliError> {
 }
 
 fn database(config: &DaemonConfig) -> Result<StoreConnectionReceipt, CliError> {
-    open_checked(
-        Path::new(&config.paths.state_db),
-        &crate::cli::current_schema_range(),
-        false,
-    )
-    .map_err(|_| CliError::Store)
+    crate::cli::read_only_store(config)
 }
 
 #[allow(clippy::incompatible_msrv)]
-fn applied(config: &DaemonConfig) -> Result<[RepoConfigRecord; 2], CliError> {
+fn read_applied(
+    config: &DaemonConfig,
+    name: &str,
+    lock: &str,
+) -> Result<RepoConfigRecord, CliError> {
     let dir = Path::new(&config.paths.state_dir);
-    let read = |name: &str, lock: &str| {
-        const OFFLINE: &str = "請先確認 daemon 與 Core 正在執行，若已變更全域設定請先重啟服務";
-        // 沒有回報時不碰單例鎖，避免恰好擋住服務啟動。重啟後不能採信上一個程序的回報。
-        let applied = read_json::<RepoReportRecord>(dir.join(name)).map_err(|error| {
-            CliError::Rejected(if error.kind() == std::io::ErrorKind::NotFound {
-                OFFLINE
-            } else {
-                "尚未取得 daemon 與 Core 的 repo 登記，請確認服務版本與啟動狀態"
-            })
-        })?;
-        if crate::platform::process_start_time(applied.pid).ok() != Some(applied.process_start_time)
-        {
-            return Err(CliError::Rejected(OFFLINE));
-        }
-        let file = File::open(dir.join(lock)).map_err(|_| CliError::Rejected(OFFLINE))?;
-        if !matches!(
-            file.try_lock_shared(),
-            Err(std::fs::TryLockError::WouldBlock)
-        ) {
-            return Err(CliError::Rejected(OFFLINE));
-        }
-        Ok(applied.repo_config)
-    };
+    const OFFLINE: &str = "請先確認 daemon 與 Core 正在執行，若已變更全域設定請先重啟服務";
+    // 沒有回報時不碰單例鎖，避免恰好擋住服務啟動。重啟後不能採信上一個程序的回報。
+    let applied = read_json::<RepoReportRecord>(dir.join(name)).map_err(|error| {
+        CliError::Rejected(if error.kind() == std::io::ErrorKind::NotFound {
+            OFFLINE
+        } else {
+            "尚未取得 daemon 與 Core 的 repo 登記，請確認服務版本與啟動狀態"
+        })
+    })?;
+    if crate::platform::process_start_time(applied.pid).ok() != Some(applied.process_start_time) {
+        return Err(CliError::Rejected(OFFLINE));
+    }
+    let file = File::open(dir.join(lock)).map_err(|_| CliError::Rejected(OFFLINE))?;
+    if !matches!(
+        file.try_lock_shared(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ) {
+        return Err(CliError::Rejected(OFFLINE));
+    }
+    Ok(applied.repo_config)
+}
+
+fn daemon_report(config: &DaemonConfig) -> Result<RepoConfigRecord, CliError> {
+    read_applied(config, DAEMON_REPOS, "daemon.lock")
+}
+
+fn applied(config: &DaemonConfig) -> Result<[RepoConfigRecord; 2], CliError> {
     Ok([
-        read(DAEMON_REPOS, "daemon.lock")?,
-        read(CORE_REPOS, "core.lock")?,
+        daemon_report(config)?,
+        read_applied(config, CORE_REPOS, "core.lock")?,
     ])
+}
+
+pub(crate) fn offline_message(config: &DaemonConfig) -> Option<&'static str> {
+    // 受管直接部署一定要有本次啟動的回報。未受管 Local 也允許只用 CLI 查閱既有資料庫。
+    if !crate::gates::supports_sync(config) {
+        return None;
+    }
+    let report = Path::new(&config.paths.state_dir).join(DAEMON_REPOS);
+    if !config.managed_release && matches!(report.try_exists(), Ok(false)) {
+        return None;
+    }
+    Some(if daemon_report(config).is_ok() {
+        "daemon 正在執行，但 monitor 無法回應，目前為離線讀取。"
+    } else {
+        "無法確認 daemon 正在執行，目前為離線讀取。"
+    })
 }
 
 fn check_active(config: &DaemonConfig, path: &Path) -> Result<(), CliError> {
@@ -98,6 +118,10 @@ pub(crate) fn run(
     }
     match args {
         RepoCommand::List => list(config, path),
+        RepoCommand::Remove { repo } => {
+            check_active(config, path)?;
+            remove::run(config, path, &repo)
+        }
         RepoCommand::Add {
             repo,
             target_branch,
@@ -183,7 +207,30 @@ fn list(config: &DaemonConfig, path: &Path) -> Result<String, CliError> {
             "repo={id} target_branch={branch} 可派工={yes} 狀態={state}"
         ));
     }
+    // 其餘 repo 已可派工，不代表 daemon 與 Core 都已放下舊登記。
+    if let Ok(records) = running {
+        for id in records
+            .iter()
+            .flat_map(|r| r.repos.keys())
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            if !id.is_empty() && !current.repos.contains_key(id) {
+                rows.push(format!("取消登記待載入 {id}"));
+            }
+        }
+    }
     Ok(rows.join("\n"))
+}
+
+fn private_json(
+    path: &Path,
+    value: &impl serde::Serialize,
+) -> Result<tempfile::NamedTempFile, CliError> {
+    let mut temp =
+        tempfile::NamedTempFile::new_in(parent(path)).map_err(io_at("建立私有設定暫存檔"))?;
+    serde_json::to_writer_pretty(&mut temp, value).map_err(io_at("寫入設定"))?;
+    temp.as_file().sync_all().map_err(io_at("同步設定"))?;
+    Ok(temp)
 }
 
 /// 只替換登記欄位，其他全域欄位保留原 JSON，比較基準為持鎖前已驗證過的設定。
@@ -193,18 +240,16 @@ fn publish(
     repos: &[RepoRegistrationRecord],
 ) -> Result<(), CliError> {
     let raw = read_runtime_document(path).map_err(io_at("讀取原設定"))?;
-    let mut next: serde_json::Value = serde_json::from_slice(&raw).map_err(io_at("讀取原設定"))?;
+    let mut next: serde_json::Value = serde_json::from_slice(&raw)
+        .map_err(|error| io_at("讀取原設定")(crate::cli::json_diagnostic(&error)))?;
     for key in ["repo_dir", "repo_id", "forge"] {
         next.as_object_mut()
             .ok_or(CliError::Rejected("設定格式錯誤"))?
             .remove(key);
     }
     next["repos"] = serde_json::to_value(repos).map_err(io_at("建立登記"))?;
-    let mut temp =
-        tempfile::NamedTempFile::new_in(parent(path)).map_err(io_at("建立私有設定暫存檔"))?;
-    serde_json::to_writer_pretty(&mut temp, &next).map_err(io_at("寫入設定"))?;
-    temp.as_file().sync_all().map_err(io_at("同步設定"))?;
-    let validated = load_runtime_config(temp.path()).map_err(io_at("驗證新設定"))?;
+    let temp = private_json(path, &next)?;
+    let validated = load_runtime_config(temp.path()).map_err(config_at("驗證新設定"))?;
     if RepoConfigRecord::new(path, &validated)
         .map_err(io_at("核對設定"))?
         .global
@@ -233,7 +278,7 @@ fn publish(
 }
 
 fn recheck(path: &Path, config: &DaemonConfig) -> Result<(), CliError> {
-    let latest = load_runtime_config(path).map_err(io_at("重讀設定"))?;
+    let latest = load_runtime_config(path).map_err(config_at("重讀設定"))?;
     if &latest != config {
         return Err(CliError::Rejected("設定已由其他操作更新，請重試"));
     }

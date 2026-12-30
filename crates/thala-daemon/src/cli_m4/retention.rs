@@ -5,7 +5,7 @@
 //! cursor 判定，只在 daemon 執行，不在預覽內。
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::cli::CliError;
@@ -23,8 +23,7 @@ pub(crate) fn run(
     environment: &BTreeMap<String, String>,
 ) -> Result<String, CliError> {
     let _ = (args, environment);
-    let connection = thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
-        .map_err(|_| CliError::Store)?;
+    let connection = crate::cli::read_only_store(config)?;
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs());

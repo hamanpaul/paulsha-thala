@@ -2,7 +2,6 @@
 //! 實作的包只改本檔；`mod.rs` 的 match 與 cli.rs 分派已寫定。
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use crate::cli::CliError;
 use crate::config::DaemonConfig;
@@ -59,12 +58,7 @@ fn create_api_budget(config: &DaemonConfig, profile: &str, limit: u64) -> Result
     if profile.trim().is_empty() {
         return Err(CliError::Input("profile 不可為空"));
     }
-    let connection = thala_store::connection::open_checked(
-        Path::new(&config.paths.state_db),
-        &crate::cli::current_schema_range(),
-        true,
-    )
-    .map_err(|_| CliError::Store)?;
+    let connection = crate::cli::open_checked_state(config)?;
     let version = next_version(&connection, profile)?;
     let (consumed, overrun) = usage_totals(&connection, profile)?;
     let id = api_budget_id(profile, version);

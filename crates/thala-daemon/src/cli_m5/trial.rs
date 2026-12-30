@@ -19,6 +19,20 @@ pub(crate) struct TrialArgs {
     command: TrialCommand,
 }
 
+impl TrialArgs {
+    pub(crate) fn supports_multi_repo(&self) -> bool {
+        matches!(
+            self.command,
+            TrialCommand::Isolation(_)
+                | TrialCommand::JudgmentStatus
+                | TrialCommand::Reservation(_)
+                | TrialCommand::Freeze(FreezeArgs {
+                    command: FreezeCommand::Status { .. }
+                })
+        )
+    }
+}
+
 #[derive(Debug, clap::Subcommand)]
 enum TrialCommand {
     #[command(about = "運行期 JEV 當期 answer 狀態（不執行安裝檢查）")]
@@ -316,18 +330,12 @@ fn reservation_audit(config: &DaemonConfig) -> Result<String, CliError> {
 
 /// 寫入用連線（開檔方式同 `cli_m4::budget`）。
 pub(crate) fn open_write(config: &DaemonConfig) -> Result<StoreConnectionReceipt, CliError> {
-    thala_store::connection::open_checked(
-        Path::new(&config.paths.state_db),
-        &crate::cli::current_schema_range(),
-        true,
-    )
-    .map_err(|_| CliError::Store)
+    crate::cli::open_checked_state(config)
 }
 
 /// 唯讀連線。
 pub(crate) fn open_read(config: &DaemonConfig) -> Result<StoreConnectionReceipt, CliError> {
-    thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
-        .map_err(|_| CliError::Store)
+    crate::cli::read_only_store(config)
 }
 
 /// 一次性掃描外連或判斷歷史時，建議該連線使用 256 KiB 的分頁快取。

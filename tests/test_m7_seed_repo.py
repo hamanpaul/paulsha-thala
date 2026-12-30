@@ -1,0 +1,138 @@
+"""以同一個暫存部署的兩個 Git repo 驗證種入與目錄配置。"""
+
+import json
+from pathlib import Path
+import subprocess
+from tempfile import TemporaryDirectory
+import unittest
+
+
+CTL = Path(__file__).resolve().parents[1] / "scripts/container/thala-ctl"
+SCRIPTS = CTL.with_name("thala-ctl.d")
+
+
+class SeedRepo(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.config = self.root / "daemon.json"
+        self.alpha = self.root / "git/repo"
+        self.beta = self.root / "git/team/beta"
+        self.env = {
+            "HOME": tmp.name,
+            "PATH": f"{tmp.name}/bin:/usr/bin:/bin",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "THALA_DEPLOYMENT": "direct",
+            "THALA_HOST_ROOT": tmp.name,
+            "THALA_DIRECT_CONFIG": str(self.config),
+            "THALA_DIRECT_RUN_DIR": str(self.root / "run"),
+            "THALA_DIRECT_RUNTIMES": str(self.root / "runtimes"),
+            "THALA_DIRECT_UNIT": "thala-fixture.service",
+        }
+        (self.root / "bin").mkdir()
+        self.stub("systemctl", "exit 99")
+        self.stub("docker", "exit 99")
+
+    def stub(self, name, script):
+        command = self.root / "bin" / name
+        command.write_text("#!/bin/sh\nset -eu\n" + script + "\n")
+        command.chmod(0o755)
+
+    def command(self, *args, status=0):
+        result = subprocess.run(args, cwd=self.root, env=self.env, text=True, capture_output=True)
+        self.assertEqual(result.returncode, status, (result.stdout, result.stderr))
+        return result.stdout.strip()
+
+    def source(self, name):
+        src = self.root / name
+        self.command("git", "init", "-q", "-b", "main", src)
+        self.command("git", "-C", src, "-c", "user.name=Fixture", "-c",
+                     "user.email=fixture@example.invalid", "commit", "-qm", name, "--allow-empty")
+        return src
+
+    def head(self, repo):
+        return self.command("git", "-C", repo, "rev-parse", "HEAD")
+
+    def seed(self, *args, status=0):
+        message = self.command("bash", CTL, "seed-repo", *args, status=status)
+        self.assertTrue(message.startswith({0: "OK ", 2: "FAILED ", 3: "REFUSED "}[status]), message)
+        return message
+
+    def register(self, *, first="alpha", second="team/beta", other=None, **extra):
+        entries = [{"repo_id": first, "repo_dir": str(self.alpha)},
+                   {"repo_id": second, "repo_dir": str(other or self.beta)}]
+        self.config.write_text(json.dumps({"repos": entries, **extra}))
+
+    def test_upgrade_and_select_each_repo(self):
+        alpha = self.source("old")
+        beta = self.source("new")
+        self.config.write_text(json.dumps({"repo_id": "alpha", "repo_dir": str(self.alpha)}))
+        self.assertIn("CLONED", self.seed(alpha))
+        old_head = self.head(self.alpha)
+        self.assertEqual(old_head, self.head(alpha))
+        self.assertNotEqual(old_head, self.head(beta))
+        self.register()
+        for bad in [(), ("--repo", "missing"), ("--repo", "TEAM/BETA")]:
+            self.seed(beta, *bad, status=3)
+        self.assertFalse(self.beta.exists())
+        self.assertIn("CLONED", self.seed("--repo", "team/beta", beta))
+        self.assertEqual(self.head(self.beta), self.head(beta))
+        self.assertIn("SAME", self.seed(alpha, "--repo", "alpha", "--if-same"))
+        self.seed(beta, "--repo", "alpha", "--if-same", status=3)
+        self.assertEqual(self.head(self.alpha), old_head)
+        self.assertEqual(self.head(self.beta), self.head(beta))
+
+    def test_refuse_unsafe_or_ambiguous_layout_before_writing(self):
+        src = self.source("new")
+        (self.root / "link").symlink_to(self.root, target_is_directory=True)
+        for other in [self.alpha, self.alpha / "child", self.alpha.parent,
+                      self.root / "link/escape", self.root / "x/../escape", "relative"]:
+            with self.subTest(other=other):
+                self.register(other=other)
+                self.seed(src, "--repo", "team/beta", status=3)
+        for invalid in ["alpha", "ALPHA", "alpha/child", "../escape", "a/b/c"]:
+            with self.subTest(repo=invalid):
+                self.register(second=invalid)
+                self.seed(src, "--repo", "alpha", status=3)
+        self.register(repo_dir=str(self.alpha))
+        self.seed(src, "--repo", "alpha", status=3)
+        self.assertFalse(self.alpha.exists())
+        self.assertFalse(self.beta.exists())
+        self.assertFalse((self.root / "escape").exists())
+
+    def test_direct_boot_and_disk_guard_include_both_checkouts(self):
+        paths = {key: str(self.root / key) for key in
+                 ("state_dir", "runtime_root", "release_root", "credential_source_dir")}
+        self.register(paths=paths)
+        runtime = self.root / "runtimes"
+        runtime.mkdir()
+        (runtime / "current").symlink_to("fixture")
+        self.stub("systemctl", 'test "$*" = "--user cat thala-fixture.service"')
+        self.stub("findmnt", 'for path do :; done; test -d "$path"; echo "$path"')
+        mounted = self.command("bash", "-euc", """
+            source "$1/common.sh"
+            source "$1/direct.sh"
+            source "$1/up.sh"
+            thala_ctl_direct_up_bootstrap
+            thala_ctl_disk_paths
+        """, "fixture", SCRIPTS)
+        self.assertIn(str(self.alpha), mounted.splitlines())
+        self.assertIn(str(self.beta), mounted.splitlines())
+        for dest in (self.alpha, self.beta):
+            self.assertEqual(dest.stat().st_mode & 0o777, 0o700)
+
+    def test_container_forwards_selector_and_keeps_single_git_volume(self):
+        self.env.update(THALA_DEPLOYMENT="container", THALA_IMAGE="fixture")
+        self.stub("docker", """
+            if test "$1" = volume; then exit 0; fi
+            test "$1" = run
+            printf '%s\\n' "$@" > "$HOME/args"
+            cat > "$HOME/program"
+            echo 'repo=/git/team/beta CLONED'
+        """)
+        self.seed("--repo", "team/beta", "https://example.invalid/beta")
+        argv = (self.root / "args").read_text().splitlines()
+        self.assertIn("team/beta", argv)
+        self.assertEqual(argv.count("type=volume,src=thala-git,dst=/git"), 1)
+        self.assertEqual((self.root / "program").read_bytes(), (SCRIPTS / "seed-repo.py").read_bytes())

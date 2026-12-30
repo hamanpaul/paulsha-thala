@@ -164,7 +164,11 @@ fn listing_requires_an_exact_repo_and_rejects_divergence_without_touching_either
     let local = checkout(&alpha);
     let text = invoke(&alpha, &config, &["--repo", "alpha", &source], 3);
     assert!(
-        text.contains("快轉") && text.contains(local.as_ref()) && text.contains(new.as_ref()),
+        text.contains("快轉")
+            && text.contains(local.as_ref())
+            && text.contains(new.as_ref())
+            && text.contains("目前獨有 1")
+            && text.contains("上游獨有 1"),
         "{text}"
     );
     assert_eq!(checkout(&alpha), local);
@@ -237,6 +241,85 @@ fn pending_launch_and_merge_queue_block_only_their_own_repo_before_fetch() {
     assert_eq!(checkout(&a), old);
     assert_eq!(checkout(&b), new);
     assert!(!GitCli::open(&a.repo_dir)
+        .unwrap()
+        .commit_object_exists(&new)
+        .unwrap());
+}
+
+#[test]
+fn omitted_source_uses_origin_and_registered_branch_even_when_head_differs() {
+    let site = TestRuntime::new().unwrap();
+    let mut config = common::daemon_config(&site).unwrap();
+    let (source, new) = upstream(&site);
+    site.git_fixture(&["remote", "add", "origin", &source])
+        .unwrap();
+    site.git_fixture(&["switch", "-c", "other"]).unwrap();
+    let before = checkout(&site);
+    config.repo_dir.clear();
+    config.repos = vec![registered("alpha", &site)];
+    invoke(&site, &config, &["--repo", "alpha"], 0);
+    assert_eq!(checkout(&site), before);
+    let git = GitCli::open(&site.repo_dir).unwrap();
+    assert_eq!(git.resolve_ref("refs/heads/main").unwrap(), Some(new));
+    assert!(git
+        .resolve_ref("refs/remotes/origin/main")
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn cas_preserves_an_external_update_between_comparison_and_write() {
+    let site = TestRuntime::new().unwrap();
+    let mut config = common::daemon_config(&site).unwrap();
+    let (source, _) = upstream(&site);
+    site.git_fixture(&["switch", "-c", "race"]).unwrap();
+    site.git_fixture(&["commit", "--allow-empty", "-qm", "race"])
+        .unwrap();
+    let concurrent = checkout(&site);
+    site.git_fixture(&["switch", "main"]).unwrap();
+    let wrapper = site.root.path().join("git-concurrent-update");
+    common::executable::write_script(
+        &wrapper,
+        r#"#!/bin/sh
+set -eu
+for arg do
+    if [ "$arg" = update-ref ]; then
+        git update-ref refs/heads/main refs/heads/race
+        break
+    fi
+done
+exec git "$@"
+"#,
+    );
+    config
+        .inherited_env
+        .insert("THALA_GIT_BIN".into(), wrapper.to_str().unwrap().into());
+    assert!(invoke(&site, &config, &[&source], 3).contains("已變動"));
+    assert_eq!(checkout(&site), concurrent);
+    assert!(!site
+        .repo_dir
+        .join(".git/thala-sync-target.pending")
+        .exists());
+}
+
+#[test]
+fn rejects_a_nested_reflog_link_before_fetching_into_a_different_repo() {
+    let alpha = TestRuntime::new().unwrap();
+    let beta = TestRuntime::new().unwrap();
+    let config = common::daemon_config(&alpha).unwrap();
+    let (source, new) = upstream(&alpha);
+    let branch = "release/stable";
+    alpha.git_fixture(&["branch", branch]).unwrap();
+    alpha
+        .git_at(Path::new(&source), &["branch", branch])
+        .unwrap();
+    let nested = alpha.repo_dir.join(".git/logs/refs/heads/release");
+    fs::rename(&nested, nested.with_file_name("saved")).unwrap();
+    let other = beta.repo_dir.join(".git/logs/refs/heads");
+    symlink(&other, &nested).unwrap();
+    assert!(invoke(&alpha, &config, &["--branch", branch, &source], 4).contains("目標分支路徑"));
+    assert!(!other.join("stable").exists());
+    assert!(!GitCli::open(&alpha.repo_dir)
         .unwrap()
         .commit_object_exists(&new)
         .unwrap());

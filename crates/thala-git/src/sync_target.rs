@@ -42,12 +42,14 @@ impl GitCli {
 
     /// 僅匯入物件。先取得上游指定分支的完整物件名，再按該值抓取，
     /// 即使中斷也不會留下暫存 ref、reflog 或改寫 FETCH_HEAD。
-    pub fn fetch_target(&self, branch: &str, source: &str) -> Result<CommitId, GitCliError> {
+    pub fn fetch_target(
+        &self,
+        branch: &str,
+        source: Option<&str>,
+    ) -> Result<CommitId, GitCliError> {
         let reference = format!("refs/heads/{}", self.sync_target_branch(Some(branch))?);
-        if source.trim().is_empty()
-            || source.starts_with('-')
-            || source.contains(['\n', '\r', '\0'])
-        {
+        let name = source.unwrap_or("origin");
+        if name.trim().is_empty() || name.starts_with('-') || name.contains(['\n', '\r', '\0']) {
             return Err(GitCliError::Parse("請指定有效的同步來源".into()));
         }
         // 快轉判斷與後續 job 必須看見相同的原始歷史。
@@ -68,18 +70,19 @@ impl GitCli {
         }
 
         // 先以呼叫者的工作目錄解析路徑。命名 remote 只取 URL，不套用其 refspec。
-        let source = if let Ok(path) = Path::new(source).canonicalize() {
-            path.into_os_string()
-        } else if source.contains(':') {
-            source.into()
-        } else {
-            let url = self
-                .run(["remote", "get-url", "--", source])
-                .map_err(|_| GitCliError::Unavailable("找不到同步來源".into()))?;
-            output_text(url.stdout, "remote get-url")?
-                .trim_end_matches('\n')
-                .into()
-        };
+        let source =
+            if let Some(path) = source.and_then(|value| Path::new(value).canonicalize().ok()) {
+                path.into_os_string()
+            } else if name.contains(':') {
+                name.into()
+            } else {
+                let url = self
+                    .run(["remote", "get-url", "--", name])
+                    .map_err(|_| GitCliError::Unavailable("找不到同步來源".into()))?;
+                output_text(url.stdout, "remote get-url")?
+                    .trim_end_matches('\n')
+                    .into()
+            };
         let name = source.to_string_lossy();
         let remote = name.contains(':') && !name.starts_with("file:") && !name.starts_with('/');
         let transfer = |args: &[&str], want: &str| -> Result<Vec<u8>, GitCliError> {
@@ -161,6 +164,28 @@ impl GitCli {
         Ok(commit)
     }
 
+    /// 只在拒絕快轉時統計兩端各自多出的提交。
+    pub fn target_difference(
+        &self,
+        old: &CommitId,
+        new: &CommitId,
+    ) -> Result<(u64, u64), GitCliError> {
+        let range = format!("{old}...{new}");
+        let output = self.run([
+            "rev-list",
+            "--left-right",
+            "--count",
+            "--end-of-options",
+            &range,
+        ])?;
+        let counts = output_text(output.stdout, "rev-list")?;
+        counts
+            .trim()
+            .split_once('\t')
+            .and_then(|(left, right)| Some((left.parse().ok()?, right.parse().ok()?)))
+            .ok_or_else(|| GitCliError::Parse("無法判讀分支差異".into()))
+    }
+
     pub fn fsck_target(&self) -> Result<(), GitCliError> {
         self.run(["fsck", "--full", "--no-dangling"]).map(|_| ())
     }
@@ -230,7 +255,7 @@ mod tests {
             let logs = git.run(["reflog", "show", "--all"]).unwrap().stdout;
             assert!(!git.commit_object_exists(&tip).unwrap());
             for _ in 0..2 {
-                assert_eq!(git.fetch_target("main", &source).unwrap(), tip);
+                assert_eq!(git.fetch_target("main", Some(&source)).unwrap(), tip);
                 assert_eq!(git.for_each_ref("").unwrap(), refs);
                 assert_eq!(git.run(["reflog", "show", "--all"]).unwrap().stdout, logs);
                 assert_eq!(fs::read(dir.join("config")).unwrap(), config);
@@ -246,7 +271,7 @@ mod tests {
         if let Ok(oid) = std::env::var("THALA_TEST_SYNC_OID") {
             for source in ["relative", "https://upstream.invalid/repo"] {
                 let repo = RepoFixture::init(false);
-                let tip = repo.cli.fetch_target("main", source).unwrap();
+                let tip = repo.cli.fetch_target("main", Some(source)).unwrap();
                 assert_eq!(tip.as_ref(), oid);
                 assert!(repo.cli.commit_object_exists(&tip).unwrap());
             }
@@ -291,14 +316,14 @@ mod tests {
         let repo = RepoFixture::init(false);
         let git = &repo.cli;
         let source = upstream.dir.path().to_str().unwrap();
-        assert!(git.fetch_target("fake", source).is_err());
+        assert!(git.fetch_target("fake", Some(source)).is_err());
         for invalid in ["", "--all", "file:///missing/synthetic-secret"] {
-            let err = git.fetch_target("main", invalid).unwrap_err();
+            let err = git.fetch_target("main", Some(invalid)).unwrap_err();
             assert!(!format!("{err:?}").contains("synthetic-secret"));
         }
         repo.commit_file("next", b"next", "next");
         git.run(["replace", "HEAD", "HEAD^"]).unwrap();
-        assert!(git.fetch_target("main", source).is_err());
+        assert!(git.fetch_target("main", Some(source)).is_err());
     }
 
     #[test]

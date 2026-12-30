@@ -21,9 +21,9 @@ pub(super) struct SyncTargetArgs {
     timeout: u64,
     #[arg(
         value_name = "SOURCE",
-        help = "含同名分支的 bundle、本機路徑、URL 或既有 remote"
+        help = "含同名分支的 bundle、本機路徑、URL 或既有 remote，省略時使用 origin"
     )]
-    source: String,
+    source: Option<String>,
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -99,6 +99,17 @@ mod linux {
             ));
         }
         let reference = format!("refs/heads/{branch}");
+        // 多層分支的 ref 和 reflog 也不能透過連結寫到其他 checkout。
+        for path in [dir.join(&reference), dir.join("logs").join(&reference)] {
+            crate::config::check_directory_chain(path.parent().unwrap(), true)
+                .map_err(io_at("核對目標分支路徑"))?;
+            match fs::symlink_metadata(&path) {
+                Ok(info) if info.is_file() => {}
+                Ok(_) => return Err(CliError::Rejected("目標分支路徑不是一般檔案")),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(io_at("核對目標分支路徑")(error)),
+            }
+        }
         let old = git
             .resolve_ref(&reference)
             .map_err(io_at("讀取目前分支"))?
@@ -114,7 +125,15 @@ mod linux {
                     && fs::symlink_metadata(&pending).is_ok_and(|m| m.is_dir()) => {}
             Err(e) => return Err(io_at("建立同步標記")(e)),
         }
-        let result = advance(&db, filter, &git, &branch, &reference, &old, &args.source);
+        let result = advance(
+            &db,
+            filter,
+            &git,
+            &branch,
+            &reference,
+            &old,
+            args.source.as_deref(),
+        );
         // 即使 fetch 被中止或拒絕快轉也可能已寫入物件。不得略過修正，亦不可倒退分支。
         git.fsck_target()
             .map_err(io_at("fsck 未通過，該 repo 暫停派工與合併，請重跑同步"))?;
@@ -198,7 +217,7 @@ mod linux {
         branch: &str,
         reference: &str,
         old: &CommitId,
-        source: &str,
+        source: Option<&str>,
     ) -> Result<CommitId, CliError> {
         let new = git
             .fetch_target(branch, source)
@@ -207,8 +226,11 @@ mod linux {
             .commit_is_ancestor_checked(old, &new, Duration::from_secs(60))
             .map_err(io_at("確認快轉關係"))?
         {
+            let (local, upstream) = git
+                .target_difference(old, &new)
+                .map_err(io_at("統計分支差異"))?;
             return Err(CliError::ConfigRejected(format!(
-                "無法快轉 {branch}，目前 {old} 並非上游 {new} 的祖先，請先在來源整合本地提交"
+                "無法快轉 {branch}，目前獨有 {local} 筆提交（{old}），上游獨有 {upstream} 筆提交（{new}），請先在來源整合本地提交"
             )));
         }
         check_idle(db, repo)?;

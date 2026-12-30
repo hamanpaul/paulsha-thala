@@ -98,7 +98,11 @@ fn state_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
 fn m7_cli_schema_errors_keep_store_exit_code_and_missing_db_message() {
     let (_root, config, db) = state_fixture();
     let check = |message: &str| {
-        for args in [&["status"][..], &["refresh", "--skills"]] {
+        for args in [
+            &["status"][..],
+            &["refresh", "--skills"],
+            &["admin", "retire-inventory"],
+        ] {
             let (code, stdout, stderr) = invoke(&config, args);
             assert!(stdout.is_empty());
             assert_eq!(code, 4, "{args:?} {stderr}");

@@ -103,7 +103,10 @@ pub(crate) fn run(
         AdminCommand::Claims => claims(config),
         _ if !config.repos.is_empty() => Err(CliError::Rejected("這個管理命令需要指定單一 repo")),
         AdminCommand::InitLayout { repair } => init_layout(config, *repair),
-        AdminCommand::RetireInventory => super::retire_inventory::run(config),
+        AdminCommand::RetireInventory => {
+            let db = crate::cli::read_only_store(config)?;
+            super::retire_inventory::run(config, &db)
+        }
         AdminCommand::PostInstallFacts { target_branch } => {
             super::post_install_facts::run(config, target_branch)
         }

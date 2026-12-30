@@ -12,6 +12,10 @@
 
 - Linux 同 UID 直接部署的 `upgrade-runtime` 會提示新版新增但尚未設定的欄位，以及仍沿用舊預設的變更。保留自訂值與 repo 登記，不改寫 `daemon.json`。
 
+### Changed
+
+- 已結案的 claim 若只有 evidence 需保留的 candidate ref，且分支清理已完成，Core 不再每輪重讀完整 facts。daemon 按 repo 盤點殘留的分支與 ship ref，仍會重試未完成的清理。
+
 ### Fixed
 
 - `sync-target` 回報物件庫權限異常總數，最多列出前 20 項，避免大型 repo 的錯誤訊息過長。

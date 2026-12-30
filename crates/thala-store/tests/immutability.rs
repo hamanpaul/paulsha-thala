@@ -25,10 +25,10 @@ struct Case {
 
 const CASES: &[Case] = &[
     Case {
-        trigger: "pauses_close_once",
+        trigger: "pauses_apply_once",
         setup: "INSERT INTO pauses(repo,opened_seq,opened_unix,opened_by,reason) VALUES ('a',1,1,'cli','檢查')",
-        action: "UPDATE pauses SET reason='改寫', closed_seq=2, closed_unix=2, closed_by='cli'",
-        needle: "暫停紀錄只能解除一次",
+        action: "UPDATE pauses SET reason='改寫', applied_seq=2, applied_unix=2",
+        needle: "暫停請求只能套用及結束一次",
     },
     Case {
         trigger: "pauses_no_delete",

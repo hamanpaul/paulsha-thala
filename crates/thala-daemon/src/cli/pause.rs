@@ -4,8 +4,8 @@ use super::{
 };
 use std::time::{Duration, Instant};
 use thala_domain::ids::Seq;
-use thala_domain::projection::{PauseKey, PauseRecord};
-use thala_store::write::pauses::{self, PausePendingRecord, PauseReceipt};
+use thala_domain::projection::{PauseAction, PauseKey, PauseRecord, PauseState};
+use thala_store::write::pauses::{self, PauseReceipt};
 
 #[derive(Debug, clap::Args)]
 #[group(required = true, multiple = false)]
@@ -22,7 +22,7 @@ pub(super) struct PauseArgs {
     scope: ScopeArgs,
     #[arg(long, value_name = "TEXT", help = "暫停理由，限 1 到 256 個字")]
     reason: String,
-    #[arg(long, help = "等本次列出的工作完成，逾時保留暫停")]
+    #[arg(long, help = "等 Core 套用且目前步驟完成，逾時保留請求")]
     wait: bool,
     #[arg(
         long,
@@ -82,10 +82,48 @@ fn label(key: &PauseKey) -> String {
     }
 }
 
+pub(super) fn state(p: &PauseRecord) -> &'static str {
+    match p.state {
+        PauseState::Queued => "排隊中",
+        PauseState::Waiting => "等待目前步驟完成",
+        PauseState::Paused => "已暫停",
+    }
+}
+
 pub(super) fn metadata(p: &PauseRecord) -> String {
+    let action = match p.action {
+        PauseAction::Pause => "暫停",
+        PauseAction::Resume => "恢復",
+    };
+    let mut line = format!(
+        "{action} {} opened_seq={} opened_by={} opened_unix={}",
+        state(p),
+        p.opened_seq.0,
+        p.opened_by,
+        p.opened_unix
+    );
+    if let Some(reason) = &p.reason {
+        line.push_str(&format!(" 理由={reason}"));
+    }
+    if let Some(when) = p.applied_unix {
+        line.push_str(&format!(" applied_unix={when}"));
+    }
+    let jobs = p
+        .pending
+        .jobs
+        .iter()
+        .map(|j| format!("{}@{}", j.job, j.attempt))
+        .collect::<Vec<_>>();
+    let operations = p
+        .pending
+        .git_operations
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
     format!(
-        "opened_seq={} opened_by={} opened_unix={} 理由={}",
-        p.opened_seq.0, p.opened_by, p.opened_unix, p.reason
+        "{line} 執行中的 job=[{}] 未完成的 git 操作=[{}]",
+        jobs.join(", "),
+        operations.join(", ")
     )
 }
 
@@ -103,18 +141,28 @@ pub(super) fn start(
     Ok((key, receipt))
 }
 
-fn pending(p: &PausePendingRecord) -> String {
-    let jobs = p
-        .jobs
-        .iter()
-        .map(|j| format!("{}@{}", j.job, j.attempt))
-        .collect::<Vec<_>>();
-    let merges = p.merges.iter().map(ToString::to_string).collect::<Vec<_>>();
-    format!(
-        "執行中的 job=[{}] 合併操作=[{}]",
-        jobs.join(", "),
-        merges.join(", ")
-    )
+fn reply(key: &PauseKey, receipt: &PauseReceipt) -> String {
+    let message = if receipt.changed {
+        "已排入"
+    } else if receipt.active.iter().any(|p| p.scope == *key) {
+        "已有請求"
+    } else {
+        "已解除暫停"
+    };
+    let mut lines = vec![format!(
+        "{} {message} changed={}",
+        label(key),
+        receipt.changed
+    )];
+    for p in &receipt.active {
+        let prefix = if p.scope != *key && p.applied_seq.is_some() {
+            "仍暫停 "
+        } else {
+            ""
+        };
+        lines.push(format!("{prefix}{}", detail(p)));
+    }
+    lines.join("\n")
 }
 
 pub(super) fn report(
@@ -123,47 +171,40 @@ pub(super) fn report(
     key: PauseKey,
     receipt: PauseReceipt,
 ) -> Result<String, CliError> {
-    let mut lines = vec![format!(
-        "{} 已暫停 changed={}",
-        label(&key),
-        receipt.changed
-    )];
-    lines.extend(receipt.active.iter().map(detail));
-    let mut remaining = receipt.pending;
-    lines.push(pending(&remaining));
-    if args.wait {
-        let start = Instant::now();
-        let timeout = Duration::from_secs(args.timeout.unwrap_or(120));
-        while !remaining.jobs.is_empty() || !remaining.merges.is_empty() {
-            let Some(left) = timeout.checked_sub(start.elapsed()) else {
-                lines.push(format!("等待逾時，未解除暫停。尚在{}", pending(&remaining)));
-                return Err(CliError::PauseTimeout(lines.join("\n")));
-            };
-            std::thread::sleep(left.min(Duration::from_millis(100)));
-            let db = read_only_store(config)?;
-            let current = pauses::pending(&db, &key).map_err(error)?;
-            remaining.jobs.retain(|j| current.jobs.contains(j));
-            remaining.merges.retain(|op| current.merges.contains(op));
-        }
-        lines.push("等待完成".into());
+    let reply = reply(&key, &receipt);
+    if !args.wait {
+        return Ok(reply);
     }
-    Ok(lines.join("\n"))
+    let mut current = receipt
+        .active
+        .into_iter()
+        .rev()
+        .find(|p| p.scope == key)
+        .ok_or(CliError::Store)?;
+    let start = Instant::now();
+    let timeout = Duration::from_secs(args.timeout.unwrap_or(120));
+    while current.state != PauseState::Paused {
+        let left = timeout.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            return Err(CliError::PauseTimeout(format!(
+                "{reply}\n等待逾時，請求仍有效。{}",
+                detail(&current)
+            )));
+        }
+        std::thread::sleep(left.min(Duration::from_millis(100)));
+        let db = read_only_store(config)?;
+        current = pauses::active(&db, Some(&key))
+            .map_err(error)?
+            .into_iter()
+            .find(|p| p.opened_seq == current.opened_seq)
+            .ok_or(CliError::Rejected("暫停請求已因恢復或結案而結束"))?;
+    }
+    Ok(format!("{reply}\n等待完成，{}", detail(&current)))
 }
 
 pub(super) fn resume(config: &DaemonConfig, args: ResumeArgs) -> Result<String, CliError> {
     let key = args.scope.key(config)?;
     let db = open_checked_state(config)?;
     let receipt = pauses::resume(&db, &key, &actor()?, args.expect_seq.map(Seq)).map_err(error)?;
-    let mut lines = vec![format!(
-        "{} 已解除暫停 changed={}",
-        label(&key),
-        receipt.changed
-    )];
-    lines.extend(
-        receipt
-            .active
-            .iter()
-            .map(|p| format!("仍暫停 {}", detail(p))),
-    );
-    Ok(lines.join("\n"))
+    Ok(reply(&key, &receipt))
 }

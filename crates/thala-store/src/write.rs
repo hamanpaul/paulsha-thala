@@ -61,8 +61,9 @@ use crate::connection::StoreError;
 use crate::facts::gate_scope;
 use crate::merge_queue;
 
-mod m5;
 pub mod pauses;
+
+mod m5;
 use crate::seq::next_seq;
 pub use m5::*;
 mod scheduling;
@@ -4131,7 +4132,7 @@ pub(crate) fn dispatch_job_tx(
             ));
         }
 
-        if !launch_gate_open_tx(tx)? || pauses::is_paused(tx, &record.job.claim)? {
+        if !launch_gate_open_tx(tx)? {
             return Ok(DispatchReportRecord::refused(
                 DispatchRefusalKind::LaunchGateClosed,
             ));
@@ -5082,9 +5083,6 @@ fn begin_launch_tx(
         return Ok(false);
     }
     let claim = ClaimId::from(claim_text);
-    if pauses::is_paused(tx, &claim)? {
-        return Ok(false);
-    }
     let facts = crate::facts::load_claim_facts_in_transaction(tx, &claim)?;
     m5::require_measurement_authorization(
         tx,
@@ -5195,9 +5193,6 @@ fn begin_launch_with_uid_pool_tx(
         return Ok(false);
     }
     let claim = ClaimId::from(claim_text);
-    if pauses::is_paused(tx, &claim)? {
-        return Ok(false);
-    }
     let facts = crate::facts::load_claim_facts_in_transaction(tx, &claim)?;
     m5::require_measurement_authorization(
         tx,
@@ -6085,15 +6080,6 @@ pub fn record_merge_intent(
     intent: &thala_domain::merge_queue::MergeIntentRecord,
 ) -> Result<(), StoreError> {
     immediate(connection, |tx| {
-        // 每次 CAS 都須通過，包括重啟後重用已持久化的合併意圖。
-        let (claim, requested) = tx.query_row(
-            "SELECT claim_id,requested_seq FROM git_operations WHERE operation_id=?1",
-            [intent.operation.as_ref()],
-            |r| Ok((ClaimId::from(r.get::<_, String>(0)?), Seq(r.get(1)?))),
-        )?;
-        if pauses::merge_interrupted(tx, &claim, requested)? {
-            return Err(StoreError::ClaimPaused);
-        }
         let existing: Option<(String, String, String, String, i64)> = tx
             .query_row(
                 "SELECT planned_commit, planned_tree, expected_old, strategy, created_seq
@@ -6685,6 +6671,8 @@ pub fn clear_launch_pending(
             release_unlaunched_uid_lease_tx(tx, job)?;
             release_unlaunched_api_reservation_tx(tx, job, &claim)?;
         } else if pauses::is_paused(tx, &claim)? {
+            // 套用暫停時此 job 正在啟動，尚不能釋放。現在才確認程序從未啟動，
+            // 必須同時撤銷 Ready，否則下一輪 daemon 仍可重新取得啟動資格。
             return supersede_ready_job_tx(tx, job, current_unix_seconds());
         }
         insert_notification_tx(
@@ -7945,9 +7933,6 @@ pub fn insert_git_operation(
     operation: &GitOperation,
 ) -> Result<(), StoreError> {
     immediate(connection, |tx| {
-        if operation.result.is_none() {
-            pauses::require_running(tx, &operation.claim)?;
-        }
         insert_git_operation_tx(tx, operation)?;
         insert_notification_tx(
             tx,
@@ -9163,9 +9148,6 @@ pub fn close_claim_with_retention(
 ) -> Result<(), StoreError> {
     let retain_until = candidate_ref_deadline(closure_unix, retention_secs)?;
     immediate(connection, |tx| {
-        if matches!(closure, Closure::Done(_)) {
-            pauses::require_running(tx, claim)?;
-        }
         close_claim_tx(tx, claim, closure, closure_unix, retain_until)
     })
 }
@@ -9202,7 +9184,7 @@ fn close_claim_tx(
             "claim 不存在或已結案：{claim}"
         )));
     }
-    pauses::close_claim(tx, claim, seq, closure_unix)?;
+    pauses::close_claim(tx, claim, seq)?;
     let (repo, branch) = tx.query_row(
         "SELECT repo, target_branch FROM claims WHERE claim_id = ?1",
         [claim.as_ref()],
@@ -9438,7 +9420,6 @@ pub fn admit(
     thala_domain::projection::admit(step, requested)
         .map_err(|error| StoreError::InvalidData(error.to_string()))?;
     immediate(connection, |tx| {
-        pauses::require_running(tx, &facts.claim.id)?;
         if let Some(event) = &step.trace.queue_event {
             let key =
                 merge_queue::key_for(facts.claim.repo.clone(), facts.claim.target_branch.clone());
@@ -9590,34 +9571,12 @@ pub fn apply_answer_request_for_tick(
             return Ok(false);
         }
         let claim = ClaimId::from(claim_text);
-        if pauses::is_paused(tx, &claim)? && crate::facts::load_claim_row_is_open(tx, &claim)? {
-            return Ok(false);
-        }
         let origin: DecisionOrigin =
             serde_json::from_value(serde_json::Value::String(origin_text.clone()))?;
         let question: thala_domain::next_step::Question =
             serde_json::from_slice(question_json.as_bytes())?;
         let answer: AnswerRecord = serde_json::from_str(&answer_json)?;
         let facts = crate::facts::load_claim_facts_in_transaction(tx, &claim)?;
-        // 暫停會讓位。重新入列或等待隊首時還不能判定原核准已失效，
-        // 等輪到這張 claim 再依原問題與 ship candidate 核對。
-        if let thala_domain::next_step::Question::FinalApproval(id) = &question {
-            use thala_domain::next_step::{NextAction, WaitingCondition};
-            if facts.claim.closure.is_none()
-                && step.actions().iter().any(|action| {
-                    matches!(
-                        action,
-                        NextAction::Waiting(WaitingCondition::MergeQueueTurn { .. })
-                    )
-                })
-            {
-                if let Some(ship) = facts.ship_candidates.iter().find(|s| &s.id == id) {
-                    if pauses::merge_interrupted(tx, &claim, ship.created_seq)? {
-                        return Ok(false);
-                    }
-                }
-            }
-        }
         let mut final_rejection = None;
         let computed_outcome = if facts.claim.closure.is_some() {
             "claim_closed"

@@ -2673,6 +2673,15 @@ fn render_status_text(status: &StatusView, show_repo: bool) -> String {
     if status.degraded {
         lines.push("monitor 暫不可用，已降級讀取唯讀快照".to_owned());
     }
+    for record in &status.repo_pauses {
+        if !status
+            .claims
+            .iter()
+            .any(|c| c.pauses.iter().any(|p| p.opened_seq == record.opened_seq))
+        {
+            lines.push(pause::detail(record));
+        }
+    }
     for claim in &status.claims {
         let prefix = repo_prefix(show_repo, claim.repo.as_ref());
         lines.push(format!(
@@ -2680,8 +2689,8 @@ fn render_status_text(status: &StatusView, show_repo: bool) -> String {
             claim.claim,
             if claim.closed {
                 "已結案"
-            } else if !claim.pauses.is_empty() {
-                "已暫停"
+            } else if let Some(record) = claim.pauses.last() {
+                pause::state(record)
             } else {
                 "進行中"
             },
@@ -2694,14 +2703,13 @@ fn render_status_text(status: &StatusView, show_repo: bool) -> String {
         if let Some(lane) = &claim.lane {
             lines.push(format!("  lane：{lane}"));
         }
-        if !claim.pauses.is_empty() {
-            lines.extend(
-                claim
-                    .pauses
-                    .iter()
-                    .map(|p| format!("  {}", pause::detail(p))),
-            );
-        } else if claim.rendered.actions.is_empty() {
+        lines.extend(
+            claim
+                .pauses
+                .iter()
+                .map(|p| format!("  {}", pause::detail(p))),
+        );
+        if claim.rendered.actions.is_empty() && claim.pauses.is_empty() {
             lines.push("  下一步：尚無".to_owned());
         } else {
             for action in &claim.rendered.actions {

@@ -185,10 +185,10 @@ fn list(config: &DaemonConfig, path: &Path) -> Result<String, CliError> {
         let dir = Path::new(&repo.repo_dir);
         let paused = records
             .iter()
-            .find(|p| matches!(p.scope, PauseKey::Repo(_)));
+            .find(|p| matches!(p.scope, PauseKey::Repo(_)) && p.applied_seq.is_some());
         let state = (|| -> Result<(), String> {
-            if paused.is_some() {
-                return Err("已暫停".into());
+            if let Some(record) = paused {
+                return Err(crate::cli::pause::state(record).into());
             }
             let records = running
                 .as_ref()
@@ -222,12 +222,19 @@ fn list(config: &DaemonConfig, path: &Path) -> Result<String, CliError> {
             Err(reason) => ("否", reason.as_str()),
         };
         let mut line = format!("repo={id} target_branch={branch} 可派工={yes} 狀態={state}");
-        let count = records.len() - usize::from(paused.is_some());
+        let count = records
+            .iter()
+            .filter(|p| matches!(p.scope, PauseKey::Claim(_)) && p.applied_seq.is_some())
+            .count();
         if count > 0 {
             line.push_str(&format!(" 單獨暫停的 claim={count}"));
         }
-        if let Some(p) = paused {
-            line.push_str(&format!(" {}", crate::cli::pause::metadata(p)));
+        for p in &records {
+            let detail = match p.scope {
+                PauseKey::Repo(_) => crate::cli::pause::metadata(p),
+                PauseKey::Claim(_) => crate::cli::pause::detail(p),
+            };
+            line.push_str(&format!("  {detail}"));
         }
         rows.push(line);
     }

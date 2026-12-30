@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 
 use clap::Subcommand;
 use rusqlite::Connection;
-use thala_domain::release::SchemaRangeRecord;
 
 use crate::cli::CliError;
 use crate::config::DaemonConfig;
+use crate::volume::adopt_schema_range;
 
 /// `thala volume` arguments.
 #[derive(Debug, clap::Args)]
@@ -81,20 +81,6 @@ pub(crate) fn run(
             adopt_with_authority(&connection, &roots, discard, config.core_uid)?;
             Ok("volume 身分已重新採用".to_owned())
         }
-    }
-}
-
-fn adopt_schema_range() -> SchemaRangeRecord {
-    let latest = thala_store::migrate::MIGRATIONS
-        .last()
-        .expect("migration 必須存在")
-        .0;
-    SchemaRangeRecord {
-        readable_min: 6,
-        readable_max: latest,
-        writable_min: 6,
-        writable_max: latest,
-        migrates_to: None,
     }
 }
 

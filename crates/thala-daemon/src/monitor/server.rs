@@ -13,7 +13,8 @@ use thala_domain::job::{JobIsolation, JobRef, JobState, RuntimeRecord};
 use thala_domain::projection::{
     ClaimStatusView, DerivedViewRecord, DoctorEntry, DoctorKind, InspectTarget, InspectView,
     MonitorCursor, MonitorError, MonitorProtocolVersion, MonitorQuery, MonitorReply,
-    MonitorRequest, PauseRecord, RuntimeStatusView, StatusView, TickStatsView, WorkflowProgress,
+    MonitorRequest, PauseKey, PauseRecord, RuntimeStatusView, StatusView, TickStatsView,
+    WorkflowProgress,
 };
 use thala_store::facts;
 
@@ -934,16 +935,17 @@ fn read_query(
                 Err(error) => return view_error(claim, error),
             };
             if matches!(request, MonitorQuery::NextStepWithPauses { .. }) {
-                let Ok(mut paused) =
-                    thala_store::write::pauses::open_claims(connection, Some(claim))
-                else {
+                let Ok(mut paused) = pause_status(connection, Some(claim)) else {
                     return MonitorReply::Error(MonitorError::Malformed);
                 };
-                if let Some((repo, pauses)) = paused.remove(claim) {
+                if let Some((repo, pauses)) = paused.claims.remove(claim) {
                     let Ok(seq) = watermark(connection) else {
                         return MonitorReply::Error(MonitorError::Malformed);
                     };
-                    if let Some(v) = &mut view {
+                    if let Some(v) = view
+                        .as_mut()
+                        .filter(|_| pauses.iter().any(|p| p.applied_seq.is_some()))
+                    {
                         v.rendered = Default::default();
                     }
                     let view_stale = view
@@ -1032,6 +1034,48 @@ fn watermark(connection: &Connection) -> rusqlite::Result<u64> {
     )
 }
 
+#[derive(Default)]
+struct PauseStatusRecord {
+    claims: std::collections::BTreeMap<ClaimId, (RepoId, Vec<PauseRecord>)>,
+    repos: Vec<PauseRecord>,
+}
+
+// 查詢本身已持有讀取交易。先按範圍讀一次在途項目，再分配給未結案的 claim。
+fn pause_status(
+    db: &Connection,
+    claim: Option<&ClaimId>,
+) -> Result<PauseStatusRecord, thala_store::connection::StoreError> {
+    let scope = claim.cloned().map(PauseKey::Claim);
+    let records = thala_store::write::pauses::active(db, scope.as_ref())?;
+    let mut result = PauseStatusRecord::default();
+    if records.is_empty() {
+        return Ok(result);
+    }
+    let mut lookup = db.prepare_cached(
+        "SELECT claim_id,repo FROM claims WHERE closure_kind IS NULL
+        AND (claim_id=?1 OR repo=?2) AND (?3 IS NULL OR claim_id=?3)",
+    )?;
+    for record in records {
+        let (id, repo) = match &record.scope {
+            PauseKey::Claim(id) => (Some(id.as_ref()), None),
+            PauseKey::Repo(repo) => (None, Some(repo.as_ref())),
+        };
+        let mut rows = lookup.query((id, repo, claim.map(ClaimId::as_ref)))?;
+        while let Some(row) = rows.next()? {
+            result
+                .claims
+                .entry(row.get::<_, String>(0)?.into())
+                .or_insert((row.get::<_, String>(1)?.into(), vec![]))
+                .1
+                .push(record.clone());
+        }
+        if repo.is_some() && claim.is_none() {
+            result.repos.push(record);
+        }
+    }
+    Ok(result)
+}
+
 fn status_after_watermark(
     connection: &Connection,
     requested_claim: Option<&ClaimId>,
@@ -1044,7 +1088,7 @@ fn status_after_watermark(
     };
     after_watermark();
     let mut paused = if with_pauses {
-        match thala_store::write::pauses::open_claims(connection, requested_claim) {
+        match pause_status(connection, requested_claim) {
             Ok(rows) => rows,
             Err(_) => return MonitorReply::Error(MonitorError::Malformed),
         }
@@ -1059,8 +1103,8 @@ fn status_after_watermark(
                 Ok(claims) => claims,
                 Err(_) => return MonitorReply::Error(MonitorError::Malformed),
             };
-            if !paused.is_empty() {
-                all.extend(paused.keys().cloned());
+            if !paused.claims.is_empty() {
+                all.extend(paused.claims.keys().cloned());
                 all.sort_unstable();
                 all.dedup();
             }
@@ -1070,7 +1114,7 @@ fn status_after_watermark(
     // 每次只保留一份完整的 view。清單略過損壞的資料，指定 claim 則回報原錯誤。
     let mut claim_statuses = Vec::with_capacity(claims.len());
     for claim in claims {
-        let pause = paused.remove(claim);
+        let pause = paused.claims.remove(claim);
         let view = match load_view(connection, claim) {
             Ok(Some(view)) => Some(view),
             Ok(None) if pause.is_some() => None,
@@ -1094,6 +1138,7 @@ fn status_after_watermark(
     };
     MonitorReply::Status(StatusView {
         claims: claim_statuses,
+        repo_pauses: paused.repos,
         runtime,
         degraded: false,
     })
@@ -1179,7 +1224,7 @@ fn claim_status(
         parent: meta.and_then(|v| v.parent.clone()),
         root: meta.and_then(|v| v.root.clone()),
         rendered: view
-            .filter(|_| !rejected && pauses.is_empty())
+            .filter(|_| !rejected && !pauses.iter().any(|p| p.applied_seq.is_some()))
             .map(|v| v.rendered)
             .unwrap_or_default(),
         pauses,
@@ -2298,11 +2343,23 @@ mod tests {
         };
         assert!(!before.claims[0].view_stale && before.claims[0].pauses.is_empty());
         let read = |request| query(&reader, &request, root.path(), root.path());
+        let MonitorReply::Status(queued) = read(request.clone()) else {
+            panic!()
+        };
+        assert_eq!(
+            queued.claims[0].pauses[0].state,
+            thala_domain::projection::PauseState::Queued
+        );
+        assert_eq!(queued.claims[0].rendered.actions, view.rendered.actions);
+        pauses::apply_queued(&db).unwrap();
         let MonitorReply::Status(after) = read(request) else {
             panic!()
         };
         assert!(after.claims[0].view_stale);
-        assert_eq!(after.claims[0].pauses[0].reason, "先等一下");
+        assert_eq!(
+            after.claims[0].pauses[0].reason.as_deref(),
+            Some("先等一下")
+        );
         assert!(after.claims[0].rendered.actions.is_empty());
         let legacy = read(MonitorQuery::Status {
             claim: Some(claim.clone()),

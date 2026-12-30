@@ -279,7 +279,11 @@ fn invalid(id: &str, error: StoreError) -> StoreError {
 // id 和內容在同一次查詢讀取。內容的分頁無法讀取時，SQLite 不會指出是哪一筆，
 // Core 便無從隔離。此時只讀全部 id，再依序逐筆核對，回報第一筆無效的 snapshot。
 // 逐筆重讀都成功代表錯誤已消失，沿用原本的錯誤，不隔離有效資料。
-fn locate_unreadable(connection: &Connection, kind: &str, error: rusqlite::Error) -> StoreError {
+pub(super) fn locate_unreadable(
+    connection: &Connection,
+    kind: &str,
+    error: rusqlite::Error,
+) -> StoreError {
     use rusqlite::ErrorCode::{DatabaseCorrupt, SystemIoFailure};
     if !matches!(
         error.sqlite_error_code(),

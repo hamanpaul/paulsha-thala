@@ -3110,7 +3110,13 @@ fn load_latest_snapshots(
             StoreError::InvalidData(format!("snapshot kind {kind_name} 錯誤：{error}"))
         })?;
         let mut rows = statement.query([kind_name.as_str()])?;
-        while let Some(row) = rows.next()? {
+        while let Some(row) = rows.next().map_err(|error| {
+            if kind == SnapshotKind::Quota {
+                runtime_snapshots::locate_unreadable(connection, &kind_name, error)
+            } else {
+                error.into()
+            }
+        })? {
             let id: String = row.get(0)?;
             if matches!(
                 kind,
@@ -3653,7 +3659,10 @@ fn load_stored_subscriptions(
     )?;
     let mut rows = statement.query([])?;
     let mut subscriptions = BTreeMap::<(String, AgentModel), SubscriptionAvailability>::new();
-    while let Some(row) = rows.next()? {
+    while let Some(row) = rows
+        .next()
+        .map_err(|error| runtime_snapshots::locate_unreadable(connection, "quota", error))?
+    {
         let body: SnapshotBody = decode(&text_column(row, 0)?)?;
         if let SnapshotBody::Quota(value) = body {
             subscriptions

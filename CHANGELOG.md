@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Git 子程序無法啟動時，Core 保留已核准的 plan 及預留中的 gate，恢復後沿用原有 attempt。
+
 ## [0.0.3] - 2026-12-30
 
 效能版。PATCH 版號對應一個功能批次完成；資料庫版本與通訊協定都沒有變更。量測方法與適用範圍見 `docs/performance.md`。

@@ -377,7 +377,7 @@ pub enum BuilderBlockerKind {
 /// builder 只回報修復限制，不替主 agent 改判 finding。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct BuilderBlocker {
+pub struct BuilderBlockerRecord {
     pub kind: BuilderBlockerKind,
     pub evidence: crate::ids::EvidenceId,
     pub finding: String,
@@ -386,7 +386,7 @@ pub struct BuilderBlocker {
 
 impl JobOutcome {
     /// 只有明確的結構化回報才交主 agent，summary 仍只用於顯示。
-    pub fn builder_blocker(&self) -> Option<BuilderBlocker> {
+    pub fn builder_blocker(&self) -> Option<BuilderBlockerRecord> {
         let Self::Completed { payload } = self else {
             return None;
         };
@@ -401,7 +401,7 @@ impl JobOutcome {
         {
             return None;
         }
-        let blocker = BuilderBlocker::deserialize(value).ok()?;
+        let blocker = BuilderBlockerRecord::deserialize(value).ok()?;
         (!blocker.finding.trim().is_empty()).then_some(blocker)
     }
 }

@@ -297,7 +297,7 @@ pub fn decision_for_answer(
                 Q::FindingDisposition { evidence, finding }
                 | Q::BuilderBlocker {
                     blocker:
-                        crate::job::BuilderBlocker {
+                        crate::job::BuilderBlockerRecord {
                             evidence, finding, ..
                         },
                     ..

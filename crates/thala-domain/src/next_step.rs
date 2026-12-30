@@ -2056,7 +2056,7 @@ pub enum Question {
     },
     BuilderBlocker {
         job: JobRef,
-        blocker: crate::job::BuilderBlocker,
+        blocker: crate::job::BuilderBlockerRecord,
     },
 }
 
@@ -8675,7 +8675,7 @@ pub fn repair_findings<'a>(
 pub fn builder_blocker_is_applicable(
     facts: &ClaimFacts,
     job: &Job,
-    blocker: &crate::job::BuilderBlocker,
+    blocker: &crate::job::BuilderBlockerRecord,
 ) -> bool {
     blocker_matches_repair(facts, job, blocker, &evaluate_criteria_for_progress(facts))
 }
@@ -8683,7 +8683,7 @@ pub fn builder_blocker_is_applicable(
 fn blocker_matches_repair(
     facts: &ClaimFacts,
     job: &Job,
-    blocker: &crate::job::BuilderBlocker,
+    blocker: &crate::job::BuilderBlockerRecord,
     evaluations: &[AcceptanceCriterionEvaluation],
 ) -> bool {
     let Some(stage) = facts.plan.as_ref().and_then(builder_stage) else {

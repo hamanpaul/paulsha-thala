@@ -1,1 +1,0 @@
-- 新增 `pause` 與 `resume`，可指定單張 claim 或整個 repo。`pause --wait` 逾時保留請求。`status`、`next-step`、`repo list` 與 monitor 可查排隊、等待和已暫停狀態。

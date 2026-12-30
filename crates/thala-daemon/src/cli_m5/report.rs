@@ -92,6 +92,10 @@ pub(crate) fn run(
     config: &DaemonConfig,
     _environment: &BTreeMap<String, String>,
 ) -> Result<String, CliError> {
+    // M5 試跑使用單一凍結目標和 forge。任何讀回請求或 Git 稽核之前先拒絕清單設定。
+    if !config.repos.is_empty() {
+        return Err(CliError::Rejected("M5 試跑報表需要單一 repo"));
+    }
     let connection = thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
         .map_err(|_| CliError::Store)?;
     // Refuse a missing freeze, a non-trial audit target or a trial/inject checkout before the sole

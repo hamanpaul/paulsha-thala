@@ -6,8 +6,23 @@
 
 ## [Unreleased]
 
+### Added
+
+- 加入同 UID 直接部署的第二個 repo 操作手冊。CLI 與種入會檢查部署及目錄限制，健康檢查按 repo 判斷 forge 刷新是否逾期。以兩個 Git repo 驗證升級、重啟、預留結算、核准及合併。
+
+- 以兩個 repo 的實際派工與同時預留測試，驗證共用的 agent 名額、週額度、API budget 和各 claim 的 budget 上限。
+
+- 同 UID 直接部署的單一 Core 能依 claim 讀取各 repo 的目標分支、gate 與 forge，在各自的 Git checkout 派工、收取、合併及清理。清理時讀不到單張 claim 的資料會略過該張，其餘 repo 仍可採納 plan。狀態、決策佇列和診斷會標示 repo。
+
+- 直接部署的 `seed-repo --repo` 可指定已登記的 repo。各 repo 在獨立子目錄建立、盤點和移除 worktree。
+
+- 直接部署可在 `daemon.json` 登記 repo 清單，依 repo 與目標分支驗證提交。舊單 repo 設定沿用原目錄與提交規則。
+
 ### Fixed
 
+- 修正 provider 冷卻時的選模紀錄，將限流與 5 小時額度耗盡分開記錄，保留既有改選與到期恢復行為。
+- Git 查詢暫時失敗時，Core 保留已核准的 plan 及預留中的 gate，恢復後沿用原有 attempt。確認 gate 來源 commit 或目標分支不存在時仍會重新規劃。
+- 主 agent 拒絕最終核准時，Core 記錄理由、以 reject 結案並釋放 merge queue，下一張 claim 可接續處理。
 - 啟動 Core 的測試由子程序寫入假執行檔，TCP 探針測試在驗證連線被拒前明確停止監聽，避免平行測試的子程序繼承檔案描述元造成誤判。
 - 週期探測測試等前一輪完成後才記下成功時間，並保留 Codex 的版本錯誤，避免下一輪覆寫後漏判逾時。
 - 修正高風險 plan 在採納前變更授權時可能停滯或漏審的問題。收取與採納核對同一版授權，已採納的 plan 保留當時的審查要求。

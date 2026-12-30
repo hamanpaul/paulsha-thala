@@ -5848,10 +5848,23 @@ pub(crate) fn apply_authorization(
                                 .collect::<Vec<_>>();
                             policy_candidates = Some(candidates);
                             reasons.extend(unauthorized);
-                            for entry in &reasons {
+                            use crate::scheduling::SelectionReasonKind as Kind;
+                            for entry in &mut reasons {
                                 if let Some(model) = &entry.agent_model {
-                                    if entry.kind != crate::scheduling::SelectionReasonKind::QuotaUnknownGuardNotEvaluated {
-                                        context.excluded.push((model.clone(), format!("策略：{}", scheduling_exclusion_description(entry.kind))));
+                                    // 只修正紀錄的原因。選模仍用原候選，保留已預留 job 的改選規則。
+                                    if entry.kind == Kind::FiveHourExhausted
+                                        && policy.provider_cooldowns.contains(model)
+                                    {
+                                        entry.kind = Kind::RateLimited;
+                                    }
+                                    if entry.kind != Kind::QuotaUnknownGuardNotEvaluated {
+                                        context.excluded.push((
+                                            model.clone(),
+                                            format!(
+                                                "策略：{}",
+                                                scheduling_exclusion_description(entry.kind)
+                                            ),
+                                        ));
                                     }
                                 }
                             }

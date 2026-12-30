@@ -56,14 +56,35 @@ fn core_reads_worktree(
     Ok(crate::uid_lease::active_lease_identity(connection, job)?.is_none())
 }
 
-pub(crate) fn harvest_ready_jobs(
+/// 讓離線整合測試在真實 wrapper 結束後只執行同一輪 Core 收取。
+#[cfg(feature = "test-support")]
+pub fn harvest_ready_jobs_for_test(
     connection: &Connection,
     config: &DaemonConfig,
     runtime_instance_id: &str,
-    git: &thala_git::cli::GitCli,
+    git: Option<&thala_git::cli::GitCli>,
     process_tree: &dyn ProcessTreePort,
     now: u64,
 ) -> io::Result<()> {
+    harvest_ready_jobs(
+        connection,
+        config,
+        runtime_instance_id,
+        git,
+        process_tree,
+        now,
+    )
+}
+
+pub(crate) fn harvest_ready_jobs<'a>(
+    connection: &Connection,
+    config: &DaemonConfig,
+    runtime_instance_id: &str,
+    git: impl Into<Option<&'a thala_git::cli::GitCli>>,
+    process_tree: &dyn ProcessTreePort,
+    now: u64,
+) -> io::Result<()> {
+    let single_git = git.into();
     let jobs =
         thala_store::facts::load_uncollected_launched_jobs(connection).map_err(store_error)?;
     let mut pending_throttle = false;
@@ -72,16 +93,29 @@ pub(crate) fn harvest_ready_jobs(
         if crate::core_loop::stop_requested(&config.paths.state_dir) {
             break;
         }
-        if let Err(error) = harvest_job_with_throttle_fence(
-            connection,
-            config,
-            runtime_instance_id,
-            git,
-            process_tree,
-            &job,
-            now,
-            &mut pending_throttle,
-        ) {
+        let result = crate::launch::job_repo_config(connection, config, &job).and_then(|scoped| {
+            // 清單模式不可沿用其他 repo 的 Git，否則會向錯誤的 checkout 驗證並寫入 candidate。
+            let repo_git;
+            let git = if config.repos.is_empty() {
+                single_git.ok_or_else(|| invalid_data("單一 repo 缺少 Git 操作介面"))?
+            } else {
+                repo_git = thala_git::cli::GitCli::open(&scoped.repo_dir).map_err(|error| {
+                    io::Error::other(format!("repo={} 無法開啟 Git：{error}", scoped.repo_id))
+                })?;
+                &repo_git
+            };
+            harvest_job_with_throttle_fence(
+                connection,
+                &scoped,
+                runtime_instance_id,
+                git,
+                process_tree,
+                &job,
+                now,
+                &mut pending_throttle,
+            )
+        });
+        if let Err(error) = result {
             // A damaged job must not starve later terminals or Core cleanup.
             // Throttle persistence failures keep their own durable Drain gate.
             eprintln!(

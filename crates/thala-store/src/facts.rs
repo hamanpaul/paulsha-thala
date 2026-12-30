@@ -57,6 +57,7 @@ use thala_domain::worktree::{WorktreeEvent, WorktreeIntent, WorktreeRecord};
 use crate::connection::StoreError;
 
 mod daily;
+pub(crate) mod gate_scope;
 pub use daily::*;
 pub(crate) mod m5;
 pub use m5::*;
@@ -2948,7 +2949,7 @@ fn load_claim_base(
     let authorization_revisions = scheduling::load_authorization_revisions(connection, id)?;
     let mut gates = Vec::new();
     let mut gate_sources = BTreeMap::new();
-    visit_gate_records(connection, &mut |record| {
+    visit_gate_records(connection, &claim.repo, &mut |record| {
         gate_sources.insert(record.gate.identity(), record.source_commit);
         gates.push(record.gate);
     })?;
@@ -3110,6 +3111,13 @@ fn load_latest_snapshots(
         let mut rows = statement.query([kind_name.as_str()])?;
         while let Some(row) = rows.next()? {
             let id: String = row.get(0)?;
+            if matches!(
+                kind,
+                SnapshotKind::PullRequest | SnapshotKind::ProviderStatus
+            ) && !crate::forge::snapshot_matches_repo(connection, &id, claim.repo.as_ref())?
+            {
+                continue;
+            }
             let body_json: String = row.get(1)?;
             let body: SnapshotBody = decode(&body_json).map_err(|error| {
                 StoreError::InvalidData(format!("snapshot {id} body 錯誤：{error}"))
@@ -3247,13 +3255,24 @@ fn load_children(
     .collect()
 }
 
-/// 驗收 evidence 只使用第一筆符合的 gate。其他列仍須按原來的順序核對。
-pub(crate) fn load_evidence_gate(
+#[cfg(test)]
+fn load_evidence_gate(
     connection: &Connection,
     producer: &EvidenceProducer,
 ) -> Result<Option<Gate>, StoreError> {
+    let repo = gate_scope::legacy_owner(connection)?
+        .ok_or_else(|| StoreError::InvalidData("找不到舊 gate 的 repo".into()))?;
+    load_repo_evidence_gate(connection, &repo, producer)
+}
+
+/// 驗收 evidence 只使用該 repo 第一筆符合的 gate。其他同 repo 列仍須按原來的順序核對。
+pub(crate) fn load_repo_evidence_gate(
+    connection: &Connection,
+    repo: &RepoId,
+    producer: &EvidenceProducer,
+) -> Result<Option<Gate>, StoreError> {
     let mut selected = None;
-    visit_gate_records(connection, &mut |record| {
+    visit_gate_records(connection, repo, &mut |record| {
         if let EvidenceProducer::Gate { identity } = producer {
             if selected.is_none() && record.gate.identity() == *identity {
                 selected = Some(record.gate);
@@ -3265,10 +3284,12 @@ pub(crate) fn load_evidence_gate(
 
 fn visit_gate_records(
     connection: &Connection,
+    repo: &RepoId,
     visit: &mut dyn FnMut(GateRecord),
 ) -> Result<(), StoreError> {
     visit_gate_rows(
         connection,
+        repo,
         &mut |gate, source_commit, content_digest, created_seq| {
             gate.validate()
                 .map_err(|error| StoreError::InvalidData(error.to_string()))?;
@@ -3293,11 +3314,13 @@ fn visit_gate_records(
 // plan 採用只解碼摘要和核對序號，保留與載入 claim 不同的檢查和錯誤。
 pub(crate) fn load_plan_gates(
     connection: &Connection,
+    repo: &RepoId,
 ) -> Result<(Vec<Gate>, BTreeMap<GateIdentity, CommitId>), StoreError> {
     let mut gates = Vec::new();
     let mut sources = BTreeMap::new();
     visit_gate_rows(
         connection,
+        repo,
         &mut |gate, source, content_digest, created_seq| {
             digest(content_digest)?;
             if created_seq < 0 {
@@ -3315,14 +3338,21 @@ type VisitGateRow<'a> = dyn FnMut(Gate, CommitId, &str, i64) -> Result<(), Store
 
 fn visit_gate_rows(
     connection: &Connection,
+    repo: &RepoId,
     visit: &mut VisitGateRow<'_>,
 ) -> Result<(), StoreError> {
-    let mut statement = connection.prepare(
-        "SELECT gate_id, revision, how_to_execute, required_environment, evidence_surfaces_json,
+    let prefix = gate_scope::prefix(repo);
+    let legacy = gate_scope::legacy_owner(connection)?.as_ref() == Some(repo);
+    // 先限縮到該 repo 再解碼、檢查摘要；依原 gate id 排序，讓舊版和新 revision 排在一起。
+    let mut statement = connection.prepare_cached(
+        "SELECT CASE WHEN gate_id GLOB '/*' THEN substr(gate_id, length(?1) + 1)
+                     ELSE gate_id END AS original_id,
+                revision, how_to_execute, required_environment, evidence_surfaces_json,
                 ship_required, implementation_paths_json, source_commit, content_digest, created_seq
-         FROM gates ORDER BY gate_id, revision",
+         FROM gates WHERE instr(gate_id, ?1) = 1 OR (?2 AND gate_id NOT GLOB '/*')
+         ORDER BY original_id, revision",
     )?;
-    let mut rows = statement.query([])?;
+    let mut rows = statement.query(params![prefix, legacy])?;
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;
         let revision = row.get(1)?;
@@ -4553,23 +4583,7 @@ pub fn load_active_forge_dependency_keys(
     connection: &Connection,
     repo_slug: &str,
 ) -> Result<Vec<thala_domain::forge::ForgeObjectKey>, StoreError> {
-    let mut statement = connection.prepare(
-        "SELECT DISTINCT operation.result_pr_number
-         FROM git_operations AS operation
-         JOIN claims ON claims.claim_id = operation.claim_id
-         WHERE operation.kind = 'create_pull_request'
-           AND operation.result_kind = 'succeeded'
-           AND operation.result_pr_number IS NOT NULL
-           AND claims.closure_kind IS NULL
-         ORDER BY operation.result_pr_number",
-    )?;
-    let keys = statement
-        .query_map([], |row| row.get::<_, u64>(0))?
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .map(|number| thala_domain::forge::ForgeObjectKey(format!("pr:{repo_slug}#{number}")))
-        .collect();
-    Ok(keys)
+    crate::forge::load_active_forge_dependency_keys(connection, repo_slug, None)
 }
 
 /// Whether an ETag's linked snapshot still decodes and satisfies its immutable identity.

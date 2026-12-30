@@ -136,7 +136,13 @@ impl SecretScanContext {
                     .iter()
                     .map(|profile| profile.key_file.as_str()),
             )
-            .chain(config.forge.iter().map(|forge| forge.token_file.as_str()))
+            .chain(
+                config
+                    .forge
+                    .iter()
+                    .chain(config.repos.iter().filter_map(|repo| repo.forge.as_ref()))
+                    .map(|forge| forge.token_file.as_str()),
+            )
             .chain(
                 config
                     .judgment_providers

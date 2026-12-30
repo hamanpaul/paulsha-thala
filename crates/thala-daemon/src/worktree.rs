@@ -74,6 +74,20 @@ pub fn ensure_worktree_created(
         ));
     }
 
+    let scoped;
+    let config = if config.repos.is_empty() {
+        config
+    } else {
+        let repo: String = connection
+            .query_row(
+                "SELECT repo FROM claims WHERE claim_id = ?1",
+                [job.claim.as_ref()],
+                |row| row.get(0),
+            )
+            .map_err(sql_io)?;
+        scoped = config.for_repo(&repo)?;
+        scoped.as_ref()
+    };
     let (canonical_root, target) =
         canonical_managed_target(Path::new(&config.paths.worktree_root), &intent.path)?;
     let existing = load_worktree_record(connection, intent)?;
@@ -492,7 +506,7 @@ fn canonical_managed_target(root: &Path, requested: &str) -> io::Result<(PathBuf
     Ok((canonical_root, target))
 }
 
-fn canonicalize_allow_missing(path: &Path) -> io::Result<PathBuf> {
+pub(crate) fn canonicalize_allow_missing(path: &Path) -> io::Result<PathBuf> {
     let mut current = path;
     let mut missing = Vec::new();
     loop {
@@ -1344,6 +1358,74 @@ fn lexical_normalize(path: &Path) -> io::Result<PathBuf> {
     Ok(normalized)
 }
 
+/// 清單升級時只允許原先登記的 claim、job 與 attempt 使用舊路徑。
+/// 新 worktree 一律建立在該 repo 的專屬目錄。
+pub(crate) struct WorktreeRoots<'a> {
+    pub current: &'a Path,
+    pub legacy: Option<&'a Path>,
+}
+
+impl WorktreeRoots<'_> {
+    pub fn registered(&self, intent: &WorktreeIntent) -> io::Result<PathBuf> {
+        if let Some(root) = self.legacy {
+            let expected = root
+                .join(intent.claim.as_ref())
+                .join(intent.job.job.as_ref())
+                .join(intent.job.attempt.to_string());
+            if valid_managed_identifier(intent.claim.as_ref())
+                && valid_managed_identifier(intent.job.job.as_ref())
+                && paths_equal(Path::new(&intent.path.replace('\\', "/")), &expected)
+            {
+                return safe_managed_worktree_path(root, &intent.path);
+            }
+        }
+        safe_managed_worktree_path(self.current, &intent.path)
+    }
+}
+
+/// 舊根目錄只掃一次，所有 repo 的登記都受保護，包含暫時讀不到的 repo。
+fn reconcile_legacy_orphans(
+    config: &crate::config::DaemonConfig,
+    connection: &Connection,
+    now_unix: u64,
+    doctor: &mut Vec<DoctorEntry>,
+) -> io::Result<()> {
+    let root = Path::new(&config.paths.worktree_root);
+    crate::config::check_directory_chain(root, true)?;
+    crate::config::check_directory_chain(Path::new(&config.paths.isolation_root), true)?;
+    if !root.is_dir() {
+        return Ok(());
+    }
+    let root = root.canonicalize()?;
+    let mut paths = managed_worktree_directories(&root)?
+        .into_iter()
+        .map(|path| {
+            let text = observation_path_text(&path);
+            (path, text)
+        })
+        .collect::<BTreeMap<_, _>>();
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let mut statement = connection
+        .prepare("SELECT path FROM worktrees")
+        .map_err(sql_io)?;
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(sql_io)?;
+    for row in rows {
+        let raw = row.map_err(sql_io)?;
+        if let Some(path) = safe_managed_worktree_path(&root, &raw)
+            .ok()
+            .or_else(|| managed_depth_ancestor_for_unsafe_path(&root, &raw))
+        {
+            paths.remove(&path);
+        }
+    }
+    isolate_orphans(config, connection, &root, paths, now_unix, doctor);
+    Ok(())
+}
+
 /// Reconcile registered paths, managed orphans, and Git's prunable records. This runs before
 /// launch on daemon startup and again on every daemon iteration.
 pub fn worktree_reconcile(
@@ -1351,22 +1433,47 @@ pub fn worktree_reconcile(
     connection: &Connection,
     now_unix: u64,
 ) -> Vec<DoctorEntry> {
-    match reconcile_worktrees(config, connection, now_unix) {
-        Ok(entries) => entries,
-        Err(error) => vec![worktree_doctor(
-            DoctorKind::WorktreeKept,
-            None,
-            None,
-            format!("worktree reconciliation deferred: {error}"),
-        )],
+    if config.repos.is_empty() {
+        return reconcile_worktrees(config, connection, now_unix, None)
+            .unwrap_or_else(|error| vec![reconcile_error(error)]);
     }
+    let mut entries = Vec::new();
+    if let Err(error) = reconcile_legacy_orphans(config, connection, now_unix, &mut entries) {
+        entries.push(reconcile_error(error));
+    }
+    for repo in &config.repos {
+        let result = config.for_repo(&repo.repo_id).and_then(|scoped| {
+            reconcile_worktrees(
+                &scoped,
+                connection,
+                now_unix,
+                Some((&repo.repo_id, Path::new(&config.paths.worktree_root))),
+            )
+        });
+        for mut entry in result.unwrap_or_else(|error| vec![reconcile_error(error)]) {
+            entry.detail = format!("repo={} {}", repo.repo_id, entry.detail);
+            entries.push(entry);
+        }
+    }
+    entries
+}
+
+fn reconcile_error(error: io::Error) -> DoctorEntry {
+    worktree_doctor(
+        DoctorKind::WorktreeKept,
+        None,
+        None,
+        format!("worktree reconciliation deferred: {error}"),
+    )
 }
 
 fn reconcile_worktrees(
     config: &crate::config::DaemonConfig,
     connection: &Connection,
     now_unix: u64,
+    scope: Option<(&str, &Path)>,
 ) -> io::Result<Vec<DoctorEntry>> {
+    let repo_id = scope.map(|(id, _)| id);
     let configured_root = Path::new(&config.paths.worktree_root);
     let root = canonicalize_allow_missing(configured_root)?;
     let repo = PathBuf::from(&config.repo_dir).canonicalize()?;
@@ -1388,11 +1495,15 @@ fn reconcile_worktrees(
     let root = root.canonicalize()?;
     let git = GitCli::open(PathBuf::from(&config.repo_dir)).map_err(git_io)?;
     let mut doctor = Vec::new();
-    let records = load_all_worktree_records(connection)?;
+    let roots = WorktreeRoots {
+        current: &root,
+        legacy: scope.map(|(_, root)| root),
+    };
+    let records = load_worktree_records(connection, repo_id)?;
     let mut registered = BTreeMap::new();
     let mut unsafe_registered_ancestors = BTreeSet::new();
     for record in &records {
-        match safe_managed_worktree_path(&root, &record.intent.path) {
+        match roots.registered(&record.intent) {
             Ok(path) => {
                 registered.insert(path, record);
             }
@@ -1491,73 +1602,17 @@ fn reconcile_worktrees(
             .or_insert_with(|| path.to_string_lossy().replace('\\', "/"));
     }
 
-    let mut isolation_blocked = false;
-    for (path, observed_path) in &orphan_paths {
-        if let Err(error) = persist_unregistered_worktree_observation(
-            connection,
-            Path::new(&config.paths.runtime_root),
-            observed_path,
-            now_unix,
-        ) {
-            isolation_blocked = true;
-            doctor.push(worktree_doctor(
-                DoctorKind::WorktreeKept,
-                None,
-                None,
-                format!(
-                    "orphan evidence could not be persisted; path kept: {} ({error})",
-                    path.display()
-                ),
-            ));
-        }
-    }
-    pause_after_worktree_observation_for_test();
-    if !isolation_blocked {
-        for (path, observed_path) in &orphan_paths {
-            if let Err(error) = safe_managed_worktree_path(&root, &path.to_string_lossy()) {
-                doctor.push(worktree_doctor(
-                    DoctorKind::WorktreeKept,
-                    claim_for_managed_path(&root, path),
-                    None,
-                    format!(
-                        "unsafe worktree path kept without isolation: {} ({error})",
-                        path.display()
-                    ),
-                ));
-                continue;
-            }
-            match isolate_managed_orphan(
-                connection,
-                &root,
-                Path::new(&config.paths.isolation_root),
-                path,
-                observed_path,
-                now_unix,
-            ) {
-                Ok(destination) => doctor.push(worktree_doctor(
-                    DoctorKind::WorktreeIsolated,
-                    claim_for_managed_path(&root, path),
-                    None,
-                    format!("{} -> {}", path.display(), destination.display()),
-                )),
-                Err(error) => {
-                    isolation_blocked = true;
-                    doctor.push(worktree_doctor(
-                        DoctorKind::WorktreeKept,
-                        claim_for_managed_path(&root, path),
-                        None,
-                        format!(
-                            "orphan path kept because isolation failed: {} ({error})",
-                            path.display()
-                        ),
-                    ));
-                }
-            }
-        }
-    }
+    let isolation_blocked = isolate_orphans(
+        config,
+        connection,
+        &root,
+        orphan_paths,
+        now_unix,
+        &mut doctor,
+    );
 
-    mark_eligible_worktrees_deleted(connection, &root, &records, now_unix, &mut doctor)?;
-    let removal_records = load_all_worktree_records(connection)?;
+    mark_eligible_worktrees_deleted(connection, &roots, &records, now_unix, &mut doctor)?;
+    let removal_records = load_worktree_records(connection, repo_id)?;
 
     // Deleted is a durable removal request. A crash or earlier failure leaves the record in
     // place and the next daemon iteration retries the physical removal.
@@ -1565,7 +1620,7 @@ fn reconcile_worktrees(
         if !record.is_deleted() {
             continue;
         }
-        let Ok(path) = safe_managed_worktree_path(&root, &record.intent.path) else {
+        let Ok(path) = roots.registered(&record.intent) else {
             continue;
         };
         let present = match fs::symlink_metadata(&path) {
@@ -1635,7 +1690,13 @@ fn reconcile_worktrees(
         let unsafe_prunable = latest
             .iter()
             .filter(|record| record.prunable)
-            .find(|record| safe_managed_worktree_path(&root, &record.path).is_err());
+            .find(|record| {
+                safe_managed_worktree_path(&root, &record.path).is_err()
+                    && !roots.legacy.is_some_and(|legacy| {
+                        safe_managed_worktree_path(legacy, &record.path)
+                            .is_ok_and(|path| claim_for_managed_path(legacy, &path).is_some())
+                    })
+            });
         if let Some(record) = unsafe_prunable {
             doctor.push(worktree_doctor(
                 DoctorKind::WorktreeKept,
@@ -1655,9 +1716,92 @@ fn reconcile_worktrees(
             ));
         }
     }
-    let current_records = load_all_worktree_records(connection)?;
-    cleanup_closed_claim_refs(connection, &git, &root, &current_records, &mut doctor)?;
+    let current_records = load_worktree_records(connection, repo_id)?;
+    cleanup_closed_claim_refs(
+        connection,
+        &git,
+        &roots,
+        &current_records,
+        &mut doctor,
+        repo_id,
+    )?;
     Ok(doctor)
+}
+
+fn isolate_orphans(
+    config: &crate::config::DaemonConfig,
+    connection: &Connection,
+    root: &Path,
+    orphan_paths: BTreeMap<PathBuf, String>,
+    now_unix: u64,
+    doctor: &mut Vec<DoctorEntry>,
+) -> bool {
+    let mut isolation_blocked = false;
+    for (path, observed_path) in &orphan_paths {
+        if let Err(error) = persist_unregistered_worktree_observation(
+            connection,
+            Path::new(&config.paths.runtime_root),
+            observed_path,
+            now_unix,
+        ) {
+            isolation_blocked = true;
+            doctor.push(worktree_doctor(
+                DoctorKind::WorktreeKept,
+                None,
+                None,
+                format!(
+                    "orphan evidence could not be persisted; path kept: {} ({error})",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    pause_after_worktree_observation_for_test();
+    if !isolation_blocked {
+        for (path, observed_path) in &orphan_paths {
+            if let Err(error) = safe_managed_worktree_path(root, &path.to_string_lossy()) {
+                doctor.push(worktree_doctor(
+                    DoctorKind::WorktreeKept,
+                    claim_for_managed_path(root, path),
+                    None,
+                    format!(
+                        "unsafe worktree path kept without isolation: {} ({error})",
+                        path.display()
+                    ),
+                ));
+                continue;
+            }
+            match isolate_managed_orphan(
+                connection,
+                root,
+                Path::new(&config.paths.isolation_root),
+                path,
+                observed_path,
+                now_unix,
+            ) {
+                Ok(destination) => doctor.push(worktree_doctor(
+                    DoctorKind::WorktreeIsolated,
+                    claim_for_managed_path(root, path),
+                    None,
+                    format!("{} -> {}", path.display(), destination.display()),
+                )),
+                Err(error) => {
+                    isolation_blocked = true;
+                    doctor.push(worktree_doctor(
+                        DoctorKind::WorktreeKept,
+                        claim_for_managed_path(root, path),
+                        None,
+                        format!(
+                            "orphan path kept because isolation failed: {} ({error})",
+                            path.display()
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    isolation_blocked
 }
 
 fn remove_worktree_for_cleanup(git: &GitCli, path: &Path) -> io::Result<()> {
@@ -1716,7 +1860,7 @@ fn pause_after_worktree_observation_for_test() {}
 
 fn mark_eligible_worktrees_deleted(
     connection: &Connection,
-    root: &Path,
+    roots: &WorktreeRoots,
     records: &[WorktreeRecord],
     now_unix: u64,
     doctor: &mut Vec<DoctorEntry>,
@@ -1752,7 +1896,7 @@ fn mark_eligible_worktrees_deleted(
             }
         };
         for record in facts.worktrees.iter().filter(|record| !record.is_deleted()) {
-            if let Err(error) = safe_managed_worktree_path(root, &record.intent.path) {
+            if let Err(error) = roots.registered(&record.intent) {
                 doctor.push(worktree_doctor(
                     DoctorKind::WorktreeKept,
                     Some(record.intent.claim.clone()),
@@ -1795,16 +1939,20 @@ fn mark_eligible_worktrees_deleted(
     Ok(())
 }
 
-fn load_all_worktree_records(connection: &Connection) -> io::Result<Vec<WorktreeRecord>> {
+fn load_worktree_records(
+    connection: &Connection,
+    repo_id: Option<&str>,
+) -> io::Result<Vec<WorktreeRecord>> {
     let intents = {
         let mut statement = connection
             .prepare(
                 "SELECT worktree_id, job_id, attempt, claim_id, path, branch, temp_ref
-                 FROM worktrees ORDER BY created_seq, worktree_id",
+                 FROM worktrees WHERE (?1 IS NULL OR claim_id IN (SELECT claim_id FROM claims WHERE repo = ?1))
+                 ORDER BY created_seq, worktree_id",
             )
             .map_err(sql_io)?;
         let rows = statement
-            .query_map([], |row| {
+            .query_map([repo_id], |row| {
                 Ok(WorktreeIntent {
                     id: thala_domain::ids::WorktreeId(row.get(0)?),
                     job: thala_domain::job::JobRef {
@@ -1870,6 +2018,9 @@ fn managed_worktree_directories(root: &Path) -> io::Result<Vec<PathBuf>> {
         }
         for entry in fs::read_dir(current)? {
             let entry = entry?;
+            if depth == 0 && entry.file_name() == crate::config::REPO_SUBDIR {
+                continue;
+            }
             let metadata = fs::symlink_metadata(entry.path())?;
             if metadata.is_dir() && !metadata.file_type().is_symlink() {
                 descend(&entry.path(), depth + 1, output)?;
@@ -2055,16 +2206,17 @@ fn valid_managed_identifier(value: &str) -> bool {
 fn cleanup_closed_claim_refs(
     connection: &Connection,
     git: &GitCli,
-    worktree_root: &Path,
+    roots: &WorktreeRoots,
     records: &[WorktreeRecord],
     doctor: &mut Vec<DoctorEntry>,
+    repo_id: Option<&str>,
 ) -> io::Result<()> {
     let claims = {
         let mut statement = connection
-            .prepare("SELECT claim_id FROM claims WHERE closure_kind IS NOT NULL ORDER BY claim_id")
+            .prepare("SELECT claim_id FROM claims WHERE closure_kind IS NOT NULL AND (?1 IS NULL OR repo = ?1) ORDER BY claim_id")
             .map_err(sql_io)?;
         let rows = statement
-            .query_map([], |row| row.get::<_, String>(0))
+            .query_map([repo_id], |row| row.get::<_, String>(0))
             .map_err(sql_io)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(sql_io)?
     };
@@ -2085,7 +2237,7 @@ fn cleanup_closed_claim_refs(
                 if !record.is_deleted() {
                     return true;
                 }
-                match safe_managed_worktree_path(worktree_root, &record.intent.path) {
+                match roots.registered(&record.intent) {
                     Ok(path) => match fs::symlink_metadata(path) {
                         Err(error) if error.kind() == io::ErrorKind::NotFound => false,
                         Ok(_) | Err(_) => true,

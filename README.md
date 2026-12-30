@@ -90,6 +90,12 @@ target/debug/thala-daemon --config "$HOME/.config/thala/daemon.json"
 - `persona_uids`、`core_uid`：Linux root 的 UID 分離模式才需要；留空時不進入該模式。
 - 數值：`job_timeout_secs`（planner 900、builder 3600、reviewer 1800）、`gate_timeout_secs`（3600）、`worktree_capacity`（預設 8）與 `tick_interval_ms`（預設 1000）依規格；其餘數值為示例。
 
+### 直接部署多個 repo
+
+同 UID 直接部署可以把頂層的 `repo_id`、`repo_dir`、`forge` 移入 `repos` 清單。保留原 repo 的識別與 checkout，為新 repo 指定獨立的 Git 目錄和目標分支。離線變更前先備份整組部署。依[加入第二個 repo 的操作手冊](docs/m7-multi-repo-upgrade.md)準備 Rust 或 Python gate、種入並驗證，再核對退回條件。設定與資料庫的相容性詳見[多 repo 設計](docs/plans/m7-multi-repo-plan.md)。
+
+用 `thala admin check-config` 檢查登記，再以 `thala-ctl seed-repo <url|bundle> --repo <repo_id>` 種入。每個 repo 從自己的目標分支讀取 `.thala/gates/`，各自依序合併。使用 `thala status`、`thala decision-queue` 或 `thala doctor` 查看每張 claim 的 repo 和個別診斷。容器維持原有單 repo 設定。
+
 ### 容器部署（M4）
 
 M4 以單一 Docker 容器部署（`tini` → `thala-init` → `thala-daemon` → `thala-core`），host 端統一透過 `scripts/container/thala-ctl` 操作（見 `docs/m4-spec.md` §1.6、§3.5 與 `docs/m4-exit-report.md`）。
@@ -170,7 +176,9 @@ M4 以單一 Docker 容器部署（`tini` → `thala-init` → `thala-daemon` �
 
 `setup`、`drain`、`intake`、`budget`、`retention`、`forge`、`volume`、`restore` 在 clap 定義中標為 `hide = true`，不出現在 `thala --help` 的子命令列表，但仍可直接呼叫（`setup` 除外，仍是 stub）。`thala` 退出碼：2 為輸入錯誤、3 為拒絕、4 為資料庫或本機讀寫失敗、5 為 `drain --wait` 逾時；`health` 另用 1（unhealthy）與 2（degraded）。事件串流不是 CLI 子命令，屬 monitor 協定查詢（`MonitorQuery::Events`）。
 
-`retry_limit`（authorization 欄）為允許的 attempt 總數（含首次）；0 表示該 stage 不可執行（不得派工）。
+`retry_limit` 限制同一 stage 的重試計數。計數達上限就停止派工，設為 0 時連首次也不派。
+已預留但尚未啟動就被取代的 job 會占用 attempt 編號，不扣重試次數。例如 `retry_limit=1` 時，未啟動的 gate 第 1 次被取代後仍能派第 2 次。
+[Core 回歸測試](crates/thala-daemon/tests/m7_git_retry/core_loop_tests.rs) 同時核對 attempt 編號和重試計數。
 
 ### 測試
 

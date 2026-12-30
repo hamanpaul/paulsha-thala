@@ -777,6 +777,7 @@ pub struct StatusView {
 #[serde(rename_all = "snake_case")]
 pub enum DoctorKind {
     SkillInvalid,
+    GateInvalid,
     AgentUnavailable,
     WorktreeKept,
     WorktreeIsolated,
@@ -893,7 +894,7 @@ pub struct ThalaRefResidueRecord {
     pub residual: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DoctorView {
     pub orphan_worktrees: u32,
@@ -1167,7 +1168,8 @@ fn question_is_offered(question: &Question) -> bool {
     )
 }
 
-fn question_label(question: &Question) -> String {
+/// 下一步與決策佇列共用的問題說明。
+pub fn question_label(question: &Question) -> String {
     match question {
         Question::SplitPlan { .. } => "plan 的 sizing_not_green 且未授權拆分子 claim；請主 agent 拆分並撤回此 claim，或回答 approve 繼續原 plan（仍須通過適用的 plan review）".into(),
         Question::ResolveBlocked(BlockedReason::RetryExhausted(stage)) => format!(

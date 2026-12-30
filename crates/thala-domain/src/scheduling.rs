@@ -215,6 +215,10 @@ pub struct SchedulingSelectionFacts {
     pub policy: SchedulingPolicyRecord,
     pub adapter_supported: Vec<AgentModel>,
     pub dispatch_disabled_harnesses: Vec<String>,
+    /// Core 為了尋找替代模型而暫時標成不可用、實際未耗盡 5 小時額度的模型。
+    /// 只供這輪選模紀錄辨別原因，不寫入策略、snapshot 或授權。
+    #[serde(skip)]
+    pub provider_cooldowns: BTreeSet<AgentModel>,
 }
 
 impl SchedulingPolicyRecord {
@@ -243,6 +247,7 @@ impl SchedulingSelectionFacts {
             policy: activation.version.policy,
             adapter_supported,
             dispatch_disabled_harnesses,
+            provider_cooldowns: BTreeSet::new(),
         }
     }
     pub fn active_profile_record(&self) -> &SchedulingProfileRecord {

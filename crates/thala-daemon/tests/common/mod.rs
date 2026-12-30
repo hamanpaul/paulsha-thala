@@ -1414,6 +1414,7 @@ pub(super) fn daemon_config(
         table.skill_usage_reporting = false;
     }
     Ok(thala_daemon::config::DaemonConfig {
+        repos: Vec::new(),
         run_dir: None,
         paths: runtime.paths.clone(),
         repo_dir: runtime.repo_dir.to_string_lossy().into_owned(),

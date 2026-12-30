@@ -14,8 +14,8 @@ pub(crate) fn configure(config: &crate::config::DaemonConfig) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let path = PathBuf::from(&config.paths.state_dir);
-    if let Some(access) = &config.forge {
-        limits.insert(path, access.hourly_request_limit);
+    if let Some(limit) = config.forge_hourly_limit() {
+        limits.insert(path, limit);
     } else {
         limits.remove(&path);
     }

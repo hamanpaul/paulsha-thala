@@ -5,7 +5,7 @@
 本表以 2026-12-26 事實表為基準；open 86、partial 29、unclear 8、fixed 12、decided 1。
 狀態是盤點項目數，不是獨立 issue 數；重複項目仍各計一次。
 先處理結案卡住、白做與偶發檢查失敗，再處理多 repo；可減少工作浪費並建立後續基礎。
-有 8 題需要 owner 裁決；多 repo 主線排序僅為建議。
+盤點時有 8 題需要 owner 裁決。2026-12-30 已確定先做多 repo，以下保留盤點時的數量。
 單主機、同帳號直接部署，最多四張並行；merge queue 依序合併，每張 integration 約 15～45 分鐘。
 本文只整理，不變更規格。第一批每張 workflow 為 `satisfy_until_done`，budget 沿用預設。
 每張的 plan 都須為每條 machine gate 驗收新增持久自動化測試；使用暫存目錄、暫存資料庫及合成資料。
@@ -16,7 +16,7 @@
 |---|---|
 | A 重試用盡（#36、#60） | 維持撤回或修訂授權：保留既有界線但需人工介入；允許重置：可繼續但須定義上限及重複回答；預授權備用模型：減少等待，但增加授權與預算分段。建議先維持現有出口，再明確設計預授權備援；現有重試計數不會依 decision 重置。R101-C 已刻意移除無效問題，並非已提供重置。 |
 | B #38 無變更 | 接受每次仍計一次 build 重試並關閉：保留上限但消耗重試；改計 gate 重跑：更貼近暫時性失敗，但須重新定義計數。建議接受現有取捨，負載資訊併 #24。 |
-| C M7 主線 | 先多 repo：解除多專案限制；先 Windows 端到端：較早確認跨平台；先 JEV 資格：較早取得合格自動判斷。建議先多 repo，因為它是 §18 第一項且需共享額度的基礎；仍待裁決。 |
+| C M7 主線 | 先多 repo：解除多專案限制；先 Windows 端到端：較早確認跨平台；先 JEV 資格：較早取得合格自動判斷。已決定先做多 repo，以同帳號直接部署為先。 |
 | D 受控主機多 UID 與直接部署隔離重驗 | 不做：節省維護但不提供新增隔離證據；重驗既有部署：確認現有隔離；另擴充多 UID：支援更多使用方式但範圍更大。建議先確認使用需求，有需求再排重驗及擴充。 |
 | E 受管 repo 自動推送 GitHub | 維持人工推送：控制授權但需操作；自動推送：減少操作但需憑證、授權與失敗復原。建議維持人工，直到有明確需求。 |
 | F 範圍外失敗 | 阻擋並交主 agent：避免掩蓋失敗但可能停滯；記錄證據並分流：可釐清責任，但須定義處置與 gate 的關係。建議記錄並交主 agent 判斷，不放寬既有 gate。 |
@@ -133,7 +133,7 @@
 
 ## 第二批：多 repo（#66）
 
-以下為建議順序，仍待 C 題裁決。各張均須提供持久自動化驗收。
+依[多 repo 設計](plans/m7-multi-repo-plan.md)分五步驗收。直接部署升級和退回請見[加入第二個 repo](m7-multi-repo-upgrade.md)。各步均須提供持久自動化驗收。
 
 1. 目標：建立 repo 清單設定與單 repo 升級路徑。主要檔案：`crates/thala-daemon/src/config.rs`、`crates/thala-daemon/src/cli.rs`。依賴：無。驗收：舊設定可升級且保留目標；多 repo 設定可辨識且拒絕重複識別。
 2. 目標：建立 `/git/<repo_id>` 布局與 repo 專屬 worktree。主要檔案：`crates/thala-daemon/src/worktree.rs`、`scripts/container/thala-ctl.d/common.sh`。依賴：1。驗收：兩 repo 路徑隔離；升級後既有 repo 可使用。
@@ -147,7 +147,7 @@
 
 | 範圍或出關條件 | 狀態與剩餘工作 |
 |---|---|
-| M7 多 repo 與 merge queue | partial；單 repo 設定已存在，多 repo 路徑、gate、額度待 #66。 |
+| M7 多 repo 與 merge queue | 同 UID 直接部署支援各 repo 的路徑、gate、forge 與 merge queue。容器維持單 repo。 |
 | Windows 完整端到端 qualification | partial；缺 daemon 啟動、派工、收取的完整 e2e。 |
 | JEV 各判斷點 qualification、auto-adopt、持續 audit 與硬／軟降級 | partial；資格仍靠手動授權，缺持續稽核及降級。 |
 | Hippo 深化、research／A→B production | open；整項未開始。 |
@@ -158,7 +158,7 @@
 | container hardening、自我升級 | partial；Thala 自行升級及加固未完成。 |
 | 受控主機多 UID | unclear；是否有需求待 owner 裁決。 |
 | paulshaclaw／monitor 深化 | partial；深化項目未定義，寫入類整合不做。 |
-| M7 出關：多 repo 互不干擾，共享 global agent／quota／budget | open；實作並測試隔離及共享額度。 |
+| M7 出關：多 repo 互不干擾，共享 global agent／quota／budget | 直接部署見 `m7_repo_queue`、`m7_repo_resources`、`m7_repo_fairness` 和 `m7_repo_upgrade` 測試。 |
 | M7 出關：每個 JEV 判斷點獨立 qualification 與持續 audit | open；逐點建立資格與稽核。 |
 | M7 出關：所有新 provider 通過 C5／C6 | unclear；新增 provider 時才能判定。 |
 | M7 出關：C1～C9 持續 regression green | partial；穩定全綠，root 測試被 skip 部分需單測。 |

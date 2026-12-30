@@ -13,6 +13,30 @@ decision queue 只含未結案 claim（claims.closure_seq 為 NULL）的詢問�
 
 新增欄位為可選且可省略，consumer 必須容忍新增的回覆欄位；請求與既有欄位的語意不變，因此不提高協定版本。
 
+## 暫停與恢復請求
+
+需要顯示暫停狀態時，在協定 3 使用以下唯讀請求。既有 `status` 與 `next_step` 請求維持原回覆格式。舊服務若不認得新請求，請標示暫停資訊不可用。只有主機端 CLI 能提出暫停與恢復請求。
+
+```json
+{"protocol":3,"query":{"query":"status_with_pauses","claim":null}}
+```
+
+```json
+{"protocol":3,"query":{"query":"next_step_with_pauses","claim":"claim-a"}}
+```
+
+- `status_with_pauses` 回覆 `status`。各未結案 claim 的 `pauses` 依 `opened_seq` 列出請求，包含所屬 repo。未指定 claim 時，另有 `repo_pauses`，即使 repo 還沒收到 claim 也能查到。空清單可省略。
+- `next_step_with_pauses` 沒有相關請求時沿用 `next_step`。有請求時回覆 `paused_next_step`，內含 `claim`、`repo`、`pauses`、`view_stale` 及 `view`。首次推導前 `view` 為 null。CLI 的 `next-step` 把這些欄位和 view 合在同一層。
+- 查詢與進度使用同一個 SQLite 快照。`view_stale` 只描述推導結果的新舊，暫停紀錄直接取自該快照。只要有已套用的暫停，回覆會清空 `rendered`，仍保留已有的問題與進度。只有排隊請求時沿用原先動作。
+
+每筆請求的 `scope` 為 `{"claim":"claim-a"}` 或 `{"repo":"team/beta"}`，`action` 為 `pause` 或 `resume`。`opened_by` 為執行 CLI 的身分，`opened_unix` 與 `applied_unix` 使用 Unix 秒。`reason` 只在暫停時有值。請依兩層範圍和整份清單判讀，恢復排隊中時原暫停仍有效。
+
+| `state` | 顯示與判讀 |
+| --- | --- |
+| `queued` | 排隊中，`applied_seq` 和 `applied_unix` 為 null。 |
+| `waiting` | 等待目前步驟完成。列出 `pending.jobs` 的 job 和 attempt，以及 `pending.git_operations` 的操作識別。待保存 candidate ref 的 job 也會列出。 |
+| `paused` | 已暫停，目前步驟已完成。套用恢復後，對應的暫停與恢復紀錄一併從清單消失。 |
+
 ## 訂閱週額度
 
 `runtime.subscription_quotas` 各列包含 `subscription`（訂閱名稱）、`agent_model`（harness 與模型）、`weekly_remaining_pct`（剩餘百分比）、`weekly_reset_unix`（未來重置時間）、`weekly_observed_unix`（週額度觀測時間）及 `source`（來源）。來源並非逐筆保存：copilot 為 `free_command`；agy 依週與 5 小時視窗的觀測時間判定（兩者相同為 `free_command`，週視窗較舊分不出來時為 `null`，其他為 `real_job_event`）；其餘為 `real_job_event`。所有欄位皆會輸出；`null` 表示未知，不是 0。比例和觀測時間皆為 null 表示尚未觀測；比例為 null 但觀測時間有值表示觀測已過期。此觀測時間與 `agents` 的 `observed_unix` 不同，後者也可能是盤點或限流時間。

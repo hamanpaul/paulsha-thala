@@ -36,6 +36,7 @@ use thala_store::facts::{
     load_intervention_follow_ups, load_intervention_retractions, visit_interventions, witness_check,
 };
 
+mod pause;
 mod repo;
 #[cfg(target_os = "linux")]
 mod submit_template;
@@ -141,6 +142,10 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    #[command(about = "排入 claim 或 repo 的暫停請求，執行中的步驟照常完成")]
+    Pause(pause::PauseArgs),
+    #[command(about = "排入指定 claim 或 repo 的恢復請求")]
+    Resume(pause::ResumeArgs),
     #[command(subcommand, about = "直接部署線上管理 repo 登記")]
     Repo(repo::RepoCommand),
     #[command(about = "直接部署的受管 repo 只按上游同名分支快轉")]
@@ -289,6 +294,8 @@ impl Commands {
             Self::M4(M4Command::Volume(args)) => args.is_restore(),
             Self::M5(M5Command::Trial(args)) => args.supports_multi_repo(),
             Self::Submit { .. }
+            | Self::Pause(_)
+            | Self::Resume(_)
             | Self::Repo(_)
             | Self::SyncTarget(_)
             | Self::M4(
@@ -337,6 +344,7 @@ pub(crate) enum CliError {
     Input(&'static str),
     Rejected(&'static str),
     ConfigRejected(String),
+    PauseTimeout(String),
     DrainTimeout {
         active_jobs: Vec<String>,
         pending_git_operations: Vec<String>,
@@ -382,7 +390,7 @@ impl CliError {
         match self {
             Self::Input(_) => 2,
             Self::Rejected(_) | Self::ConfigRejected(_) => 3,
-            Self::DrainTimeout { .. } => 5,
+            Self::DrainTimeout { .. } | Self::PauseTimeout(_) => 5,
             Self::Store
             | Self::StoreOpen(_)
             | Self::Io
@@ -395,7 +403,9 @@ impl CliError {
     fn message(&self) -> &str {
         match self {
             Self::Input(message) | Self::Rejected(message) => message,
-            Self::ConfigRejected(message) | Self::StoreOpen(message) => message,
+            Self::ConfigRejected(message)
+            | Self::StoreOpen(message)
+            | Self::PauseTimeout(message) => message,
             Self::Health { detail, .. } => detail,
             Self::DrainTimeout { .. } => "排空逾時",
             Self::Store => "資料庫操作失敗",
@@ -577,10 +587,12 @@ fn handle_command(
     environment: &BTreeMap<String, String>,
     stderr: &mut impl Write,
 ) -> Result<String, CliError> {
-    // 正式送件在設定目錄共享鎖內重讀，持有至 SQLite 提交。預覽不取鎖，也不開資料庫。
+    // 正式送件及暫停操作在設定目錄共享鎖內重讀，持有至 SQLite 提交。
     #[cfg(target_os = "linux")]
-    let (_guard, current) = if matches!(command, Commands::Submit { dry_run: false, .. })
-        && crate::gates::supports_sync(config)
+    let (guard, current) = if matches!(
+        command,
+        Commands::Submit { dry_run: false, .. } | Commands::Pause(_) | Commands::Resume(_)
+    ) && crate::gates::supports_sync(config)
         && !config_path.as_os_str().is_empty()
     {
         let guard = repo::config_lock(config_path, true)?;
@@ -594,6 +606,13 @@ fn handle_command(
     #[cfg(target_os = "linux")]
     let config = current.as_ref().unwrap_or(config);
     match command {
+        Commands::Pause(args) => {
+            let (scope, receipt) = pause::start(config, &args)?;
+            #[cfg(target_os = "linux")]
+            drop(guard);
+            pause::report(config, args, scope, receipt)
+        }
+        Commands::Resume(args) => pause::resume(config, args),
         Commands::Repo(args) => repo::run(config, config_path, args),
         Commands::SyncTarget(args) => sync_target::run(config, config_path, &args),
         Commands::Submit {
@@ -704,7 +723,7 @@ fn handle_command(
             validate_claim_id(&claim)?;
             monitor_projection(
                 config,
-                MonitorQuery::NextStep {
+                MonitorQuery::NextStepWithPauses {
                     claim: ClaimId::from(claim),
                 },
                 false,
@@ -1516,6 +1535,22 @@ fn monitor_projection(
             }
             json_output(&view)
         }
+        MonitorReply::PausedNextStep {
+            claim,
+            repo,
+            view,
+            view_stale,
+            pauses,
+        } => {
+            let mut value = match view {
+                Some(v) => serde_json::to_value(v).map_err(|_| CliError::Store)?,
+                None => serde_json::json!({"claim":claim}),
+            };
+            value["repo"] = serde_json::json!(repo);
+            value["pauses"] = serde_json::json!(pauses);
+            value["view_stale"] = view_stale.into();
+            json_output(&value)
+        }
         MonitorReply::Error(MonitorError::NotFound) => {
             Err(CliError::Rejected("找不到指定 claim 或下一步"))
         }
@@ -1612,7 +1647,7 @@ struct CoreRuntimeDocument {
 fn status_view(config: &DaemonConfig, claim: Option<&ClaimId>) -> Result<StatusView, CliError> {
     let request = MonitorRequest {
         protocol: MonitorProtocolVersion(3),
-        query: MonitorQuery::Status {
+        query: MonitorQuery::StatusWithPauses {
             claim: claim.cloned(),
         },
     };
@@ -1633,7 +1668,7 @@ fn status_fallback(
     crate::monitor::m4::api_budget::configure(config);
     crate::monitor::m4::forge::configure(config);
     let connection = read_only_store(config)?;
-    let request = MonitorQuery::Status {
+    let request = MonitorQuery::StatusWithPauses {
         claim: requested_claim.cloned(),
     };
     match crate::monitor::server::query(
@@ -2638,6 +2673,15 @@ fn render_status_text(status: &StatusView, show_repo: bool) -> String {
     if status.degraded {
         lines.push("monitor 暫不可用，已降級讀取唯讀快照".to_owned());
     }
+    for record in &status.repo_pauses {
+        if !status
+            .claims
+            .iter()
+            .any(|c| c.pauses.iter().any(|p| p.opened_seq == record.opened_seq))
+        {
+            lines.push(pause::detail(record));
+        }
+    }
     for claim in &status.claims {
         let prefix = repo_prefix(show_repo, claim.repo.as_ref());
         lines.push(format!(
@@ -2645,6 +2689,8 @@ fn render_status_text(status: &StatusView, show_repo: bool) -> String {
             claim.claim,
             if claim.closed {
                 "已結案"
+            } else if let Some(record) = claim.pauses.last() {
+                pause::state(record)
             } else {
                 "進行中"
             },
@@ -2657,7 +2703,13 @@ fn render_status_text(status: &StatusView, show_repo: bool) -> String {
         if let Some(lane) = &claim.lane {
             lines.push(format!("  lane：{lane}"));
         }
-        if claim.rendered.actions.is_empty() {
+        lines.extend(
+            claim
+                .pauses
+                .iter()
+                .map(|p| format!("  {}", pause::detail(p))),
+        );
+        if claim.rendered.actions.is_empty() && claim.pauses.is_empty() {
             lines.push("  下一步：尚無".to_owned());
         } else {
             for action in &claim.rendered.actions {

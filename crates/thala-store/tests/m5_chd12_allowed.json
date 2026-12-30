@@ -2016,17 +2016,17 @@
       "path": "crates/thala-store/tests/migration.rs",
       "unit": "shipped_migration_list_is_exactly_0001_0002_0003_0004_0005",
       "candidate_path": "crates/thala-store/tests/migration.rs",
-      "candidate_unit": "shipped_migration_list_is_exactly_0001_to_0007",
+      "candidate_unit": "shipped_migration_list_is_exactly_0001_to_0008",
       "kinds": [
         "expectation",
         "rename"
       ],
       "authorization": {
         "source": "ruling",
-        "locator": "authorized_by=dogfood-b1-b0store-e 卡片（主控）；WP-b0store-e（114eceee165b0f4e23d0c2159c663851642476a7）；collection=[[[[\"crates/thala-store/tests/migration.rs\",\"root\",\"\",[]]]],[[[\"crates/thala-store/tests/migration.rs\",\"root\",\"\",[]]]]]"
+        "locator": "authorized_by=編排者裁定（2026-12-30，T21，限新增 0008 必要的期望值）；dogfood-b1-b0store-e 卡片（主控）；WP-b0store-e（114eceee165b0f4e23d0c2159c663851642476a7）；collection=[[[[\"crates/thala-store/tests/migration.rs\",\"root\",\"\",[]]]],[[[\"crates/thala-store/tests/migration.rs\",\"root\",\"\",[]]]]]"
       },
       "before_tokens": "# [ test ] fn shipped_migration_list_is_exactly_0001_0002_0003_0004_0005 ( ) { assert_eq ! ( MIGRATIONS . len ( ) , 5 ) ; assert_eq ! ( MIGRATIONS [ 0 ] . 0 , 1 ) ; assert_eq ! ( MIGRATIONS [ 0 ] . 1 , INIT_SQL ) ; assert_eq ! ( MIGRATIONS [ 1 ] . 0 , 2 ) ; assert_eq ! ( MIGRATIONS [ 1 ] . 1 , M2_SQL ) ; assert_eq ! ( MIGRATIONS [ 2 ] . 0 , 3 ) ; assert_eq ! ( MIGRATIONS [ 2 ] . 1 , M3_SQL ) ; assert_eq ! ( MIGRATIONS [ 3 ] . 0 , 4 ) ; assert_eq ! ( MIGRATIONS [ 3 ] . 1 , M4_SQL ) ; assert_eq ! ( MIGRATIONS [ 4 ] . 0 , 5 ) ; assert_eq ! ( MIGRATIONS [ 4 ] . 1 , M5_SQL ) ; }",
-      "after_tokens": "# [ test ] fn shipped_migration_list_is_exactly_0001_to_0007 ( ) { assert_eq ! ( MIGRATIONS . len ( ) , 7 ) ; assert_eq ! ( MIGRATIONS [ 0 ] . 0 , 1 ) ; assert_eq ! ( MIGRATIONS [ 0 ] . 1 , INIT_SQL ) ; assert_eq ! ( MIGRATIONS [ 1 ] . 0 , 2 ) ; assert_eq ! ( MIGRATIONS [ 1 ] . 1 , M2_SQL ) ; assert_eq ! ( MIGRATIONS [ 2 ] . 0 , 3 ) ; assert_eq ! ( MIGRATIONS [ 2 ] . 1 , M3_SQL ) ; assert_eq ! ( MIGRATIONS [ 3 ] . 0 , 4 ) ; assert_eq ! ( MIGRATIONS [ 3 ] . 1 , M4_SQL ) ; assert_eq ! ( MIGRATIONS [ 4 ] . 0 , 5 ) ; assert_eq ! ( MIGRATIONS [ 4 ] . 1 , M5_SQL ) ; assert_eq ! ( MIGRATIONS [ 5 ] . 0 , 6 ) ; assert_eq ! ( MIGRATIONS [ 5 ] . 1 , M6_SQL ) ; assert_eq ! ( MIGRATIONS [ 6 ] , ( 7 , include_str ! ( \"../migrations/0007_m6.sql\" ) ) ) ; }"
+      "after_tokens": "# [ test ] fn shipped_migration_list_is_exactly_0001_to_0008 ( ) { assert_eq ! ( MIGRATIONS . len ( ) , 8 ) ; assert_eq ! ( MIGRATIONS [ 0 ] . 0 , 1 ) ; assert_eq ! ( MIGRATIONS [ 0 ] . 1 , INIT_SQL ) ; assert_eq ! ( MIGRATIONS [ 1 ] . 0 , 2 ) ; assert_eq ! ( MIGRATIONS [ 1 ] . 1 , M2_SQL ) ; assert_eq ! ( MIGRATIONS [ 2 ] . 0 , 3 ) ; assert_eq ! ( MIGRATIONS [ 2 ] . 1 , M3_SQL ) ; assert_eq ! ( MIGRATIONS [ 3 ] . 0 , 4 ) ; assert_eq ! ( MIGRATIONS [ 3 ] . 1 , M4_SQL ) ; assert_eq ! ( MIGRATIONS [ 4 ] . 0 , 5 ) ; assert_eq ! ( MIGRATIONS [ 4 ] . 1 , M5_SQL ) ; assert_eq ! ( MIGRATIONS [ 5 ] . 0 , 6 ) ; assert_eq ! ( MIGRATIONS [ 5 ] . 1 , M6_SQL ) ; assert_eq ! ( MIGRATIONS [ 6 ] , ( 7 , include_str ! ( \"../migrations/0007_m6.sql\" ) ) ) ; assert_eq ! ( MIGRATIONS [ 7 ] , ( 8 , include_str ! ( \"../migrations/0008_pauses.sql\" ) ) ) ; }"
     },
     {
       "path": "crates/thala-store/tests/migration.rs",
@@ -2038,10 +2038,10 @@
       ],
       "authorization": {
         "source": "ruling",
-        "locator": "authorized_by=dogfood-b1-planpath80-a 卡片（主控）；WP-b0store-e（114eceee165b0f4e23d0c2159c663851642476a7）；collection=[[[[\"crates/thala-store/tests/migration.rs\",\"root\",\"\",[]]]],[[[\"crates/thala-store/tests/migration.rs\",\"root\",\"\",[]]]]]"
+        "locator": "authorized_by=編排者裁定（2026-12-30，T21，限新增 0008 必要的期望值）；dogfood-b1-planpath80-a 卡片（主控）；WP-b0store-e（114eceee165b0f4e23d0c2159c663851642476a7）；collection=[[[[\"crates/thala-store/tests/migration.rs\",\"root\",\"\",[]]]],[[[\"crates/thala-store/tests/migration.rs\",\"root\",\"\",[]]]]]"
       },
       "before_tokens": "# [ test ] fn table_names_equal_schema_tables_constant ( ) { let conn = open_in_memory ( ) . expect ( \"open_in_memory\" ) ; assert_eq ! ( names_of ( & conn , \"table\" ) , set_of ( TABLES ) ) ; assert_eq ! ( TABLES . len ( ) , 54 , \"M1～M3 的 34 張表加上 0005 的 20 張表\" ) ; }",
-      "after_tokens": "# [ test ] fn table_names_equal_schema_tables_constant ( ) { let conn = open_in_memory ( ) . expect ( \"open_in_memory\" ) ; assert_eq ! ( names_of ( & conn , \"table\" ) , set_of ( TABLES ) ) ; assert_eq ! ( TABLES . len ( ) , 95 , \"M1～M3 的 34 張表、0005 的 20 張表、0006 的 38 張表及 0007 的 3 張表\" ) ; }"
+      "after_tokens": "# [ test ] fn table_names_equal_schema_tables_constant ( ) { let conn = open_in_memory ( ) . expect ( \"open_in_memory\" ) ; assert_eq ! ( names_of ( & conn , \"table\" ) , set_of ( TABLES ) ) ; assert_eq ! ( TABLES . len ( ) , 96 , \"M1～M3 的 34 張表、0005 的 20 張表、0006 的 38 張表、0007 的 3 張表及 0008 的 1 張表\" ) ; }"
     },
     {
       "path": "crates/thala-store/tests/migration.rs",

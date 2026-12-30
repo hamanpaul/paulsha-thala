@@ -68,8 +68,8 @@ fn version_six_upgrades_with_empty_diagnostics() {
         .unwrap();
     assert_eq!(count, 0);
     assert_eq!(
-        conn.pragma_query_value::<i64, _>(None, "user_version", |r| r.get(0))
+        conn.pragma_query_value::<u32, _>(None, "user_version", |r| r.get(0))
             .unwrap(),
-        7
+        thala_store::migrate::MIGRATIONS.last().unwrap().0
     );
 }

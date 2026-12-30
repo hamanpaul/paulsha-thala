@@ -6,7 +6,7 @@ fn fresh_install_has_m6_schema_and_attested_witness_baselines() {
     let version: u32 = conn
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
     assert_eq!(version, MIGRATIONS.last().unwrap().0);
     let compat: (i64, i64, i64) = conn
         .query_row(
@@ -16,7 +16,7 @@ fn fresh_install_has_m6_schema_and_attested_witness_baselines() {
         )
         .unwrap();
     assert_eq!(compat, (7, 7, 7));
-    for table in ["scheduling_policy_versions", "scheduling_events"] {
+    for table in ["scheduling_policy_versions", "scheduling_events", "pauses"] {
         let exists: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",

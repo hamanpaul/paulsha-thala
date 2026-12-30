@@ -63,7 +63,7 @@ fn own_handle(handle: HANDLE) -> io::Result<OwnedHandle> {
     Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
 }
 
-fn current_user_security_descriptor() -> io::Result<LocalAllocation> {
+pub(crate) fn current_user_sid() -> io::Result<String> {
     let mut token_handle = null_mut();
     // SAFETY: the current process pseudo-handle is valid and token_handle is writable.
     let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token_handle) };
@@ -127,6 +127,12 @@ fn current_user_security_descriptor() -> io::Result<LocalAllocation> {
     // SAFETY: the slice covers the SID string excluding its terminating NUL.
     let sid_text =
         unsafe { String::from_utf16_lossy(std::slice::from_raw_parts(sid_string, sid_length)) };
+    drop(sid_allocation);
+    Ok(sid_text)
+}
+
+fn current_user_security_descriptor() -> io::Result<LocalAllocation> {
+    let sid_text = current_user_sid()?;
     let sddl = wide(&format!("D:P(A;;GA;;;{sid_text})"));
     let mut descriptor = null_mut();
     // SAFETY: sddl is NUL-terminated and descriptor points to writable storage.
@@ -141,7 +147,6 @@ fn current_user_security_descriptor() -> io::Result<LocalAllocation> {
     if converted == 0 {
         return Err(io::Error::last_os_error());
     }
-    drop(sid_allocation);
     Ok(LocalAllocation(descriptor))
 }
 

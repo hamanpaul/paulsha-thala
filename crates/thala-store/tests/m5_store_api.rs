@@ -3927,6 +3927,36 @@ fn cascade_rollback_state(conn: &Connection, claims: &[ClaimId]) -> Vec<String> 
 }
 
 #[test]
+fn parent_done_ends_both_queued_and_applied_child_pauses() {
+    use thala_domain::projection::PauseKey;
+    use thala_store::write::pauses;
+    let family = family("pause-family", &["research", "other"]);
+    let conn = family.conn();
+    let done = Closure::Done(integrate(&family, &["research", "other"]));
+    let pause_child = |name| {
+        pauses::pause(
+            conn,
+            &PauseKey::Claim(family.child(name)),
+            "cli",
+            "確認結果",
+        )
+        .unwrap()
+    };
+    pause_child("research");
+    pauses::apply_queued(conn).unwrap();
+    pause_child("other");
+    assert!(pauses::is_paused(conn, &family.child("research")).unwrap());
+    write::close_claim(conn, &family.parent.facts.claim.id, &done, 5_000, 60).unwrap();
+    for name in ["research", "other"] {
+        assert_eq!(
+            closure_columns(conn, &family.child(name)).0.as_deref(),
+            Some("done")
+        );
+    }
+    assert!(pauses::active(conn, None).unwrap().is_empty());
+}
+
+#[test]
 fn m5_wp16_parent_done_closes_integrated_children_same_transaction() {
     // F-CHD26：父 done 的同一結案交易，已整合的子 claim 以父的 ship／merge 紀錄 Done。
     let family = family("cc26", &["research", "other"]);

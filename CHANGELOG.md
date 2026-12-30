@@ -8,6 +8,9 @@
 
 ### Added
 
+- 新增 `pause` 與 `resume`，可指定單張 claim 或整個 repo。`pause --wait` 逾時保留請求。`status`、`next-step`、`repo list` 與 monitor 可查排隊、等待和已暫停狀態。
+- schema 8 保存單張 claim 與整個 repo 的暫停和恢復請求。Core 每輪收取結果後按序套用，下一輪起生效。暫停讓出合併位置並釋放未啟動的預留，執行中的步驟照常完成。舊版無法開啟升級後的資料庫。
+
 - Linux 同 UID 直接部署的 `upgrade-runtime` 會提示新版新增但尚未設定的欄位，以及仍沿用舊預設的變更。保留自訂值與 repo 登記，不改寫 `daemon.json`。
 
 ### Changed
@@ -17,6 +20,7 @@
 
 ### Fixed
 
+- `sync-target` 回報物件庫權限異常總數，最多列出前 20 項，避免大型 repo 的錯誤訊息過長。
 - 修正已完成的 claim 在合併後少算整合 gate 的問題。`next-step` 與 monitor 的驗收進度依結案紀錄顯示，既有紀錄也適用。
 - `sync-target` 會在抓取前列出物件庫權限異常的路徑與建議權限，避免先快轉才因既有權限問題暫停 repo。保留同步後的檢查。
 - 修正 Windows 備份 SQLite 資料庫時以唯讀檔案同步而遭拒絕存取的問題。還原既有資料庫仍需能驗證維護鎖身分的平台。

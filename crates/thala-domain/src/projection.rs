@@ -21,6 +21,56 @@ use crate::workflow::{ComparisonSchedule, KindParams, Workflow, WorkflowIdentity
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PauseKey {
+    Claim(ClaimId),
+    Repo(RepoId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PauseStateKind {
+    Queued,
+    Waiting,
+    Paused,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PauseRequestKind {
+    Pause,
+    Resume,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PausePendingRecord {
+    pub jobs: Vec<JobRef>,
+    pub git_operations: Vec<crate::ids::OperationId>,
+}
+
+impl PausePendingRecord {
+    pub fn is_empty(&self) -> bool {
+        self.jobs.is_empty() && self.git_operations.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PauseRecord {
+    pub scope: PauseKey,
+    pub action: PauseRequestKind,
+    pub state: PauseStateKind,
+    pub opened_seq: Seq,
+    pub opened_unix: u64,
+    pub opened_by: String,
+    pub reason: Option<String>,
+    pub applied_seq: Option<Seq>,
+    pub applied_unix: Option<u64>,
+    pub pending: PausePendingRecord,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NextStepView {
@@ -517,11 +567,17 @@ pub enum MonitorQuery {
     Status {
         claim: Option<ClaimId>,
     },
+    StatusWithPauses {
+        claim: Option<ClaimId>,
+    },
     Inspect {
         claim: ClaimId,
         target: InspectTarget,
     },
     NextStep {
+        claim: ClaimId,
+    },
+    NextStepWithPauses {
         claim: ClaimId,
     },
     DecisionQueue,
@@ -660,6 +716,8 @@ pub struct PerformanceSummaryView {
 #[serde(deny_unknown_fields)]
 pub struct ClaimStatusView {
     pub claim: ClaimId,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pauses: Vec<PauseRecord>,
     pub closed: bool,
     pub rendered: NextStepView,
     pub facts_seq: Seq,
@@ -846,6 +904,8 @@ pub struct RuntimeStatusView {
 #[serde(deny_unknown_fields)]
 pub struct StatusView {
     pub claims: Vec<ClaimStatusView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repo_pauses: Vec<PauseRecord>,
     pub runtime: RuntimeStatusView,
     pub degraded: bool,
 }
@@ -1040,6 +1100,13 @@ pub enum MonitorReply {
     Status(StatusView),
     Inspect(InspectView),
     NextStep(DerivedViewRecord),
+    PausedNextStep {
+        claim: ClaimId,
+        repo: RepoId,
+        view: Option<DerivedViewRecord>,
+        view_stale: bool,
+        pauses: Vec<PauseRecord>,
+    },
     DecisionQueue(Vec<(ClaimId, Question)>),
     WorkflowProgress(WorkflowProgress),
     Events {

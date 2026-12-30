@@ -61,6 +61,8 @@ use crate::connection::StoreError;
 use crate::facts::gate_scope;
 use crate::merge_queue;
 
+pub mod pauses;
+
 mod m5;
 use crate::seq::next_seq;
 pub use m5::*;
@@ -6668,6 +6670,10 @@ pub fn clear_launch_pending(
         if is_current == 0 || !crate::facts::load_claim_row_is_open(tx, &claim)? {
             release_unlaunched_uid_lease_tx(tx, job)?;
             release_unlaunched_api_reservation_tx(tx, job, &claim)?;
+        } else if pauses::is_paused(tx, &claim)? {
+            // 套用暫停時此 job 正在啟動，尚不能釋放。現在才確認程序從未啟動，
+            // 必須同時撤銷 Ready，否則下一輪 daemon 仍可重新取得啟動資格。
+            return supersede_ready_job_tx(tx, job, current_unix_seconds());
         }
         insert_notification_tx(
             tx,
@@ -9178,6 +9184,7 @@ fn close_claim_tx(
             "claim 不存在或已結案：{claim}"
         )));
     }
+    pauses::close_claim(tx, claim, seq)?;
     let (repo, branch) = tx.query_row(
         "SELECT repo, target_branch FROM claims WHERE claim_id = ?1",
         [claim.as_ref()],

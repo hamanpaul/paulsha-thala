@@ -149,7 +149,7 @@ fn direct_stdin_matches_container_rules() {
 fn deployment_help_and_rejections() {
     let f = direct_ctl::Fixture::new();
     let direct = f.run(&["--help"]);
-    assert_eq!(String::from_utf8(direct.stdout).unwrap(), "OK thala-ctl <子命令>\n子命令：build preflight up down restart reload init-reset exec health logs sync-creds sync-skills seed-repo sync-target repo volume-key disk-guard doctor restore-backup upgrade-runtime rollback-runtime\n");
+    assert_eq!(String::from_utf8(direct.stdout).unwrap(), "OK thala-ctl <子命令>\n子命令：build preflight up down restart reload init-reset exec health logs sync-creds sync-skills seed-repo sync-target repo volume-key disk-guard doctor restore-backup upgrade-runtime rollback-runtime pause resume\n");
     let expected = "OK thala-ctl <子命令>\n子命令：build preflight up down restart reload init-reset exec exec-root health logs sync-creds sync-skills seed-repo volume-key disk-guard doctor replace restore-backup advance-target upgrade-image rollback-image\n";
     for deployment in [None, Some("container")] {
         let mut c = f.command(&["--help"]);

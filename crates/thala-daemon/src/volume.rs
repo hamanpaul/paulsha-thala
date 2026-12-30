@@ -5,7 +5,9 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use thala_domain::projection::VolumeKind;
-use thala_domain::release::{VolumeSetKey, VolumeSetRecord, VolumeSetStateKind, VolumeSetVerdict};
+use thala_domain::release::{
+    SchemaRangeRecord, VolumeSetKey, VolumeSetRecord, VolumeSetStateKind, VolumeSetVerdict,
+};
 
 const VOLUME_ROOTS: [(VolumeKind, &str); 4] = [
     (VolumeKind::State, "/state"),
@@ -319,6 +321,20 @@ pub(crate) fn adopt_volume_at(
     write_record_atomic(&target_root.join("volume-set.json"), &marker, owner, mode)
 }
 
+pub(crate) fn adopt_schema_range() -> SchemaRangeRecord {
+    let latest = thala_store::migrate::MIGRATIONS
+        .last()
+        .expect("migration 必須存在")
+        .0;
+    SchemaRangeRecord {
+        readable_min: 6,
+        readable_max: latest,
+        writable_min: 6,
+        writable_max: latest,
+        migrates_to: None,
+    }
+}
+
 fn verify_discard_authority(
     root: &Path,
     current: &rusqlite::Connection,
@@ -345,16 +361,14 @@ fn verify_discard_authority(
             "foreign volume state.db is not a regular file",
         ));
     }
-    let foreign = thala_store::connection::open_checked(
-        &database,
-        &crate::cli::current_schema_range(),
-        false,
-    )
-    .map_err(store_io)?;
+    let range = adopt_schema_range();
+    let foreign =
+        thala_store::connection::open_checked(&database, &range, false).map_err(store_io)?;
     let version: u32 = foreign
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(store_io)?;
-    if !matches!(version, 6 | 7) {
+    // 可向前相容讀取的未知版本也不能據以丟棄 volume。
+    if !(range.readable_min..=range.readable_max).contains(&version) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "foreign volume database schema is not recognized",
@@ -1605,6 +1619,45 @@ mod tests {
         mark_local_complete(directory.path(), &VolumeSetKey(key.to_owned()), None).unwrap();
         let record = read_record(&record_path).unwrap().unwrap();
         assert_eq!(record.state, VolumeSetStateKind::Complete);
+    }
+
+    #[test]
+    fn volume_adopt_only_trusts_shipped_schemas_from_six_even_when_newer_is_readable() {
+        use thala_store::migrate::{migrate_with, MIGRATIONS};
+        let latest = MIGRATIONS.last().unwrap().0;
+        let current = authority();
+        let key = VolumeSetKey("00112233445566778899aabbccddeeff".into());
+        for version in 5..=latest + 1 {
+            let root = tempfile::tempdir().unwrap();
+            write_marker(
+                root.path(),
+                VolumeKind::Claim,
+                "ffffffffffffffffffffffffffffffff",
+            );
+            let mut db = rusqlite::Connection::open(root.path().join("state.db")).unwrap();
+            let end = MIGRATIONS.partition_point(|(n, _)| *n <= version);
+            migrate_with(&mut db, &MIGRATIONS[..end], None).unwrap();
+            db.execute(
+                "INSERT INTO volume_identity VALUES (1, 'ffffffffffffffffffffffffffffffff', 10)",
+                [],
+            )
+            .unwrap();
+            if version > latest {
+                db.execute(
+                    "INSERT INTO schema_compat(version,min_reader,min_writer) VALUES (?1,6,6)",
+                    [version],
+                )
+                .unwrap();
+                db.pragma_update(None, "user_version", version).unwrap();
+            }
+            drop(db);
+            let result = super::verify_discard_authority(root.path(), &current, &key);
+            assert_eq!(
+                result.is_ok(),
+                (6..=latest).contains(&version),
+                "schema {version}: {result:?}"
+            );
+        }
     }
 
     #[test]

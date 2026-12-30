@@ -44,6 +44,14 @@ fn blockers(db: &rusqlite::Connection, id: &str) -> Result<Vec<String>, CliError
         .map_err(|_| CliError::Store)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| CliError::Store)?;
+    let repo = thala_domain::projection::PauseKey::Repo(id.into());
+    if thala_store::write::pauses::active(db, Some(&repo))
+        .map_err(|_| CliError::Store)?
+        .iter()
+        .any(|p| p.scope == repo)
+    {
+        reasons.push("repo 有暫停紀錄，請先恢復並等候 Core 套用".into());
+    }
     for op in pending_git_operation_ids(db, Some(id))? {
         reasons.push(format!("未完成 git 操作 {op}"));
     }

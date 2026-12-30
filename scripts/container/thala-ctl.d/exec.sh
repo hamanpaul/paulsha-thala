@@ -1,6 +1,7 @@
 thala_ctl_exec() {
   if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
     printf 'OK exec <thala 參數>：可執行 status --runtime、admin claims 與 submit --smoke --claim-id\n'
+    printf '  暫停與恢復也可直接用 thala-ctl pause 和 thala-ctl resume，各加 --help 查看用法。\n'
     return 0
   fi
   if (($# == 0)); then

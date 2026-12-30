@@ -161,17 +161,35 @@ fn checkout(repo: &RepoRegistrationRecord) -> Result<GitCli, CliError> {
 }
 
 fn list(config: &DaemonConfig, path: &Path) -> Result<String, CliError> {
+    use thala_domain::projection::PauseKey;
+    use thala_store::write::pauses;
     let db = database(config)?;
     let running = applied(config);
     let current = RepoConfigRecord::new(path, config).map_err(io_at("讀取設定"))?;
-    let allowed = thala_store::facts::launch_permitted(&db, crate::cli::unix_now())
+    let tx = db.unchecked_transaction().map_err(|_| CliError::Store)?;
+    let allowed = thala_store::facts::launch_permitted(&tx, crate::cli::unix_now())
         .map_err(|_| CliError::Store)?;
+    let registrations = config
+        .registrations()
+        .map(|repo| {
+            let scope = PauseKey::Repo(repo.repo_id.as_str().into());
+            let records = pauses::active(&tx, Some(&scope)).map_err(|_| CliError::Store)?;
+            Ok((repo, records))
+        })
+        .collect::<Result<Vec<_>, CliError>>()?;
+    drop(tx);
     drop(db);
     let mut rows = vec![];
-    for repo in config.registrations() {
+    for (repo, records) in registrations {
         let id = &repo.repo_id;
         let dir = Path::new(&repo.repo_dir);
+        let paused = records
+            .iter()
+            .find(|p| matches!(p.scope, PauseKey::Repo(_)) && p.applied_seq.is_some());
         let state = (|| -> Result<(), String> {
+            if let Some(record) = paused {
+                return Err(crate::cli::pause::state(record).into());
+            }
             let records = running
                 .as_ref()
                 .map_err(|error| error.message().to_owned())?;
@@ -203,9 +221,22 @@ fn list(config: &DaemonConfig, path: &Path) -> Result<String, CliError> {
             Ok(()) => ("是", "已載入"),
             Err(reason) => ("否", reason.as_str()),
         };
-        rows.push(format!(
-            "repo={id} target_branch={branch} 可派工={yes} 狀態={state}"
-        ));
+        let mut line = format!("repo={id} target_branch={branch} 可派工={yes} 狀態={state}");
+        let count = records
+            .iter()
+            .filter(|p| matches!(p.scope, PauseKey::Claim(_)) && p.applied_seq.is_some())
+            .count();
+        if count > 0 {
+            line.push_str(&format!(" 單獨暫停的 claim={count}"));
+        }
+        for p in &records {
+            let detail = match p.scope {
+                PauseKey::Repo(_) => crate::cli::pause::metadata(p),
+                PauseKey::Claim(_) => crate::cli::pause::detail(p),
+            };
+            line.push_str(&format!("  {detail}"));
+        }
+        rows.push(line);
     }
     // 其餘 repo 已可派工，不代表 daemon 與 Core 都已放下舊登記。
     if let Ok(records) = running {

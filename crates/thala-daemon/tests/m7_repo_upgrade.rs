@@ -3,6 +3,8 @@
 mod common;
 #[path = "m7_repo_upgrade/online.rs"]
 mod online;
+#[path = "m7_repo_upgrade/pauses.rs"]
+mod pauses;
 #[path = "m7_repo_upgrade/sync.rs"]
 mod sync;
 

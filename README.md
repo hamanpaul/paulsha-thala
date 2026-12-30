@@ -105,13 +105,15 @@ Linux 同 UID 直接部署換版前，先更新主機端的 `thala-ctl` 及同�
 
 ### 直接部署多個 repo
 
-Linux 同 UID 直接部署可在服務執行中用 `thala-ctl repo add --repo team/beta --target-branch main <來源>` 加入第二個 repo，再用 `thala-ctl repo list` 查看載入狀態與可否派工。首次新增會保存原設定並自動轉成清單，保留原 checkout 與執行中的 job。沒有未結案 claim、未完成 git 操作或存留 worktree 時，可用 `thala-ctl repo remove --repo team/beta` 取消登記，保留 checkout 和歷史。需保留退回舊版的能力時，請先依[操作手冊](docs/m7-multi-repo-upgrade.md)備份整組部署。相容性詳見[多 repo 設計](docs/plans/m7-multi-repo-plan.md)。
+Linux 同 UID 直接部署可在服務執行中用 `thala-ctl repo add --repo team/beta --target-branch main <來源>` 加入第二個 repo，再用 `thala-ctl repo list` 查看載入狀態與可否派工。首次新增會保存原設定並自動轉成清單，保留原 checkout 與執行中的 job。沒有暫停或待套用的請求、未結案 claim、未完成 git 操作或存留 worktree 時，可用 `thala-ctl repo remove --repo team/beta` 取消登記，保留 checkout 和歷史。需保留退回舊版的能力時，請先依[操作手冊](docs/m7-multi-repo-upgrade.md)備份整組部署。相容性詳見[多 repo 設計](docs/plans/m7-multi-repo-plan.md)。
+
+用 `thala-ctl pause --repo team/beta --reason "核對設定" --wait` 等目前步驟做完，或改用 `--claim ID` 只暫停一張。用 `thala-ctl resume --repo team/beta` 排入恢復請求。Core 每輪收取結果後按序套用，下一輪起生效。詳見[暫停與恢復](docs/m7-multi-repo-upgrade.md#pause)。升級到 schema 8 前請備份，0.0.4 無法開啟新版資料庫。
 
 每個 repo 從自己的目標分支讀取 `.thala/gates/`，各自依序合併。使用 `thala status`、`thala decision-queue` 或 `thala doctor` 查看每張 claim 的 repo 和個別診斷。離線備援仍可用 `thala admin check-config` 與 `thala-ctl seed-repo <url|bundle> --repo <repo_id>`。容器維持原有單 repo 設定。
 
 Linux 同 UID 受管直接部署若無法連線到 monitor，`thala status` 和 `thala doctor` 仍會讀取唯讀快照，並在標準錯誤輸出提示離線讀取。CLI 沿用 `repo list` 的程序檢查，核對 daemon 的 PID、啟動時間與檔案鎖。自動檢查服務狀態請用 `thala doctor --strict`，離線時會以 3 退出。未受管的 Local 若從未收到 daemon 回報，仍可單獨用 CLI 查閱資料庫。
 
-Linux 同 UID 直接部署用 `thala-ctl sync-target --repo alpha [來源]` 快轉上游同名分支，省略來源時使用既有的 `origin`。同步只暫停指定 repo 的派工和合併。抓取前會檢查物件庫，若權限不符就列出路徑與建議權限，不推進分支。同步後再次驗證物件與權限，通過即恢復。來源、重試及未結案 claim 的影響見[日常同步上游](docs/m7-multi-repo-upgrade.md#sync-target)。
+Linux 同 UID 直接部署用 `thala-ctl sync-target --repo alpha [來源]` 快轉上游同名分支，省略來源時使用既有的 `origin`。同步只暫停指定 repo 的派工和合併。抓取前會檢查物件庫，若權限不符就列出異常總數與前 20 項的路徑及建議權限，不推進分支。同步後再次驗證物件與權限，通過即恢復。來源、重試及未結案 claim 的影響見[日常同步上游](docs/m7-multi-repo-upgrade.md#sync-target)。
 
 在 Linux 同 UID 直接部署中，可為每個 repo 準備[送件授權範本](docs/m7-repo-template.md)。用 `thala-ctl exec submit --from-template --file request.json --dry-run` 核對目標分支、授權、gate 和 budget。一般完整送件仍用 `submit --file`。
 
@@ -134,9 +136,9 @@ M4 以單一 Docker 容器部署（`tini` → `thala-init` → `thala-daemon` �
 | `2` | `FAILED` | 用法或參數錯誤、缺少必要環境變數；`replace` 遇 installer 退出 2 時回報「installer 用法或 build flavor 不符」 |
 | `3` | `REFUSED` | 安全檢查或前置條件拒絕（如磁碟低於門檻、工作樹不乾淨、`build` 發現 image source 或 installer flavor／source 不符、Drain 未關閉之 degraded health、release 不相容、備份還原未帶 `--accept-loss`） |
 | `4` | `FAILED` | Docker 或容器內命令執行失敗（含升級後 `doctor --strict` 發現 error） |
-| `5` | `FAILED` | 等待逾時（如 `drain --wait` 逾時、等待容器 healthy 逾時） |
+| `5` | `FAILED` | 等待逾時（如 `pause --wait` 逾時仍保留請求、`drain --wait` 逾時、等待容器 healthy 逾時） |
 
-唯讀監看可從 host 執行 `thala-ctl exec decision-queue` 與 `thala-ctl exec next-step --claim <CLAIM>`。兩者預設輸出 JSON，分別等同 monitor 的 DecisionQueue 與 NextStep view；不存在的 claim 回傳錯誤及非零退出碼。decision queue 是 `[claim, question]` 配對陣列；next-step 包含 `claim`、`facts_seq`、`rendered`（`actions`、`action_attempts`，有資料時含 `selection_traces`）、`questions`、`progress`、`closed`、`derived_unix`。這些命令也可直接以 `thala decision-queue` 和 `thala next-step --claim <CLAIM>` 執行。
+唯讀監看可從 host 執行 `thala-ctl exec decision-queue` 與 `thala-ctl exec next-step --claim <CLAIM>`。兩者預設輸出 JSON，分別使用 monitor 的 `decision_queue` 和 `next_step_with_pauses`。不存在的 claim 回傳錯誤及非零退出碼。decision queue 是 `[claim, question]` 配對陣列；next-step 包含 `claim`、`facts_seq`、`rendered`（`actions`、`action_attempts`，有資料時含 `selection_traces`）、`questions`、`progress`、`closed`、`derived_unix`。有暫停或恢復請求時另列 `repo`、`pauses` 和 `view_stale`，首次推導前只列 claim 與這三個欄位。這些命令也可直接以 `thala decision-queue` 和 `thala next-step --claim <CLAIM>` 執行。
 
 `satisfy_until_done` 的 claim 以 `done` 結案後，`next-step` 的 `progress.criteria` 會保留結案時全部通過的結果，即使目標分支繼續前進也一樣。取消或退回時保留原本的驗收進度。
 
@@ -149,7 +151,9 @@ M4 以單一 Docker 容器部署（`tini` → `thala-init` → `thala-daemon` �
 | `restart` | `thala-ctl restart [--crash]`：執行 `down`（`--crash` 傳給 `down`）後再以 `--resume-fresh` 啟動。 |
 | `reload` | `thala-ctl reload`：先於容器內執行 `thala admin check-config`，通過後對容器送 `SIGHUP` 重載設定（不中斷執行中 job）。 |
 | `init-reset` | `thala-ctl init-reset`：直接對容器送 `SIGHUP` 重置 `thala-init` 的 `restarts_exhausted` 狀態。 |
-| `exec` | `thala-ctl exec <thala 參數...>`：以 `thala-core` UID 在容器內執行 `thala` CLI（另支援 `status --runtime`、`admin claims`、`submit --smoke --claim-id <ID>`）。 |
+| `pause` | `thala-ctl pause (--claim ID ｜ --repo ID) --reason TEXT [--wait [--timeout SECS]]` 排入暫停，指定 `--wait` 會等到已暫停。 |
+| `resume` | `thala-ctl resume (--claim ID ｜ --repo ID) [--expect-seq N]` 排入指定範圍的恢復請求。 |
+| `exec` | `thala-ctl exec <thala 參數...>`：以 `thala-core` UID 在容器內執行 `thala` CLI（另支援 `status --runtime`、`admin claims`、`submit --smoke --claim-id <ID>`）。容器的 `exec --help` 另列出 `thala-ctl pause` 和 `thala-ctl resume` 捷徑。 |
 | `exec-root` | `thala-ctl exec-root <thala 參數...>`：以 root 執行白名單管理命令，僅放行 `admin init-layout --repair` 與 `volume adopt ...`，其餘 REFUSED（退出碼 3）。 |
 | `health` | `thala-ctl health`：結合 `docker inspect` 與容器內 `thala health`（額外參數如 `--quiet` 轉交給 `thala health`）；容器內退出碼 0 且 inspect 為 healthy 回 `OK`，1 或 inspect unhealthy 回 `FAILED`/4，2 回 `REFUSED`/3。 |
 | `logs` | `thala-ctl logs [--since <DURATION>]`：擷取容器日誌。 |
@@ -180,6 +184,8 @@ M4 以單一 Docker 容器部署（`tini` → `thala-init` → `thala-daemon` �
 | `status` | 讀取 status | `--claim <CLAIM>`、`--runtime`（輸出 runtime instance、Core 身分、gates、release 等執行期狀態；與 `--claim` 互斥） |
 | `inspect` | 讀取 job 的用量與派工選模紀錄 | `--claim <CLAIM>`（必填）、位置參數 `<JOB@ATTEMPT>`（必填） |
 | `decide` | 回答目前開放的問題 | `--claim <CLAIM>`、`--question <INDEX>`、`--answer <PATH>`（AnswerRecord JSON）；三者皆必填 |
+| `pause` | 排入暫停，進行中的步驟照常完成 | `--claim ID` 或 `--repo ID` 擇一，`--reason TEXT` 必填，可加 `--wait [--timeout SECS]` |
+| `resume` | 排入恢復，保留其他範圍的暫停 | `--claim ID` 或 `--repo ID` 擇一，可加 `--expect-seq N` 核對原暫停序號 |
 | `cancel` | 結案並要求 daemon 取消執行中的 job | `<CLAIM>`（必填）、`--reason <TEXT>`（必填） |
 | `doctor` | 檢查持久狀態與本機資源 | `--confirm-absent <JOB@ATTEMPT>`（只重查程序樹，不寫入資料）、`--reason <TEXT>`、`--strict`（任一項目為 error 時以退出碼 3 拒絕；不可搭配 `--confirm-absent`） |
 | `refresh` | 立即更新 agent 或 skill 清單 | `--agents`（更新 agent 觀測）、`--skills`（更新 skill 清單）、`--forge`（建立 GitHub forge 手動刷新請求） |

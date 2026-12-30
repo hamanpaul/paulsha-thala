@@ -633,6 +633,8 @@ fn run_tick_with_timing<'a>(
         &process_tree,
         now,
     )?;
+    // 收取後依序套用本輪請求，下一輪推導起生效。清理失敗也不會延誤套用。
+    thala_store::write::pauses::apply_queued(connection).map_err(store_error)?;
     // owner R62：candidate ref 到期回收是 Core 每個 tick 的獨立清理步驟，不屬 worktree 清理；
     // 它逐 ref 記錄錯誤、不回傳 Err，所以與下方 `cleanup::run` 互不阻擋。
     cleanup::recycle_for_repos(connection, &mut checkouts, now);
@@ -931,6 +933,15 @@ fn process_claim(
             }
         };
     }
+    if thala_store::write::pauses::is_paused(connection, claim).map_err(store_error)? {
+        // 只保存已採用的成果。不得以完整推導重新入列、派工或套用回答。
+        let path =
+            Path::new(&config.paths.state_dir).join("core-git-operation-reconciliation.json");
+        for intent in thala_domain::next_step::collected_candidate_refs(&facts, git) {
+            run_git_operation_with_state(connection, git, &facts, &intent, Some(&path))?;
+        }
+        return Ok(());
+    }
     admit_merged_queue(connection, &facts, git)?;
     let mut derivation = derive_core_step_for_tick(connection, &facts, git, config, now)?;
     let mut step = match derivation {
@@ -1228,9 +1239,22 @@ fn process_claim(
             _ => {}
         }
     }
-    for (request_id, _) in
+    for (request_id, request) in
         thala_store::facts::load_pending_answer_requests(connection, claim).map_err(store_error)?
     {
+        // 恢復後先重新排隊。等輪到這張 claim，再由原判定核對核准與 ship candidate。
+        use thala_domain::next_step::{Question, WaitingCondition};
+        if matches!(request.question, Question::FinalApproval(ref id)
+            if facts.ship_candidates.iter().any(|s| s.id == *id))
+            && effective_step.actions().iter().any(|action| {
+                matches!(
+                    action,
+                    NextAction::Waiting(WaitingCondition::MergeQueueTurn { .. })
+                )
+            })
+        {
+            continue;
+        }
         if thala_store::write::apply_answer_request_for_tick(
             connection,
             &request_id,
@@ -5202,6 +5226,58 @@ mod tests {
         config.repo_id = facts.claim.repo.to_string();
         config.api_profiles.clear();
         config
+    }
+
+    #[test]
+    fn queued_pause_follows_recovery_of_a_merge_before_and_after_branch_update() {
+        use thala_domain::git_operation::{GitOperationResult, OutcomeUnknown};
+        use thala_domain::projection::{PauseKey, PauseStateKind};
+        use thala_store::write::{pauses, record_merge_intent};
+        for update in [false, true] {
+            let (mut fixture, db, facts, op) = m4_pending_merge();
+            let config = m4_fixture_config(&fixture, &facts);
+            let scope = PauseKey::Repo(facts.claim.repo.clone());
+            let before = fixture.cli.resolve_ref("refs/heads/main").unwrap();
+            let result = fixture.cli.execute_merge_with_intent(&op, None, |intent| {
+                record_merge_intent(&db, intent).unwrap();
+                let request = pauses::pause(&db, &scope, "cli", "等待合併").unwrap();
+                assert_eq!(request.active[0].state, PauseStateKind::Queued);
+                assert_eq!(
+                    request.active[0].pending.git_operations,
+                    std::slice::from_ref(&op.id)
+                );
+                if update {
+                    Ok(())
+                } else {
+                    Err(OutcomeUnknown)
+                }
+            });
+            assert_eq!(result.is_ok(), update);
+            assert_eq!(
+                fixture.cli.resolve_ref("refs/heads/main").unwrap() != before,
+                update
+            );
+            // 即使分支已更新也不寫收據，讓下一輪依原路徑對帳。
+            run_tick(
+                &db,
+                &config,
+                "restart",
+                JobIsolation::UidSeparated,
+                &mut fixture.cli,
+                &mut TargetTipWatch::default(),
+            )
+            .unwrap();
+            let requests = pauses::active(&db, None).unwrap();
+            assert_eq!(requests[0].state, PauseStateKind::Paused);
+            let fresh = thala_store::facts::load_claim_facts(&db, &facts.claim.id).unwrap();
+            let merged = fresh.git_operations.iter().find(|g| g.id == op.id).unwrap();
+            let Some(GitOperationResult::Succeeded { completed_seq, .. }) = &merged.result else {
+                panic!("{merged:?}");
+            };
+            assert!(*completed_seq < requests[0].applied_seq.unwrap());
+            assert_ne!(fixture.cli.resolve_ref("refs/heads/main").unwrap(), before);
+            assert!(fresh.claim.closure.is_none());
+        }
     }
 
     #[test]

@@ -1,0 +1,4 @@
+- CLI 讀不到設定檔時會說明開檔失敗的原因，JSON 或設定內容有誤時會指出位置或無效的欄位，並保留原有退出碼。
+- CLI 開啟資料庫失敗時會區分維護中、schema 較新及需要 migration，方便判斷應重試或升級。
+- Linux 同 UID 直接部署的 `status` 和 `doctor` 會提示離線讀取，`doctor --strict` 此時回傳 3。
+- Core 遇到相同的 repo、checkout 或 gate 錯誤時只記錄一次，內容變更或恢復後再次出錯才重新記錄。

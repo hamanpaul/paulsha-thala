@@ -57,6 +57,8 @@ fn record(gate: Gate, source: &str, seq: u64) -> GateRecord {
 #[test]
 fn adding_a_second_repo_does_not_grant_it_legacy_gates() {
     let db = open_in_memory().unwrap();
+    // 部署可以先有其他紀錄。測試工具建立的 gate 不得早於第一張 claim。
+    write::advance_sequence_to(&db, Seq(4)).unwrap();
     let seed = write_claim_facts_fixture(&db, &ClaimFactsBuilder::scenario_a()).unwrap();
     let before = load_claim_facts(&db, &seed.claim.id).unwrap();
     let digests = || {

@@ -45,7 +45,11 @@ class DirectRepoDisk(unittest.TestCase):
 
     def test_bootstrap_after_first_seed_can_prepare_missing_second_checkout(self):
         site = self.site
-        site.seed(site.source("prior"), "--repo", "alpha")
+        # 舊單 repo 種入的 checkout 為 0755，轉成清單時要保留內容並收緊權限。
+        site.config.write_text(seed.json.dumps({"repo_id": "alpha", "repo_dir": str(site.alpha)}))
+        site.seed(site.source("prior"))
+        self.assertEqual(site.alpha.stat().st_mode & 0o777, 0o755)
+        site.register(paths=self.paths)
         head = site.head(site.alpha)
         mounted = self.mounts(bootstrap=True)
         self.assertEqual(site.head(site.alpha), head)

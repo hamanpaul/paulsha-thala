@@ -175,3 +175,34 @@ fn doctor_keeps_healthy_checkout_and_labels_the_failed_one() {
     assert!(run(&fixture, &config, &["status", "--text"]).contains("monitor-claim"));
     assert!(run(&fixture, &config, &["decision-queue", "--text"]).contains("monitor-claim"));
 }
+
+#[test]
+fn unsupported_multi_repo_runtime_refuses_submit_before_writing() {
+    use thala_daemon::config::DeploymentKind;
+    let (fixture, mut config) = two_repos();
+    let db = fixture.open_database();
+    let input = common::cli::write_submit(&fixture.runtime, "blocked", true).unwrap();
+    let mut request: Value = serde_json::from_slice(&fs::read(&input).unwrap()).unwrap();
+    request["repo"] = "team/beta".into();
+    fs::write(&input, serde_json::to_vec(&request).unwrap()).unwrap();
+    let submit = ["submit", "--file", input.to_str().unwrap()];
+    for (kind, same_uid) in [
+        (DeploymentKind::Container, true),
+        (DeploymentKind::Local, false),
+    ] {
+        config.deployment = kind;
+        config.same_uid_execution_enabled = same_uid;
+        let output = common::cli::run(&fixture.runtime, &config, &submit).unwrap();
+        assert_eq!(output.status.code(), Some(4), "{kind:?}: {output:?}");
+        let count: i64 = db
+            .query_row(
+                "SELECT count(*) FROM claims WHERE claim_id = 'blocked'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+    config.same_uid_execution_enabled = true;
+    run(&fixture, &config, &submit);
+}

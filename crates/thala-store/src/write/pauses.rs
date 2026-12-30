@@ -94,7 +94,7 @@ pub fn active(db: &Connection, scope: Option<&PauseKey>) -> Result<Vec<PauseReco
 }
 
 pub fn pending(db: &Connection, scope: &PauseKey) -> Result<PausePendingRecord, StoreError> {
-    let jobs = db
+    let mut jobs: Vec<JobRef> = db
         .prepare_cached(
             "SELECT job_id,attempt FROM jobs JOIN claims USING (claim_id)
         WHERE (claim_id=?1 OR repo=?2) AND ((state='launched' AND terminal_collected=0)
@@ -102,6 +102,18 @@ pub fn pending(db: &Connection, scope: &PauseKey) -> Result<PausePendingRecord, 
         )?
         .query_map(ids(scope), job_ref)?
         .collect::<Result<_, _>>()?;
+    // 已採用但還沒保存 ref 的 job 仍在完成目前步驟。只為這些 claim 讀取
+    // plan 與授權，避免正常查詢逐張載入 repo 的歷史。
+    let mut saving = db.prepare_cached(
+        "SELECT DISTINCT c.claim_id FROM candidates c JOIN claims t USING (claim_id)
+         WHERE (c.claim_id=?1 OR t.repo=?2) AND t.closure_kind IS NULL
+           AND c.kind='git' AND c.accepted_job_id IS NOT NULL
+           AND NOT EXISTS(SELECT 1 FROM candidate_refs r WHERE r.candidate_id=c.candidate_id)",
+    )?;
+    for id in saving.query_map(ids(scope), |r| r.get::<_, String>(0))? {
+        let facts = crate::facts::load_claim_facts_in_transaction(db, &id?.into())?;
+        jobs.extend(thala_domain::next_step::jobs_awaiting_candidate_ref(&facts).cloned());
+    }
     let git_operations = db
         .prepare_cached(
             "SELECT operation_id FROM git_operations g

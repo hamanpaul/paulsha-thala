@@ -151,8 +151,26 @@ fn paused_work_survives_restart_collects_once_and_resumes_at_the_next_step() {
     wait_for_claim(&mut daemon, &db, &a, |_| {
         active(&db, Some(&one)).unwrap()[0].state == PauseState::Waiting
     });
-    resume(&db, &all, "cli", None).unwrap();
+    // 固定收取與建立 ref 之間的空檔，不能讓 --wait 提早回覆已暫停。
+    db.execute_batch(
+        "CREATE TRIGGER interrupt_ref BEFORE INSERT ON git_operations
+         WHEN NEW.kind='create_candidate_ref'
+         BEGIN SELECT RAISE(ABORT, 'interrupted ref'); END;",
+    )
+    .unwrap();
     fs::write(&release, []).unwrap();
+    wait_for_claim(&mut daemon, &db, &a, |_| {
+        !facts::load_claim_facts(&db, &a)
+            .unwrap()
+            .candidates
+            .is_empty()
+    });
+    assert_eq!(
+        active(&db, Some(&one)).unwrap()[0].state,
+        PauseState::Waiting
+    );
+    db.execute_batch("DROP TRIGGER interrupt_ref").unwrap();
+    resume(&db, &all, "cli", None).unwrap();
     wait_for_claim(&mut daemon, &db, &b, |v| {
         awaiting_approval(v)
             && !facts::load_claim_facts(&db, &a)

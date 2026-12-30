@@ -413,7 +413,7 @@ fn restore_expired_authorizations(connection: &Connection, now: u64) -> io::Resu
 /// 舊設定沿用同一個 checkout。清單每輪重開一次，讓修復後的 repo 自動恢復。
 /// claim 仍照 SQLite 的全域順序走訪，失聯的 repo 不會改用其他 checkout。
 enum TickGit<'a> {
-    Single(&'a mut GitCli),
+    Single(&'a mut GitCli, bool),
     Repos(BTreeMap<&'a str, (Option<&'a str>, GitCli)>),
 }
 
@@ -429,7 +429,7 @@ impl<'a> TickGit<'a> {
     fn open(config: &'a DaemonConfig, single: Option<&'a mut GitCli>) -> io::Result<Self> {
         if config.repos.is_empty() {
             return single
-                .map(Self::Single)
+                .map(|git| Self::Single(git, crate::gates::supports_sync(config)))
                 .ok_or_else(|| io::Error::other("缺少單 repo 的 Git checkout"));
         }
         let mut repos = BTreeMap::new();
@@ -448,22 +448,32 @@ impl<'a> TickGit<'a> {
         Ok(Self::Repos(repos))
     }
 
-    fn for_claim(&mut self, claim: &thala_domain::claim::Claim) -> Option<&mut GitCli> {
-        match self {
-            Self::Single(git) => Some(git),
+    fn for_claim(
+        &mut self,
+        claim: &thala_domain::claim::Claim,
+    ) -> Option<(&mut GitCli, crate::gates::RepoAccess)> {
+        let (git, enabled) = match self {
+            Self::Single(git, enabled) => (&mut **git, *enabled),
             Self::Repos(repos) => {
-                let (branch, git) = repos.get_mut(claim.repo.as_ref())?;
-                if branch.is_some_and(|expected| expected != claim.target_branch.as_ref()) {
+                let Some((_, git)) = repos.get_mut(claim.repo.as_ref()).filter(|(branch, _)| {
+                    !branch.is_some_and(|expected| expected != claim.target_branch.as_ref())
+                }) else {
+                    eprintln!(
+                        "repo={} claim {} 的目標未登記或 checkout 暫時無法讀取",
+                        claim.repo, claim.id
+                    );
                     return None;
-                }
-                Some(git)
+                };
+                (git, cfg!(target_os = "linux"))
             }
-        }
+        };
+        let access = crate::gates::RepoAccess::try_acquire(&git.repo_dir, enabled)?;
+        Some((git, access))
     }
 
     fn single(&self) -> Option<&GitCli> {
         match self {
-            Self::Single(git) => Some(git),
+            Self::Single(git, _) => Some(git),
             Self::Repos(_) => None,
         }
     }
@@ -504,11 +514,7 @@ fn run_tick_with_timing<'a>(
             );
             continue;
         }
-        let Some(git) = checkouts.for_claim(claim) else {
-            eprintln!(
-                "repo={} claim {} 的目標未登記或 checkout 暫時無法讀取",
-                claim.repo, claim.id
-            );
+        let Some((git, _access)) = checkouts.for_claim(claim) else {
             continue;
         };
         // The tip sync must precede every loader of this claim's facts (bootstrap_gates included),
@@ -587,7 +593,7 @@ fn run_tick_with_timing<'a>(
         if stop_requested(&config.paths.state_dir) {
             return Ok(());
         }
-        let Some(git) = checkouts.for_claim(claim) else {
+        let Some((git, _access)) = checkouts.for_claim(claim) else {
             continue;
         };
         if let Err(error) = crate::harvest::resume_planner_adoptions(connection, git, &claim.id) {
@@ -10266,7 +10272,7 @@ mod cleanup {
                     continue;
                 }
             };
-            let Some(git) = checkouts.for_claim(&facts.claim) else {
+            let Some((git, _access)) = checkouts.for_claim(&facts.claim) else {
                 continue;
             };
             let scoped = if config.repos.is_empty() {
@@ -10425,7 +10431,7 @@ mod cleanup {
                     continue;
                 }
             };
-            let Some(git) = checkouts.for_claim(&facts.claim) else {
+            let Some((git, _access)) = checkouts.for_claim(&facts.claim) else {
                 continue;
             };
             for operation in facts.git_operations.iter().filter(|operation| {
@@ -10585,7 +10591,7 @@ mod cleanup {
         git: &mut GitCli,
         now_unix: u64,
     ) {
-        recycle_for_repos(connection, &mut TickGit::Single(git), now_unix)
+        recycle_for_repos(connection, &mut TickGit::Single(git, false), now_unix)
     }
 
     fn expired_candidate_ref_claims(
@@ -10620,7 +10626,7 @@ mod cleanup {
         // 與 `write::recycle_candidate_ref` 交易內的判定使用同一組輸入：store facts、claims 表的
         // 父 claim 結案狀態與同一個 now。判定較寬會先刪掉 store 拒絕登記的 ref。
         let facts = thala_store::facts::load_claim_facts(connection, claim).map_err(store_error)?;
-        let Some(git) = checkouts.for_claim(&facts.claim) else {
+        let Some((git, _access)) = checkouts.for_claim(&facts.claim) else {
             return Ok(());
         };
         let parent_closed = match facts.claim.parent.as_ref() {

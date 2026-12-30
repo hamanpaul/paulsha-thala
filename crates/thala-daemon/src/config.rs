@@ -315,7 +315,24 @@ impl DaemonConfig {
         repo: &RepoRegistrationRecord,
         allow_missing: bool,
     ) -> io::Result<Self> {
-        let git = Path::new(&repo.repo_dir).join(".git");
+        Self::check_git_dir(&Path::new(&repo.repo_dir).join(".git"), allow_missing)?;
+        let mut scoped = self.clone();
+        scoped.repos.clear();
+        scoped.repo_id.clone_from(&repo.repo_id);
+        scoped.repo_dir.clone_from(&repo.repo_dir);
+        scoped.forge.clone_from(&repo.forge);
+        for path in [
+            &mut scoped.paths.worktree_root,
+            &mut scoped.paths.isolation_root,
+        ] {
+            let target = Path::new(path).join(REPO_SUBDIR).join(&repo.repo_id);
+            check_directory_chain(&target, true)?;
+            *path = target.to_string_lossy().into_owned();
+        }
+        Ok(scoped)
+    }
+
+    pub(crate) fn check_git_dir(git: &Path, allow_missing: bool) -> io::Result<()> {
         check_directory_chain(&git.join("objects"), allow_missing)?;
         // Git 依需要建立這些目錄。按父子順序各檢查一次，避免 ref、reflog 或 worktree 寫到別處。
         for relative in [
@@ -345,20 +362,7 @@ impl DaemonConfig {
                 Err(error) => return Err(error),
             }
         }
-        let mut scoped = self.clone();
-        scoped.repos.clear();
-        scoped.repo_id.clone_from(&repo.repo_id);
-        scoped.repo_dir.clone_from(&repo.repo_dir);
-        scoped.forge.clone_from(&repo.forge);
-        for path in [
-            &mut scoped.paths.worktree_root,
-            &mut scoped.paths.isolation_root,
-        ] {
-            let target = Path::new(path).join(REPO_SUBDIR).join(&repo.repo_id);
-            check_directory_chain(&target, true)?;
-            *path = target.to_string_lossy().into_owned();
-        }
-        Ok(scoped)
+        Ok(())
     }
 
     /// 舊版沒有 repo_id 的設定維持既有行為。清單模式一律核對完整識別。

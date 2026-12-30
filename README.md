@@ -96,6 +96,8 @@ target/debug/thala-daemon --config "$HOME/.config/thala/daemon.json"
 
 用 `thala admin check-config` 檢查登記，再以 `thala-ctl seed-repo <url|bundle> --repo <repo_id>` 種入。每個 repo 從自己的目標分支讀取 `.thala/gates/`，各自依序合併。使用 `thala status`、`thala decision-queue` 或 `thala doctor` 查看每張 claim 的 repo 和個別診斷。容器維持原有單 repo 設定。
 
+Linux 同 UID 直接部署用 `thala-ctl sync-target --repo alpha [來源]` 快轉上游同名分支，省略來源時使用既有的 `origin`。同步只暫停指定 repo 的派工和合併，驗證物件與權限後自動恢復。來源、重試及未結案 claim 的影響見[日常同步上游](docs/m7-multi-repo-upgrade.md#sync-target)。
+
 ### 容器部署（M4）
 
 M4 以單一 Docker 容器部署（`tini` → `thala-init` → `thala-daemon` → `thala-core`），host 端統一透過 `scripts/container/thala-ctl` 操作（見 `docs/m4-spec.md` §1.6、§3.5 與 `docs/m4-exit-report.md`）。

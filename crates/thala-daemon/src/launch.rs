@@ -256,6 +256,13 @@ pub fn launch_ready_jobs_with_runtime_timeout(
         };
         let listed = !config.repos.is_empty();
         let config = scoped.as_ref();
+        // 已經是 Ready 的 job 不會再走一次 Core 派工，啟動前也要與同步互斥。
+        let Some(_access) = crate::gates::RepoAccess::try_acquire(
+            Path::new(&config.repo_dir),
+            crate::gates::supports_sync(config),
+        ) else {
+            continue;
+        };
         #[cfg(windows)]
         if job.shell == thala_domain::job::Shell::PowerShell {
             if let Err(error) = check_powershell_supported(config) {

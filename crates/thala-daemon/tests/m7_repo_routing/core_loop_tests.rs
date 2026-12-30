@@ -20,6 +20,18 @@ fn register(db: &Connection, repo: &str, git: &RepoFixture) -> (RepoConfig, Clai
         1,
     )
     .unwrap();
+    // 模擬上次成功盤點，讓暫時讀不到 checkout 時仍能檢視既有 facts。
+    write::insert_snapshot_if_changed(
+        db,
+        SnapshotKind::GitTargetTip,
+        SnapshotBody::GitTargetTip(TargetTip {
+            repo: seed.claim.repo.clone(),
+            branch: seed.claim.target_branch.clone(),
+            commit: git.cli.resolve_ref("refs/heads/main").unwrap().unwrap(),
+        }),
+        1,
+    )
+    .unwrap();
     let mut gate = seed.gates.remove(0);
     gate.how_to_execute = format!("check-{repo}");
     gate.validate().unwrap();

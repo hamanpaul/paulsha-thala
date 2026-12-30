@@ -572,7 +572,7 @@ fn run_daemon() -> io::Result<()> {
     // Queue WP5 before the monitor; its I/O and store waits stay off the launch loop.
     let mut periodic_discovery = PeriodicDiscovery::start(&config)?;
     let mut discovery_doctor = Vec::new();
-    startup_doctor_entries.extend(thala_daemon::github::doctor_entry(
+    startup_doctor_entries.extend(thala_daemon::github::doctor_entries(
         &connection,
         &config,
         unix_now(),
@@ -911,7 +911,7 @@ fn run_daemon() -> io::Result<()> {
                 thala_daemon::isolation_run::store_derived_doctor_entries(connection),
             );
             doctor_entries.extend(thala_daemon::disk::doctor_entries());
-            doctor_entries.extend(thala_daemon::github::doctor_entry(
+            doctor_entries.extend(thala_daemon::github::doctor_entries(
                 connection,
                 &config,
                 unix_now(),
@@ -1689,6 +1689,9 @@ fn resolve_trust_mode(
 #[cfg(target_os = "linux")]
 fn root_git_layout_valid(config: &DaemonConfig) -> bool {
     use std::os::unix::fs::MetadataExt;
+    if !config.repos.is_empty() {
+        return false;
+    }
     let Some((core_uid, _)) = config.core_uid else {
         return false;
     };

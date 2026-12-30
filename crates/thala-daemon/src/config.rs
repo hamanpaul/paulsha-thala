@@ -287,13 +287,13 @@ impl DaemonConfig {
 /// 舊版 claim 識別不能以點開頭，因此清單目錄不會與舊 claim 撞名。
 pub(crate) const REPO_SUBDIR: &str = ".repos";
 
-/// 尚未支援逐 repo 解析的執行入口不可將空路徑解讀成目前目錄。
+/// 清單執行入口只支援同 UID 直接部署，容器仍走原單 repo 的 UID 隔離。
 pub fn load_runtime_config(path: impl AsRef<Path>) -> io::Result<DaemonConfig> {
     let config = load_config(path)?;
-    if !config.repos.is_empty() {
-        return Err(invalid_config(
-            "目前版本僅支援多 repo 設定檢查與提交，尚未開放派工",
-        ));
+    if !config.repos.is_empty()
+        && (config.deployment != DeploymentKind::Local || !config.same_uid_execution_enabled)
+    {
+        return Err(invalid_config("多 repo 僅支援同 UID 直接部署"));
     }
     Ok(config)
 }

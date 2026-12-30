@@ -14,7 +14,6 @@ use rusqlite::OptionalExtension;
 use thala_domain::authorization::{ApiFallback, Authorization, IndependenceRequirement};
 use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
 use thala_domain::decision::{decision_for_answer, AnswerRecord, AnswerRequest, DecisionOrigin};
-use thala_domain::forge::{ForgeObjectKey, ForgeRefreshIntent, ForgeRefreshReason};
 use thala_domain::ids::{AcceptanceCriterionId, BudgetId, ClaimId, JobId, RepoId, Seq, SpecId};
 use thala_domain::intervention::{
     InterventionKind, InterventionSourceKind, OperatorActionRecord, WitnessVerdict,
@@ -397,12 +396,29 @@ pub(crate) fn run_with_output(
             return 4;
         }
     };
-    // 尚未能依 repo 選取 checkout 的操作，不可使用空的舊版 repo_dir。
+    // 需要單一 checkout 的安裝、試跑與驗收命令不可使用清單的空 repo_dir。
+    use crate::cli_m4::M4Command;
+    use crate::cli_m5::M5Command;
     if !config.repos.is_empty()
         && !matches!(
             cli.command,
             Commands::Submit { .. }
-                | Commands::M4(crate::cli_m4::M4Command::Admin(_))
+                | Commands::M4(
+                    M4Command::Admin(_)
+                        | M4Command::Drain(_)
+                        | M4Command::Intake(_)
+                        | M4Command::Budget(_)
+                        | M4Command::Retention(_)
+                        | M4Command::Forge(_)
+                        | M4Command::Health(_)
+                        | M4Command::Release(_)
+                )
+                | Commands::M5(M5Command::Ops(_))
+                | Commands::M6(_)
+                | Commands::Inspect { .. }
+                | Commands::Decide { .. }
+                | Commands::Cancel { .. }
+                | Commands::Refresh { .. }
                 | Commands::Status { .. }
                 | Commands::DecisionQueue { .. }
                 | Commands::NextStep { .. }
@@ -666,7 +682,8 @@ fn handle_command(
                 0
             };
             let forge_count = if forge {
-                request_manual_forge_refresh(&connection)?
+                crate::github::request_manual_refresh(&connection, config)
+                    .map_err(map_business_write_error)?
             } else {
                 0
             };
@@ -1394,6 +1411,7 @@ fn status_fallback(
     requested_claim: Option<&ClaimId>,
 ) -> Result<StatusView, CliError> {
     crate::monitor::m4::api_budget::configure(config);
+    crate::monitor::m4::forge::configure(config);
     let connection = read_only_store(config)?;
     let request = MonitorQuery::Status {
         claim: requested_claim.cloned(),
@@ -1473,6 +1491,7 @@ fn doctor_view(config: &DaemonConfig) -> Result<DoctorView, CliError> {
         Ok(MonitorReply::Doctor(view)) => Ok(view),
         _ => {
             crate::monitor::m4::api_budget::configure(config);
+            crate::monitor::m4::forge::configure(config);
             let connection = read_only_store(config)?;
             match crate::monitor::server::query(
                 &connection,
@@ -2316,22 +2335,6 @@ fn refresh_skill_snapshot(
     )
     .map_err(|_| CliError::Store)?;
     Ok(count)
-}
-
-/// `thala refresh --forge` is a Core-UID write of intent only.  The daemon-owned forge worker
-/// later performs the conditional request and is the sole holder of the forge credential.
-fn request_manual_forge_refresh(connection: &Connection) -> Result<usize, CliError> {
-    thala_store::write::request_forge_refresh(
-        connection,
-        &ForgeRefreshIntent {
-            key: ForgeObjectKey("provider:github".into()),
-            reason: ForgeRefreshReason::Manual,
-            claim: None,
-            requested_seq: Seq(0),
-        },
-    )
-    .map(usize::from)
-    .map_err(map_business_write_error)
 }
 
 fn status_budget_lines(

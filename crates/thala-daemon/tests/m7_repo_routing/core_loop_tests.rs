@@ -1,11 +1,15 @@
 use super::*;
-use crate::config::RepoConfig;
+use crate::config::RepoRegistrationRecord;
 use thala_domain::ids::{ClaimId, RepoId};
 use thala_git::fixture::RepoFixture;
 use thala_store::{facts::load_claim_facts, write};
 use thala_testkit::builders::ClaimFactsBuilder;
 
-fn register(db: &Connection, repo: &str, git: &RepoFixture) -> (RepoConfig, ClaimId, Gate) {
+fn register(
+    db: &Connection,
+    repo: &str,
+    git: &RepoFixture,
+) -> (RepoRegistrationRecord, ClaimId, Gate) {
     let mut seed = ClaimFactsBuilder::new(&format!("m7-{repo}")).build();
     seed.claim.repo = RepoId::from(repo);
     write::insert_spec(db, &seed.spec).unwrap();
@@ -41,7 +45,7 @@ fn register(db: &Connection, repo: &str, git: &RepoFixture) -> (RepoConfig, Clai
         "此 repo 的 gate",
     );
     (
-        RepoConfig {
+        RepoRegistrationRecord {
             repo_id: repo.to_owned(),
             repo_dir: git.dir.path().to_string_lossy().into_owned(),
             target_branch: Some(seed.claim.target_branch.to_string()),

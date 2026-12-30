@@ -7,7 +7,7 @@ use std::path::Path;
 
 use common::monitor::Fixture;
 use serde_json::Value;
-use thala_daemon::config::{DaemonConfig, RepoConfig};
+use thala_daemon::config::{DaemonConfig, RepoRegistrationRecord};
 use thala_domain::projection::{DoctorEntry, DoctorKind};
 
 fn two_repos() -> (Fixture, DaemonConfig) {
@@ -20,13 +20,13 @@ fn two_repos() -> (Fixture, DaemonConfig) {
         .git_at(&beta, &["init", "--quiet", "--initial-branch=main"])
         .unwrap();
     config.repos = vec![
-        RepoConfig {
+        RepoRegistrationRecord {
             repo_id: "repo".into(),
             repo_dir: std::mem::take(&mut config.repo_dir),
             target_branch: None,
             forge: None,
         },
-        RepoConfig {
+        RepoRegistrationRecord {
             repo_id: "team/beta".into(),
             repo_dir: beta.to_string_lossy().into_owned(),
             target_branch: None,

@@ -6,7 +6,7 @@ use std::fs;
 use std::process::Output;
 
 use common::monitor::Fixture;
-use thala_daemon::config::{DaemonConfig, ForgeAccessRecord, RepoConfig};
+use thala_daemon::config::{DaemonConfig, ForgeAccessRecord, RepoRegistrationRecord};
 use thala_domain::forge::{ForgeObjectKey, ForgeRefreshReason};
 use thala_domain::release::RefreshKind;
 
@@ -41,7 +41,7 @@ fn site() -> (Fixture, DaemonConfig) {
     ]
     .into_iter()
     .map(
-        |(id, repo_dir, slug, hourly_request_limit, periodic_secs)| RepoConfig {
+        |(id, repo_dir, slug, hourly_request_limit, periodic_secs)| RepoRegistrationRecord {
             repo_id: id.into(),
             repo_dir,
             target_branch: None,

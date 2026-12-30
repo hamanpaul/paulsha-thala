@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
-use thala_daemon::config::{DaemonConfig, RepoConfig};
+use thala_daemon::config::{DaemonConfig, RepoRegistrationRecord};
 use thala_domain::agent::{DiscoveryRecord, HarnessKind};
 use thala_domain::job::{Job, JobIsolation, JobState, LaunchRecord, RuntimeInstanceSource};
 use thala_domain::projection::DoctorEntry;
@@ -99,7 +99,7 @@ impl Deployment {
         config.worktree_capacity = 4;
         config.repos = [(original.claim.repo.as_ref(), &alpha), ("team/beta", &beta)]
             .into_iter()
-            .map(|(id, rt)| RepoConfig {
+            .map(|(id, rt)| RepoRegistrationRecord {
                 repo_id: id.to_owned(),
                 repo_dir: rt.repo_dir.to_string_lossy().into_owned(),
                 target_branch: Some("main".into()),

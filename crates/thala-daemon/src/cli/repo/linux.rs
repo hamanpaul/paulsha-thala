@@ -11,6 +11,7 @@ use thala_git::cli::GitCli;
 use thala_store::connection::{open_checked, StoreConnectionReceipt};
 
 mod add;
+mod remove;
 const WAIT: Duration = Duration::from_secs(5);
 const RESTART: &str = "全域設定尚未生效，請先重啟服務再修改 repo 登記";
 
@@ -98,6 +99,10 @@ pub(crate) fn run(
     }
     match args {
         RepoCommand::List => list(config, path),
+        RepoCommand::Remove { repo } => {
+            check_active(config, path)?;
+            remove::run(config, path, &repo)
+        }
         RepoCommand::Add {
             repo,
             target_branch,
@@ -183,7 +188,30 @@ fn list(config: &DaemonConfig, path: &Path) -> Result<String, CliError> {
             "repo={id} target_branch={branch} 可派工={yes} 狀態={state}"
         ));
     }
+    // 其餘 repo 已可派工，不代表 daemon 與 Core 都已放下舊登記。
+    if let Ok(records) = running {
+        for id in records
+            .iter()
+            .flat_map(|r| r.repos.keys())
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            if !id.is_empty() && !current.repos.contains_key(id) {
+                rows.push(format!("取消登記待載入 {id}"));
+            }
+        }
+    }
     Ok(rows.join("\n"))
+}
+
+fn private_json(
+    path: &Path,
+    value: &impl serde::Serialize,
+) -> Result<tempfile::NamedTempFile, CliError> {
+    let mut temp =
+        tempfile::NamedTempFile::new_in(parent(path)).map_err(io_at("建立私有設定暫存檔"))?;
+    serde_json::to_writer_pretty(&mut temp, value).map_err(io_at("寫入設定"))?;
+    temp.as_file().sync_all().map_err(io_at("同步設定"))?;
+    Ok(temp)
 }
 
 /// 只替換登記欄位，其他全域欄位保留原 JSON，比較基準為持鎖前已驗證過的設定。
@@ -200,10 +228,7 @@ fn publish(
             .remove(key);
     }
     next["repos"] = serde_json::to_value(repos).map_err(io_at("建立登記"))?;
-    let mut temp =
-        tempfile::NamedTempFile::new_in(parent(path)).map_err(io_at("建立私有設定暫存檔"))?;
-    serde_json::to_writer_pretty(&mut temp, &next).map_err(io_at("寫入設定"))?;
-    temp.as_file().sync_all().map_err(io_at("同步設定"))?;
+    let temp = private_json(path, &next)?;
     let validated = load_runtime_config(temp.path()).map_err(io_at("驗證新設定"))?;
     if RepoConfigRecord::new(path, &validated)
         .map_err(io_at("核對設定"))?

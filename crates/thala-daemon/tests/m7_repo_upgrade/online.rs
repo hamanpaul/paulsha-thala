@@ -8,6 +8,9 @@ use std::process::{Command, Output};
 use thala_daemon::config::load_runtime_config;
 use thala_git::cli::GitCli;
 
+#[path = "remove.rs"]
+mod remove;
+
 fn cli_command(path: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_thala"));
     cmd.arg("--config")

@@ -163,8 +163,15 @@ pub(super) fn run(
         return Err(CliError::Input("forge 設定或 token_file 相對路徑無效"));
     }
     let registered = next.repos.iter().find(|r| r.repo_id == id);
+    let retained = if registered.is_none() {
+        remove::retained_checkout(path, &id)?
+    } else {
+        None
+    };
+    let reuse = retained.is_some();
     let dest = registered
         .map(|r| PathBuf::from(&r.repo_dir))
+        .or(retained)
         .unwrap_or_else(|| {
             parent(Path::new(&config.paths.state_dir))
                 .join("git")
@@ -200,6 +207,7 @@ pub(super) fn run(
         (None, seed(&next, &id, source, true)?)
     } else {
         if already
+            || reuse
             || database(config)?
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM claims WHERE repo=?1)",

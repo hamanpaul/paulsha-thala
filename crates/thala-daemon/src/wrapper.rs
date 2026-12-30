@@ -1286,12 +1286,23 @@ fn run_child(
     let deadline = Instant::now() + Duration::from_secs(launch.timeout_secs.max(1));
     // 回收會掃描 /proc，長時間執行的 job 不必每次等待都掃描。
     #[cfg(target_os = "linux")]
-    let mut next_reap = Instant::now();
+    let (mut next_reap, mut reap_error_logged) = (Instant::now(), false);
     let (status, timed_out) = crate::platform::wait_for_child(&mut child, deadline, |_pid| {
         #[cfg(target_os = "linux")]
         if matches!(launch.kind, LaunchKind::Harness) && Instant::now() >= next_reap {
-            crate::platform::unix::reap_capture_adopted_children(&launch.nonce, _pid)?;
-            next_reap = Instant::now() + Duration::from_millis(100);
+            if let Err(error) =
+                crate::platform::unix::reap_capture_adopted_children(&launch.nonce, _pid)
+            {
+                // 回收失敗仍須等待 agent，診斷只寫一次，並保留後續重試。
+                if !reap_error_logged {
+                    let _ = writeln!(
+                        io::stderr().lock(),
+                        "thala wrapper 回收孤兒程序失敗：{error}"
+                    );
+                    reap_error_logged = true;
+                }
+            }
+            next_reap = Instant::now() + Duration::from_secs(1);
         }
         Ok(())
     })?;

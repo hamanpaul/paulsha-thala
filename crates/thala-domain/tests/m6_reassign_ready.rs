@@ -828,6 +828,10 @@ fn quota_recovery_reuses_the_only_available_model_and_keeps_its_reservation() {
 
         // 第二個模型先恢復，即使它是最近一次失敗的模型也可接回工作。
         set_allowed(&mut c.facts, &allowed, &[(first, 0)]);
+        let step = step_of(&c.facts);
+        let trace = &step.selection_traces[&stage];
+        assert_eq!(trace.reason, Some(ProduceReason::Reassign));
+        assert!(!trace.excluded.iter().any(|(model, _)| model == &second));
         let (_, recovered) = ready_and_kept(&mut c, &second, "recovered", "第二個模型先恢復");
         assert_eq!(retry_count(&c.facts, &stage), Some(2));
         set_allowed(&mut c.facts, &allowed, &[]);
@@ -853,6 +857,17 @@ fn non_quota_failures_stay_excluded_while_the_other_model_is_exhausted() {
         );
         assert!(stage_ready(&c.facts, &c.stage()).is_none(), "{failure:?}");
     }
+}
+
+#[test]
+fn quota_recovery_preserves_an_authorized_api_alternative() {
+    check_reassign(
+        Scn::Build,
+        FailureClass::WeeklyQuotaExhausted,
+        true,
+        80,
+        true,
+    );
 }
 
 #[test]

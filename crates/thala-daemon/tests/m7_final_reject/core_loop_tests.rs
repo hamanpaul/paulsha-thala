@@ -6,8 +6,18 @@ use thala_domain::decision::{AnswerRecord, AnswerRequest, DecisionKind, Decision
 use thala_domain::ids::{DecisionId, NonEmptyString};
 use thala_domain::next_step::Question;
 use thala_git::fixture::RepoFixture;
-use thala_store::facts::{load_claim_facts, load_derived_view};
+use thala_store::connection::{open_path, Connection};
+use thala_store::facts::{load_claim_facts, load_derived_view, load_pending_answer_requests};
 use thala_store::write::request_answer;
+
+fn outcome(db: &Connection, id: &str) -> String {
+    db.query_row(
+        "SELECT outcome FROM answer_requests WHERE request_id = ?1",
+        [id],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
 
 #[test]
 fn m7_final_reject_closes_head_and_advances_queue() {
@@ -57,24 +67,16 @@ fn m7_final_reject_closes_head_and_advances_queue() {
     .unwrap();
     tick(&db, &config, &mut fixture, &mut tips);
 
-    let outcome = |id: &str| {
-        db.query_row(
-            "SELECT outcome FROM answer_requests WHERE request_id = ?1",
-            [id],
-            |row| row.get::<_, String>(0),
-        )
-        .unwrap()
-    };
     let closed = load_claim_facts(&db, &first.claim.id).unwrap();
     let decided_by = DecisionId::from(format!("answer-{id}"));
-    assert_eq!(outcome(&id), "applied");
+    assert_eq!(outcome(&db, &id), "applied");
     assert!(closed.decisions.iter().any(|decision| decision.id == decided_by
         && matches!(&decision.kind, DecisionKind::Reject { reason: stored } if stored == &reason)));
     assert_eq!(
         closed.claim.closure,
         Some(Closure::Reject { reason, decided_by })
     );
-    assert_eq!(outcome(&pending), "claim_closed");
+    assert_eq!(outcome(&db, &pending), "claim_closed");
     assert_eq!(closed.merge_queue.position, None);
     let terminal = view(&first.claim.id);
     assert!(terminal.closed && terminal.questions.is_empty());
@@ -97,7 +99,8 @@ fn m7_final_reject_closes_head_and_advances_queue() {
 #[test]
 fn m7_final_approval_cannot_be_overridden_by_a_queued_reject() {
     let mut fixture = RepoFixture::init(false);
-    let db = thala_store::connection::open_fixture_in_memory().unwrap();
+    let path = fixture.dir.path().join("answers.sqlite");
+    let db = open_path(&path).unwrap();
     let base = fixture.cli.resolve_ref("refs/heads/main").unwrap().unwrap();
     let first = queue_claim(&mut fixture, &db, "first", &base, b"a\n", true, false);
     let config = m4_fixture_config(&fixture, &first);
@@ -136,7 +139,13 @@ fn m7_final_approval_cannot_be_overridden_by_a_queued_reject() {
             && matches!(decision.kind, DecisionKind::FinalApproval(_))
     }));
 
-    // 下一輪從持久資料重讀，前一輪已失效的回答不得重新結案。
+    assert_eq!(outcome(&db, &approved), "applied");
+    assert_eq!(outcome(&db, &rejected), "question_not_open");
+    assert!(load_pending_answer_requests(&db, claim).unwrap().is_empty());
+
+    // 重啟後下一輪沿用核准合併，不可再次套用舊拒絕。
+    drop(db);
+    let db = open_path(&path).unwrap();
     tick(&db, &config, &mut fixture, &mut TargetTipWatch::default());
     let facts = load_claim_facts(&db, claim).unwrap();
     assert!(!matches!(facts.claim.closure, Some(Closure::Reject { .. })));
@@ -144,14 +153,10 @@ fn m7_final_approval_cannot_be_overridden_by_a_queued_reject() {
         .decisions
         .iter()
         .any(|decision| { decision.id == DecisionId::from(format!("answer-{rejected}")) }));
-    for (id, expected) in [(approved, "applied"), (rejected, "question_not_open")] {
-        let outcome: String = db
-            .query_row(
-                "SELECT outcome FROM answer_requests WHERE request_id = ?1",
-                [id],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(outcome, expected);
-    }
+    assert_eq!(outcome(&db, &approved), "applied");
+    assert_eq!(outcome(&db, &rejected), "question_not_open");
+    assert_ne!(
+        fixture.cli.resolve_ref("refs/heads/main").unwrap(),
+        Some(base)
+    );
 }

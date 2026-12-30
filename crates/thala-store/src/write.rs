@@ -9672,7 +9672,10 @@ pub fn apply_answer_request_for_tick(
             return Ok(true);
         }
         if computed_outcome == "applied"
-            && matches!(question, thala_domain::next_step::Question::FinalApproval(_))
+            && matches!(
+                question,
+                thala_domain::next_step::Question::FinalApproval(_)
+            )
         {
             // 核准與同題其餘回答的失效必須一起提交。Core 即使已讀入這批回答，
             // 逐筆查回 outcome 時也不會拿舊的下一步再套用一次。其他問題照常處理。

@@ -277,10 +277,10 @@ impl DaemonConfig {
             if reserved.iter().any(|root| {
                 overlap(&dir, root) || resolved.as_ref().is_some_and(|path| overlap(path, root))
             }) {
-                return Err(invalid_config(format!(
-                    "repo={} 的目錄不得與受管路徑重疊",
-                    repo.repo_id
-                )));
+                return Err(invalid_setting(
+                    "repos.repo_dir",
+                    format!("repo={} 的目錄不得與受管路徑重疊", repo.repo_id),
+                ));
             }
             if seen
                 .iter()
@@ -562,16 +562,22 @@ fn validate_capability_tiers(tiers: &CapabilityTierSetRecord) -> io::Result<()> 
     for entry in &tiers.entries {
         let model = &entry.agent_model;
         if entry.evidence_revision.trim().is_empty() {
-            return Err(invalid_config(format!(
-                "capability_tiers evidence_revision for {}:{} must not be empty",
-                model.harness, model.model
-            )));
+            return Err(invalid_setting(
+                "capability_tiers.evidence_revision",
+                format!(
+                    "capability_tiers evidence_revision for {}:{} must not be empty",
+                    model.harness, model.model
+                ),
+            ));
         }
         if !seen.insert(model) {
-            return Err(invalid_config(format!(
-                "capability_tiers duplicate agent_model {}:{}",
-                model.harness, model.model
-            )));
+            return Err(invalid_setting(
+                "capability_tiers.agent_model",
+                format!(
+                    "capability_tiers duplicate agent_model {}:{}",
+                    model.harness, model.model
+                ),
+            ));
         }
     }
     Ok(())
@@ -886,9 +892,10 @@ impl DaemonConfig {
         }
         for (name, path) in &self.toolchain_executables {
             if name.trim().is_empty() || !Path::new(path).is_absolute() {
-                return Err(invalid_config(format!(
-                    "toolchain executable {name:?} must have an absolute path"
-                )));
+                return Err(invalid_setting(
+                    "toolchain_executables",
+                    format!("toolchain executable {name:?} must have an absolute path"),
+                ));
             }
         }
         #[cfg(windows)]
@@ -899,7 +906,7 @@ impl DaemonConfig {
         if let Some(policy) = &self.scheduling_policy {
             policy
                 .validate()
-                .map_err(|error| invalid_config(error.to_string()))?;
+                .map_err(|error| invalid_setting("scheduling_policy", error.to_string()))?;
         }
         if let Some(tiers) = &self.capability_tiers {
             validate_capability_tiers(tiers)?;
@@ -987,16 +994,17 @@ impl DaemonConfig {
         for (name, executable) in &self.toolchain_executables {
             let executable = canonicalize_for_comparison(Path::new(executable))?;
             let directory = executable.parent().ok_or_else(|| {
-                invalid_config(format!(
-                    "toolchain executable {name:?} has no parent directory"
-                ))
+                invalid_setting(
+                    "toolchain_executables",
+                    format!("toolchain executable {name:?} has no parent directory"),
+                )
             })?;
             if has_cargo_bin_component(directory)
                 || forbidden
                     .iter()
                     .any(|root| windows_path_is_within(directory, root))
             {
-                return Err(invalid_config(format!(
+                return Err(invalid_setting("toolchain_executables", format!(
                     "toolchain executable {name:?} resolves inside a forbidden job, worktree, skill, or .cargo\\bin directory"
                 )));
             }
@@ -1135,8 +1143,9 @@ fn canonical_executable(path: &Path) -> io::Result<PathBuf> {
 
 /// Load a JSON configuration without expanding or reading environment variables.
 pub fn load_config(path: impl AsRef<Path>) -> io::Result<DaemonConfig> {
-    let mut config: DaemonConfig = serde_json::from_reader(io::BufReader::new(File::open(path)?))
-        .map_err(|error| invalid_config(error.to_string()))?;
+    let mut config: DaemonConfig =
+        serde_json::from_reader(io::BufReader::new(File::open(path)?))
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     if config.deployment == DeploymentKind::Local {
         if config.paths.credential_source_dir == default_credential_source_dir() {
             config.paths.credential_source_dir = config.paths.credential_source_home.clone();
@@ -1195,6 +1204,18 @@ fn invalid_config(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
+/// 保留內部驗證的詳細錯誤。包含設定值的訊息，CLI 只顯示欄位。
+#[derive(Debug, thiserror::Error)]
+#[error("{detail}")]
+pub(crate) struct InvalidSetting {
+    pub(crate) field: &'static str,
+    detail: String,
+}
+
+fn invalid_setting(field: &'static str, detail: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, InvalidSetting { field, detail })
+}
+
 #[cfg(windows)]
 fn canonicalize_for_comparison(path: &Path) -> io::Result<std::path::PathBuf> {
     use std::ffi::OsString;
@@ -1203,11 +1224,17 @@ fn canonicalize_for_comparison(path: &Path) -> io::Result<std::path::PathBuf> {
     let mut missing = Vec::<OsString>::new();
     while !current.exists() {
         let component = current.file_name().ok_or_else(|| {
-            invalid_config(format!("path cannot be canonicalized: {}", path.display()))
+            invalid_setting(
+                "paths",
+                format!("path cannot be canonicalized: {}", path.display()),
+            )
         })?;
         missing.push(component.to_owned());
         current = current.parent().ok_or_else(|| {
-            invalid_config(format!("path cannot be canonicalized: {}", path.display()))
+            invalid_setting(
+                "paths",
+                format!("path cannot be canonicalized: {}", path.display()),
+            )
         })?;
     }
     let mut result = current.canonicalize()?;

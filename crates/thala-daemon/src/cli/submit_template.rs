@@ -74,7 +74,8 @@ fn read_template(path: &Path, repo: &str) -> Result<Template, CliError> {
     if !info.is_file() || info.nlink() != 1 || info.uid() != uid || info.mode() & 0o7777 != 0o600 {
         return Err(reject("須為部署帳號擁有且無連結的 0600 一般檔案"));
     }
-    let template: Template = serde_json::from_reader(file).map_err(|e| reject(&e.to_string()))?;
+    let template: Template =
+        serde_json::from_reader(file).map_err(|e| reject(&super::json_diagnostic(&e)))?;
     if template.repo != repo {
         return Err(reject("repo 與送件不符"));
     }
@@ -203,8 +204,12 @@ impl Template {
             "uncertainty":self.spec.uncertainty, "candidate_context":self.spec.candidate_context,
             "agent_model_context":models
         }));
-        let record: SubmitRecord = serde_json::from_value(input)
-            .map_err(|e| CliError::ConfigRejected(format!("展開後的送件格式錯誤，{e}")))?;
+        let record: SubmitRecord = serde_json::from_value(input).map_err(|e| {
+            CliError::ConfigRejected(format!(
+                "展開後的送件格式錯誤，{}",
+                super::json_diagnostic(&e)
+            ))
+        })?;
         if record.spec.goal.trim().is_empty()
             || record
                 .spec

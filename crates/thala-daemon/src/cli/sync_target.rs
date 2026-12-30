@@ -91,7 +91,8 @@ mod linux {
             timeout,
             "等待 repo 鎖逾時，此 repo 正在使用，請稍後重試",
         )?;
-        let current = crate::config::load_runtime_config(path).map_err(io_at("重讀 repo 登記"))?;
+        let current = crate::config::load_runtime_config(path)
+            .map_err(crate::cli::config_at("重讀 repo 登記"))?;
         if !current.registrations().any(|r| {
             r.repo_id == id && r.repo_dir == scoped.repo_dir && r.target_branch.as_deref() == target
         }) {

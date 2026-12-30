@@ -442,8 +442,9 @@ pub(crate) fn run_with_output(
     };
     let config = match load_runtime_config(&config_path) {
         Ok(config) => config,
-        Err(_) => {
+        Err(error) => {
             let _ = writeln!(stderr, "設定檔無法讀取或內容無效");
+            let _ = writeln!(stderr, "診斷：{}", config_diagnostic(&error));
             return 4;
         }
     };
@@ -478,6 +479,50 @@ pub(crate) fn run_with_output(
             }
             error.exit_code()
         }
+    }
+}
+
+// serde 的錯誤文字可能包含輸入值或未知鍵。只取錯誤類別與位置。
+fn json_diagnostic(error: &serde_json::Error) -> String {
+    if let Some(kind) = error.io_error_kind() {
+        return format!("無法讀取（{kind:?}）");
+    }
+    let reason = if error.is_data() {
+        "JSON 欄位或型別錯誤"
+    } else {
+        "JSON 格式錯誤"
+    };
+    if error.line() == 0 {
+        return reason.into();
+    }
+    format!(
+        "{reason}（line {} column {}）",
+        error.line(),
+        error.column()
+    )
+}
+
+fn config_diagnostic(error: &io::Error) -> String {
+    if let Some(inner) = error.get_ref() {
+        if let Some(json) = inner.downcast_ref::<serde_json::Error>() {
+            return json_diagnostic(json);
+        }
+        if let Some(setting) = inner.downcast_ref::<crate::config::InvalidSetting>() {
+            return format!("內容無效：{}", setting.field);
+        }
+    }
+    if error.kind() == io::ErrorKind::InvalidData {
+        format!("內容無效：{error}")
+    } else {
+        format!("無法開啟（{:?}）", error.kind())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn config_at(stage: &'static str) -> impl FnOnce(io::Error) -> CliError {
+    move |error| CliError::IoAt {
+        stage,
+        detail: config_diagnostic(&error),
     }
 }
 
@@ -520,7 +565,7 @@ fn handle_command(
         let guard = repo::config_lock(config_path, true)?;
         (
             Some(guard),
-            Some(load_runtime_config(config_path).map_err(io_at("重讀 repo 登記"))?),
+            Some(load_runtime_config(config_path).map_err(config_at("重讀 repo 登記"))?),
         )
     } else {
         (None, None)

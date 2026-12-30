@@ -1,5 +1,5 @@
 use super::*;
-use crate::cli::{io_at, sync_target::lock_directory};
+use crate::cli::{config_at, io_at, sync_target::lock_directory};
 use crate::config::{load_runtime_config, RepoRegistrationRecord};
 use crate::envelope_io::{read_json, read_runtime_document, rename_json_temporary};
 use crate::repo_reload::{RepoConfigRecord, RepoReportRecord, CORE_REPOS, DAEMON_REPOS};
@@ -221,7 +221,8 @@ fn publish(
     repos: &[RepoRegistrationRecord],
 ) -> Result<(), CliError> {
     let raw = read_runtime_document(path).map_err(io_at("讀取原設定"))?;
-    let mut next: serde_json::Value = serde_json::from_slice(&raw).map_err(io_at("讀取原設定"))?;
+    let mut next: serde_json::Value = serde_json::from_slice(&raw)
+        .map_err(|error| io_at("讀取原設定")(crate::cli::json_diagnostic(&error)))?;
     for key in ["repo_dir", "repo_id", "forge"] {
         next.as_object_mut()
             .ok_or(CliError::Rejected("設定格式錯誤"))?
@@ -229,7 +230,7 @@ fn publish(
     }
     next["repos"] = serde_json::to_value(repos).map_err(io_at("建立登記"))?;
     let temp = private_json(path, &next)?;
-    let validated = load_runtime_config(temp.path()).map_err(io_at("驗證新設定"))?;
+    let validated = load_runtime_config(temp.path()).map_err(config_at("驗證新設定"))?;
     if RepoConfigRecord::new(path, &validated)
         .map_err(io_at("核對設定"))?
         .global
@@ -258,7 +259,7 @@ fn publish(
 }
 
 fn recheck(path: &Path, config: &DaemonConfig) -> Result<(), CliError> {
-    let latest = load_runtime_config(path).map_err(io_at("重讀設定"))?;
+    let latest = load_runtime_config(path).map_err(config_at("重讀設定"))?;
     if &latest != config {
         return Err(CliError::Rejected("設定已由其他操作更新，請重試"));
     }

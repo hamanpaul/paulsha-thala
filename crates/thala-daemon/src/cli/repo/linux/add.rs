@@ -152,7 +152,7 @@ pub(super) fn run(
     let forge: Option<ForgeAccessRecord> = forge_path
         .map(read_json)
         .transpose()
-        .map_err(io_at("讀取 forge 設定"))?;
+        .map_err(config_at("讀取 forge 設定"))?;
     if forge.as_ref().is_some_and(|a| {
         !crate::github::forge_enabled(a)
             || a.token_file.is_empty()
@@ -194,7 +194,7 @@ pub(super) fn run(
         next.repos.push(entry.clone());
     }
     next.validate()
-        .map_err(|e| CliError::ConfigRejected(e.to_string()))?;
+        .map_err(|e| CliError::ConfigRejected(crate::cli::config_diagnostic(&e)))?;
     next.scoped_repo(&entry, true)
         .map_err(io_at("檢查種入目錄"))?;
     let existing = match fs::read_dir(&dest) {

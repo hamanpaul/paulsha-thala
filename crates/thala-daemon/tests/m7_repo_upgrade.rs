@@ -1,18 +1,20 @@
-//! 單 repo 已派工後，沿用 SQLite 改成兩個 checkout，重啟 Core 再核對原有紀錄。
+//! 單 repo 已派工後，沿用 SQLite 改成兩個 checkout，重啟 Core 後各自完成合併。
 #![cfg(all(feature = "test-support", target_os = "linux"))]
 mod common;
 
 use std::fs;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::TestRuntime;
 use thala_daemon::config::{DaemonConfig, RepoConfig};
 use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, LedgerKind, Units};
 use thala_domain::candidate::Surface;
+use thala_domain::closure::Closure;
 use thala_domain::git_operation::GitOperationKind;
 use thala_domain::ids::{BudgetId, ClaimId, Seq};
-use thala_domain::job::RuntimeInstanceSource;
+use thala_domain::job::{JobOutcome, JobState, RuntimeInstanceSource};
+use thala_domain::next_step::Question;
 use thala_domain::projection::SubmitRecord;
 use thala_domain::snapshot::SnapshotBody;
 use thala_store::connection::Connection;
@@ -35,7 +37,7 @@ fn submit(
     config: &DaemonConfig,
     checkout: &TestRuntime,
     repo: &str,
-) -> ClaimId {
+) -> SubmitRecord {
     let name = repo.rsplit('/').next().unwrap();
     let mut seed = ClaimFactsBuilder::new(&format!("claim-{name}")).build();
     let gates = checkout.repo_dir.join(".thala/gates");
@@ -60,9 +62,12 @@ fn submit(
         format!("REPO = '{name}'\n"),
     )
     .unwrap();
-    fs::write(checkout.repo_dir.join(format!("check_{name}.py")),format!(
-        "from pathlib import Path\nimport expected\nassert expected.REPO == '{name}'\nassert Path('output.txt').read_text().strip() == 'built'\n"
-    )).unwrap();
+    let check = format!(
+        "from pathlib import Path\nimport expected\n\
+         assert expected.REPO == '{name}'\n\
+         assert Path('output.txt').read_text().strip() == 'built'\n"
+    );
+    fs::write(checkout.repo_dir.join(format!("check_{name}.py")), check).unwrap();
     checkout.git_fixture(&["add", "."]).unwrap();
     checkout.git_fixture(&["commit", "-qm", name]).unwrap();
     let mut auth = seed.authorization;
@@ -122,7 +127,7 @@ fn submit(
     plan.required_closing_operations
         .insert(GitOperationKind::CreateCandidateRef);
     write::insert_plan(db, &plan).unwrap();
-    request.claim
+    request
 }
 
 fn tick(deploy: &TestRuntime, config: &DaemonConfig, instance: &str) {
@@ -137,6 +142,93 @@ fn tick(deploy: &TestRuntime, config: &DaemonConfig, instance: &str) {
     );
 }
 
+// 在兩個隊首都等待核准時，讓較晚提交的 beta 先完成，確認 alpha 的分支與合併佇列不受影響。
+fn complete(
+    deploy: &TestRuntime,
+    config: &DaemonConfig,
+    db: &Connection,
+    alpha: &ClaimId,
+    beta: &ClaimId,
+) {
+    let mut daemon = common::daemon::spawn_daemon(deploy, config).unwrap();
+    let answer = deploy.root.path().join("approve.json");
+    fs::write(&answer, b"\"approve\"").unwrap();
+    let approve = |id: &ClaimId, index: usize| {
+        let output = common::cli::run(
+            deploy,
+            config,
+            &[
+                "decide",
+                "--claim",
+                id.as_ref(),
+                "--question",
+                &index.to_string(),
+                "--answer",
+                answer.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    let question = |id: &ClaimId| {
+        facts::load_derived_view(db, id)
+            .unwrap()?
+            .questions
+            .iter()
+            .position(|q| matches!(q, Question::FinalApproval(_)))
+    };
+    let original = common::worktree::checkout(deploy);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let (mut approved_beta, mut approved_alpha) = (false, false);
+    loop {
+        assert!(
+            daemon.try_wait().unwrap().is_none(),
+            "{}",
+            common::daemon::stderr_text(&daemon)
+        );
+        // 先讀已發布的問題，再讀入列狀態，避免剛好跨過同一輪入列時讀到舊隊首。
+        let approvals = (question(alpha), question(beta));
+        let a = facts::load_claim_facts(db, alpha).unwrap();
+        let b = facts::load_claim_facts(db, beta).unwrap();
+        for state in [&a, &b] {
+            assert!(
+                !state
+                    .pending_results
+                    .iter()
+                    .any(|r| matches!(r.outcome, JobOutcome::Failed(_))),
+                "claim {} 的 job 失敗 {:?} {}",
+                state.claim.id,
+                state.pending_results,
+                common::daemon::stderr_text(&daemon)
+            );
+        }
+        if a.claim.closure.is_some() && b.claim.closure.is_some() {
+            break;
+        }
+        if !approved_beta {
+            if let (Some(_), Some(index)) = approvals {
+                assert!(a.merge_queue.is_head && b.merge_queue.is_head);
+                approve(beta, index);
+                approved_beta = true;
+            }
+        } else if !approved_alpha && b.claim.closure.is_some() {
+            assert_eq!(common::worktree::checkout(deploy), original);
+            assert!(a.merge_queue.is_head && b.merge_queue.position.is_none());
+            approve(alpha, approvals.0.expect("alpha 仍應等待核准"));
+            approved_alpha = true;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "等待合併逾時 {:?} {:?} {}",
+            facts::load_derived_view(db, alpha),
+            facts::load_derived_view(db, beta),
+            common::daemon::stderr_text(&daemon)
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(approved_alpha && approved_beta);
+}
+
 #[test]
 fn single_repo_upgrades_and_resumes_both_claims_on_the_same_store() {
     let alpha = TestRuntime::new().unwrap();
@@ -149,7 +241,7 @@ fn single_repo_upgrades_and_resumes_both_claims_on_the_same_store() {
     config.retention_secs = 0;
     fs::remove_dir(Path::new(&config.paths.worktree_root).join("job-test")).unwrap();
     let scenario = serde_json::json!({
-        "harness_from_executable": true, "paid_call": false,
+        "status":"success", "harness_from_executable": true, "paid_call": false,
         "login_status": "Logged in", "claude_login_status": "{\"loggedIn\":true}",
         "claude_assistant_identity": true,
         "codex_quota_output": "available", "claude_quota_output": "available",
@@ -163,16 +255,9 @@ fn single_repo_upgrades_and_resumes_both_claims_on_the_same_store() {
     common::cli::configure_fake_discovery(&alpha, &mut config, &scenario).unwrap();
     let discovery = common::discovery::run_fake_discovery(&alpha, &scenario, 1).unwrap();
     let db = common::launch::open_test_store(&alpha).unwrap();
-    let a = submit(&db, &alpha, &config, &alpha, ALPHA);
-    let mut available = ClaimFactsBuilder::new("models")
-        .build()
-        .authorization
-        .allowed_agent_models;
-    available
-        .iter_mut()
-        .find(|m| m.harness == "claude")
-        .unwrap()
-        .model = "claude-haiku-5-5".into();
+    let submitted = submit(&db, &alpha, &config, &alpha, ALPHA);
+    let a = submitted.claim;
+    let available = submitted.authorization.allowed_agent_models;
     write::persist_discovery_batch(
         &db,
         &SnapshotBody::AgentCapability {
@@ -208,7 +293,7 @@ fn single_repo_upgrades_and_resumes_both_claims_on_the_same_store() {
         .collect();
     config.validate().unwrap();
     let db = common::launch::open_test_store(&alpha).unwrap();
-    let b = submit(&db, &alpha, &config, &beta, BETA);
+    let b = submit(&db, &alpha, &config, &beta, BETA).claim;
     tick(&alpha, &config, &instance);
     let first = facts::load_claim_facts(&db, &a).unwrap();
     let second = facts::load_claim_facts(&db, &b).unwrap();
@@ -225,20 +310,36 @@ fn single_repo_upgrades_and_resumes_both_claims_on_the_same_store() {
         facts::load_derived_view(&db, &b)
     );
     assert_eq!(second.jobs[0].stage.as_ref(), "build");
-    assert_eq!(facts::load_slot_usage(&db).unwrap().pending_ready_global, 2);
+    let slots = facts::load_slot_usage(&db).unwrap();
+    assert_eq!(slots.pending_ready_global, 2);
+    assert_eq!(slots.pending_ready_per_subscription.get("codex"), Some(&2));
     assert_eq!(first.resources.subscription_reservations.len(), 2);
     drop(db);
 
     tick(&alpha, &config, &instance);
     let db = common::launch::open_test_store(&alpha).unwrap();
+    assert_eq!(facts::load_slot_usage(&db).unwrap(), slots);
     for (before, checkout) in [(&first, &alpha), (&second, &beta)] {
         let restored = facts::load_claim_facts(&db, &before.claim.id).unwrap();
         assert_eq!(
             restored.merge_queue.current_tip,
             common::worktree::checkout(checkout)
         );
+        assert_eq!(restored.gate_sources.len(), 2);
+        assert!(restored
+            .gate_sources
+            .values()
+            .all(|tip| *tip == restored.merge_queue.current_tip));
+        assert_eq!(restored.gates, before.gates);
         assert_eq!(restored.jobs, before.jobs);
         assert_eq!(restored.ledger, before.ledger);
+        assert!(restored
+            .resources
+            .subscription_reservations
+            .iter()
+            .any(|entry| {
+                entry.job == restored.jobs[0].r#ref && entry.slot && entry.released_seq.is_none()
+            }));
         assert_eq!(
             restored.resources.subscription_reservations,
             before.resources.subscription_reservations
@@ -252,4 +353,67 @@ fn single_repo_upgrades_and_resumes_both_claims_on_the_same_store() {
             1
         );
     }
+
+    complete(&alpha, &config, &db, &a, &b);
+    for (initial, checkout) in [(&first, &alpha), (&second, &beta)] {
+        let done = facts::load_claim_facts(&db, &initial.claim.id).unwrap();
+        let Some(Closure::Done(record)) = &done.claim.closure else {
+            panic!("claim {} 未完成", initial.claim.id);
+        };
+        assert!(done.merge_queue.position.is_none());
+        assert_eq!(done.gates, initial.gates);
+        assert_eq!(done.gate_sources, initial.gate_sources);
+        assert_ne!(record.merge_commit, initial.merge_queue.current_tip);
+        let git = thala_git::cli::GitCli::open(&checkout.repo_dir).unwrap();
+        assert_eq!(
+            git.resolve_ref("refs/heads/main").unwrap().unwrap(),
+            record.merge_commit
+        );
+        assert_eq!(
+            facts::load_merge_intent(&db, &record.merge_operation)
+                .unwrap()
+                .unwrap()
+                .planned_commit,
+            record.merge_commit
+        );
+        for stage in ["build", "unit-gate", "review", "integration-gate"] {
+            assert!(
+                done.jobs.iter().any(|job| job.stage.as_ref() == stage
+                    && matches!(job.state, JobState::Terminal { collected: true })),
+                "{stage} 尚未完成"
+            );
+        }
+        assert_eq!(
+            done.jobs
+                .iter()
+                .filter(|j| j.stage.as_ref() == "build")
+                .count(),
+            1
+        );
+        assert_eq!(
+            done.ledger
+                .iter()
+                .filter(|entry| entry.reservation == initial.jobs[0].reservation
+                    && entry.kind == LedgerKind::Settle)
+                .count(),
+            1
+        );
+        assert!(done
+            .resources
+            .subscription_reservations
+            .iter()
+            .all(|r| r.released_seq.is_some()));
+    }
+    let slots = facts::load_slot_usage(&db).unwrap();
+    assert_eq!(slots.pending_ready_global, 0);
+    assert_eq!(slots.launched_global, 0);
+    let audit = facts::load_reservation_audit(&db, now()).unwrap();
+    assert!(!audit.is_empty());
+    assert!(
+        audit.iter().all(|row| row.open_total == 0
+            && row.budgets_over_limit.is_empty()
+            && row.double_settled.is_empty()
+            && row.orphan_reservations.is_empty()),
+        "{audit:?}"
+    );
 }

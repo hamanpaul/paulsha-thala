@@ -807,6 +807,55 @@ fn reassign_keeps_model_after_reservation() {
 }
 
 #[test]
+fn quota_recovery_reuses_the_only_available_model_and_keeps_its_reservation() {
+    for failure in [
+        FailureClass::WeeklyQuotaLow,
+        FailureClass::WeeklyQuotaExhausted,
+    ] {
+        let scn = Scn::Build;
+        let (first, second) = scn.models();
+        let allowed = default_allowed(scn);
+        let mut c = case(scn, true, &allowed, &[(first.clone(), 0)], Some(failure));
+        let stage = c.stage();
+        let (_, job) = ready_and_kept(&mut c, &second, "second", "第一個模型額度不足");
+        fail_reserved(&mut c.facts, &job, failure);
+        set_allowed(
+            &mut c.facts,
+            &allowed,
+            &[(first.clone(), 0), (second.clone(), 0)],
+        );
+        assert!(stage_ready(&c.facts, &stage).is_none());
+
+        // 第二個模型先恢復，即使它是最近一次失敗的模型也可接回工作。
+        set_allowed(&mut c.facts, &allowed, &[(first, 0)]);
+        let (_, recovered) = ready_and_kept(&mut c, &second, "recovered", "第二個模型先恢復");
+        assert_eq!(retry_count(&c.facts, &stage), Some(2));
+        set_allowed(&mut c.facts, &allowed, &[]);
+        assert_kept(&c.facts, &recovered);
+    }
+}
+
+#[test]
+fn non_quota_failures_stay_excluded_while_the_other_model_is_exhausted() {
+    for failure in [
+        FailureClass::ModelUnavailable,
+        FailureClass::ModelMismatch,
+        FailureClass::Capacity,
+    ] {
+        let scn = Scn::Build;
+        let (_, other) = scn.models();
+        let c = case(
+            scn,
+            true,
+            &default_allowed(scn),
+            &[(other, 0)],
+            Some(failure),
+        );
+        assert!(stage_ready(&c.facts, &c.stage()).is_none(), "{failure:?}");
+    }
+}
+
+#[test]
 fn subscription_failure_reassigns_to_pi() {
     for scn in ALL {
         for policy in [false, true] {

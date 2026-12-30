@@ -5254,48 +5254,7 @@ fn find_producers_inner(
             ResolutionSurface::WithinHunks => {}
         }
 
-        let independence = facts
-            .spec
-            .acceptance_criteria
-            .iter()
-            .find_map(|criterion| match criterion.verification {
-                VerificationKind::Review { independence } => Some(independence),
-                VerificationKind::GitSnapshot { .. } | VerificationKind::MachineGate { .. } => None,
-            })
-            .unwrap_or(facts.authorization.independence);
-        let reviewer_subject = EvidenceSubject::Candidate(resolution.id.clone());
-        let reviewer_surfaces = SubjectSurfaces::new(
-            resolution
-                .surfaces(
-                    facts
-                        .latest_spec
-                        .as_ref()
-                        .unwrap_or(&facts.spec)
-                        .content_digest(),
-                )
-                .surfaces,
-            facts.observed_seq,
-        );
-        // §13.8 m2-adv-33：衝突修正的 reviewer evidence 與 criterion 評估共用可採過濾：未被本輪
-        // pending result 的 admission 否決（admission 要求 Applied 結果，故 origin 有 HistoryOnly
-        // 或孤兒結果者必在否決集合內，m2-adv-23）；未接受者由 evidence_applicability 的 NotAccepted 排除。
-        let (denied_reviewer_evidence, _) =
-            pending_result_evidence_admissibility(facts, reconciled);
-        let reviewer_evidence = facts
-            .evidence
-            .iter()
-            .filter(|evidence| {
-                evidence.subject == reviewer_subject
-                    && !denied_reviewer_evidence.contains(&evidence.id)
-                    && matches!(evidence.producer, EvidenceProducer::Reviewer { .. })
-                    && evidence_applicability(evidence, &reviewer_subject, &reviewer_surfaces, &[])
-                        == Applicability::Applicable
-                    && review_is_independent(facts, &reviewer_subject, evidence, independence)
-            })
-            .collect::<Vec<_>>();
-        let order = evidence_order(facts, &reviewer_evidence);
-        let Some(reviewer_evidence) = reviewer_evidence.into_iter().max_by_key(|item| order(item))
-        else {
+        let Some(reviewer_evidence) = latest_conflict_review(facts, reconciled, resolution) else {
             if let Some(stage) = review_stage(plan) {
                 producers.push(Producer::Stage {
                     stage: stage.id.clone(),
@@ -7359,11 +7318,110 @@ pub(crate) fn reviewer_pass_count(
     counts.into_iter().min().unwrap_or_default()
 }
 
+fn latest_conflict_review<'a>(
+    facts: &'a ClaimFacts,
+    reconciled: &Reconciled,
+    resolution: &Candidate,
+) -> Option<&'a Evidence> {
+    let independence = facts
+        .spec
+        .acceptance_criteria
+        .iter()
+        .find_map(|criterion| match criterion.verification {
+            VerificationKind::Review { independence } => Some(independence),
+            VerificationKind::GitSnapshot { .. } | VerificationKind::MachineGate { .. } => None,
+        })
+        .unwrap_or(facts.authorization.independence);
+    let reviewer_subject = EvidenceSubject::Candidate(resolution.id.clone());
+    let reviewer_surfaces = subject_surfaces(facts, reconciled, &reviewer_subject);
+    // §13.8 m2-adv-33：衝突修正的 reviewer evidence 與 criterion 評估共用可採過濾：未被本輪
+    // pending result 的 admission 否決（admission 要求 Applied 結果，故 origin 有 HistoryOnly
+    // 或孤兒結果者必在否決集合內，m2-adv-23）；未接受者由 evidence_applicability 的 NotAccepted 排除。
+    let (denied_reviewer_evidence, _) = pending_result_evidence_admissibility(facts, reconciled);
+    let reviewer_evidence = facts
+        .evidence
+        .iter()
+        .filter(|evidence| {
+            evidence.subject == reviewer_subject
+                && !denied_reviewer_evidence.contains(&evidence.id)
+                && matches!(evidence.producer, EvidenceProducer::Reviewer { .. })
+                && evidence_applicability(evidence, &reviewer_subject, &reviewer_surfaces, &[])
+                    == Applicability::Applicable
+                && review_is_independent(facts, &reviewer_subject, evidence, independence)
+        })
+        .collect::<Vec<_>>();
+    let order = evidence_order(facts, &reviewer_evidence);
+    reviewer_evidence.into_iter().max_by_key(|item| order(item))
+}
+
 fn all_dismissed(dispositions: &[FindingDisposition]) -> bool {
     !dispositions.is_empty()
         && dispositions
             .iter()
             .all(|d| matches!(d, FindingDisposition::Dismissed { .. }))
+}
+
+/// 重新審查只帶這個 candidate 目前仍有效、且主 agent 逐筆確認的處置。
+pub fn confirmed_dismissals<'a>(
+    facts: &'a ClaimFacts,
+    candidate: &CandidateId,
+) -> BTreeMap<&'a EvidenceId, Vec<crate::evidence::Finding>> {
+    use crate::evidence::Finding;
+
+    let mut confirmed = BTreeMap::new();
+    if !facts.decisions.iter().any(|decision| {
+        matches!(
+            decision.kind,
+            DecisionKind::FindingDispositionOverride {
+                disposition: FindingDisposition::Dismissed { .. },
+                ..
+            }
+        )
+    }) {
+        return confirmed;
+    }
+    let reconciled = reconcile_from_facts(facts);
+    let mut collect = |item: &'a Evidence| {
+        let EvidenceVerdict::Fail { findings } = &item.verdict else {
+            return;
+        };
+        if item.claim != facts.claim.id || findings.is_empty() {
+            return;
+        }
+        let overrides = findings_with_override(facts, &item.id, findings)
+            .map(|(finding, value)| {
+                let disposition =
+                    value.filter(|d| matches!(d, FindingDisposition::Dismissed { .. }))?;
+                Some(Finding {
+                    id: finding.id.clone(),
+                    disposition: disposition.clone(),
+                })
+            })
+            .collect::<Option<Vec<_>>>();
+        if let Some(overrides) = overrides {
+            confirmed.insert(&item.id, overrides);
+        }
+    };
+    if reconciled.current_source.as_ref() == Some(candidate) {
+        let definitions = check_definitions(facts, &reconciled, None);
+        for evaluation in evaluate_criteria(facts, &reconciled, &definitions) {
+            if let CriterionVerdict::Failed { evidence, .. } = evaluation.verdict {
+                if let Some(item) = facts.evidence.iter().find(|item| {
+                    item.id == evidence
+                        && matches!(item.producer, EvidenceProducer::Reviewer { .. })
+                }) {
+                    collect(item);
+                }
+            }
+        }
+    } else if let Some(resolution) = facts.candidates.iter().find(|c| {
+        &c.id == candidate && matches!(c.lineage.origin, CandidateOrigin::ConflictResolution { .. })
+    }) {
+        if let Some(item) = latest_conflict_review(facts, &reconciled, resolution) {
+            collect(item);
+        }
+    }
+    confirmed
 }
 
 // 一個回答只確認同一份 evidence 的一筆 finding。全數確認也不會將 Fail 改為 Pass，

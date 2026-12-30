@@ -625,6 +625,11 @@ fn dismissed_conflict_review_asks_instead_of_retrying_the_builder() {
             )
         })
         .unwrap();
+    let confirmed = thala_domain::next_step::confirmed_dismissals(&fixture.facts, &resolution.id);
+    assert_eq!(
+        confirmed[&EvidenceId::from("conflict-review-evidence")][0].id,
+        "scope"
+    );
     assert!(
         matches!(
             continue_step(&derivation).actions(),

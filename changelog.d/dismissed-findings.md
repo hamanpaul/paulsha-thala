@@ -1,1 +1,1 @@
-- 審查失敗且所有 finding 都已標為 `dismissed` 時，Core 請主 agent 指定處置，避免無可修復的內容仍反覆派 builder。仍有有效 finding 時保留原處理方式。
+- 審查失敗且所有 finding 都已標為 `dismissed` 時，Core 請主 agent 逐筆確認。全部維持原判後，reviewer 會收到處置理由並重新審查同一個 candidate，避免反覆詢問或重派 builder。仍有有效 finding 時維持原流程。

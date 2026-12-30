@@ -2,6 +2,8 @@
 //! `ApproveSpecChange` 可以用 `Disposition` 回答。回答經 store 的 answer request 寫成既有的
 //! `FindingDispositionOverride`，Core 重新推導後依新的 disposition 前進（repair → 派 builder）。
 
+mod common;
+
 use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
 use thala_domain::decision::{AnswerRecord, AnswerRequest, DecisionKind, DecisionOrigin};
 use thala_domain::evidence::{EvidenceProducer, EvidenceVerdict, Finding, FindingDisposition};
@@ -123,12 +125,42 @@ fn m7_dismissed_answers_advance_once_per_finding_then_request_one_review() {
         assert_eq!(answer(&db, &claim, &question, keep), "applied");
     }
     let step = derive(&db, &claim);
-    assert!(
-        matches!(
-            step.actions(),
-            [NextAction::ReadyJob(job)] if job.stage == StageId::from("review")
-        ),
-        "{step:#?}"
+    let [NextAction::ReadyJob(ready)] = step.actions() else {
+        panic!("所有處置確認後應只派一個 reviewer job：{step:#?}");
+    };
+    assert_eq!(ready.stage, StageId::from("review"));
+
+    // 讓這個 job 實際進入 Launched，下一輪只能等待它，不能再問或重派。
+    use thala_domain::job::{JobIsolation, RuntimeEnvelope};
+    use thala_domain::next_step::WaitingCondition;
+    use thala_store::write::{begin_launch, dispatch_job, launch_job, DispatchOutcome};
+    let facts = thala_store::facts::load_claim_facts(&db, &claim).unwrap();
+    let mut record =
+        common::m3::dispatch_record(&facts, &facts.budgets[0], "re-review", ready.attempt);
+    record.job.stage = ready.stage.clone();
+    record.job.persona = ready.persona;
+    record.job.agent_model = ready.agent_model.clone();
+    record.job.stage_contract_digest = ready.stage_contract_digest;
+    record.job.input = ready.input.clone();
+    assert_eq!(
+        dispatch_job(&db, &record, 8, 10).unwrap(),
+        DispatchOutcome::Dispatched
+    );
+    let job = &record.job.r#ref;
+    assert!(begin_launch(&db, job, JobIsolation::UidSeparated).unwrap());
+    let envelope = RuntimeEnvelope {
+        runtime_instance_id: "review-instance".into(),
+        pid: 101,
+        process_start_time: 102,
+        process_group_id: 101,
+        nonce: "review-nonce".into(),
+    };
+    launch_job(&db, job, &envelope, 11).unwrap();
+    assert_eq!(
+        derive(&db, &claim).actions(),
+        &[NextAction::Waiting(WaitingCondition::RunningJob(
+            job.clone()
+        ))]
     );
 }
 

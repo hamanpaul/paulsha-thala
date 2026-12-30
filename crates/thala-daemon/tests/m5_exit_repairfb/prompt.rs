@@ -209,6 +209,66 @@ fn assert_repair((path, prompt): &(&str, String), present: &[&str], absent: &[&s
 
 /// (a) gate Fail → builder 無變更 → P1 的 gate 重跑仍 Fail：帶最新那次 gate 的 findings。
 #[test]
+fn m7_review_prompt_only_carries_current_confirmed_dismissals() {
+    let (mut facts, candidate) = fixture("confirm-review");
+    seed_fixture_seq(&mut facts);
+    let dismissed = |reason| FindingDisposition::Dismissed {
+        reason: NonEmptyString::new(reason).unwrap(),
+    };
+    let evidence = push_evidence(
+        &mut facts,
+        false,
+        "review-to-confirm",
+        2,
+        EvidenceVerdict::Fail {
+            findings: vec![Finding {
+                id: REVIEW.into(),
+                disposition: dismissed("原審查"),
+            }],
+        },
+        20,
+    );
+    let prompt = |facts: &ClaimFacts, id: &CandidateId| {
+        let mut text = String::new();
+        super::append_confirmed_dismissals(&mut text, facts, id);
+        text
+    };
+    assert!(prompt(&facts, &candidate).is_empty());
+    for (seq, reason) in [(22, "主 agent 已確認\n`範圍`"), (21, "較舊處置")] {
+        facts.decisions.push(Decision {
+            id: DecisionId::from(format!("confirmed-{seq}")),
+            claim: Some(facts.claim.id.clone()),
+            kind: DecisionKind::FindingDispositionOverride {
+                evidence: evidence.clone(),
+                finding: REVIEW.into(),
+                disposition: dismissed(reason),
+            },
+            seq: Seq(seq),
+        });
+    }
+    let text = prompt(&facts, &candidate);
+    assert!(
+        text.contains(REVIEW) && text.contains("review-to-confirm"),
+        "{text}"
+    );
+    assert!(
+        text.contains(r"主 agent 已確認\n\u0060範圍\u0060"),
+        "{text}"
+    );
+    assert!(!text.contains("原審查") && !text.contains("較舊處置"));
+    assert!(prompt(&facts, &CandidateId::from("other")).is_empty());
+    push_evidence(
+        &mut facts,
+        false,
+        "review-pass",
+        3,
+        EvidenceVerdict::Pass,
+        23,
+    );
+    assert!(prompt(&facts, &candidate).is_empty());
+}
+
+#[test]
 fn m5_exit_p7_gate_refail_after_unchanged_builder_carries_latest_gate_findings() {
     let (mut facts, candidate) = fixture("claim-p7-gate-refail");
     seed_fixture_seq(&mut facts);

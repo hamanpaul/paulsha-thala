@@ -526,6 +526,40 @@ fn run_tick_with_timing<'a>(
     restore_expired_authorizations(connection, now)?;
     let open_claims = thala_store::facts::load_open_claims(connection).map_err(store_error)?;
     let mut checkouts = TickGit::open(config, git.into())?;
+    if stop_requested(&config.paths.state_dir) {
+        return Ok(());
+    }
+    request_job_cancellations(connection, config, runtime_instance_id, isolation, now);
+    if stop_requested(&config.paths.state_dir) {
+        return Ok(());
+    }
+    #[cfg(feature = "test-support")]
+    if let Some(pause_path) = config
+        .inherited_env
+        .get("THALA_TEST_CORE_PAUSE_BEFORE_HARVEST")
+    {
+        if !wait_before_harvest(
+            Path::new(pause_path),
+            || stop_requested(&config.paths.state_dir),
+            || {},
+        )? {
+            return Ok(());
+        }
+    }
+    #[cfg(unix)]
+    let process_tree = crate::platform::unix::process_tree_port(config.inherited_env.clone());
+    #[cfg(windows)]
+    let process_tree = crate::platform::windows::process_tree_port(config.inherited_env.clone());
+    harvest_ready_jobs(
+        connection,
+        config,
+        runtime_instance_id,
+        checkouts.single(),
+        &process_tree,
+        now,
+    )?;
+
+    let mut prepared = Vec::new();
     let mut messages = BTreeSet::new();
     // A claim that closed no longer needs its unreadable-tip state; dropping it here keeps the
     // set bounded by open claims and lets a reopened-then-unreadable claim print again.
@@ -577,6 +611,32 @@ fn run_tick_with_timing<'a>(
                 }
             }
         }
+        match prepare_claim(connection, config, runtime_instance_id, git, &claim.id, now) {
+            Ok(true) => prepared.push(claim),
+            Ok(false) => {}
+            Err(error) => {
+                messages.insert(format!("Core 無法對帳 claim {}：{error}", claim.id));
+            }
+        }
+        slowest_claim_ms.set(
+            slowest_claim_ms
+                .get()
+                .max(duration_millis(claim_started.elapsed())),
+        );
+    }
+    if stop_requested(&config.paths.state_dir) {
+        return Ok(());
+    }
+    // 整輪只有這裡套用請求。這之後收到的暫停或恢復留到下一輪。
+    thala_store::write::pauses::apply_queued(connection).map_err(store_error)?;
+    for claim in prepared {
+        if stop_requested(&config.paths.state_dir) {
+            return Ok(());
+        }
+        let Some((git, _access)) = checkouts.for_claim(claim) else {
+            continue;
+        };
+        let claim_started = Instant::now();
         if let Err(error) = process_claim(
             connection,
             config,
@@ -601,60 +661,10 @@ fn run_tick_with_timing<'a>(
         eprintln!("{message}");
     }
     target_tips.messages = messages;
-    if stop_requested(&config.paths.state_dir) {
-        return Ok(());
-    }
-    request_job_cancellations(connection, config, runtime_instance_id, isolation, now);
-    if stop_requested(&config.paths.state_dir) {
-        return Ok(());
-    }
-    #[cfg(feature = "test-support")]
-    if let Some(pause_path) = config
-        .inherited_env
-        .get("THALA_TEST_CORE_PAUSE_BEFORE_HARVEST")
-    {
-        if !wait_before_harvest(
-            Path::new(pause_path),
-            || stop_requested(&config.paths.state_dir),
-            || {},
-        )? {
-            return Ok(());
-        }
-    }
-    #[cfg(unix)]
-    let process_tree = crate::platform::unix::process_tree_port(config.inherited_env.clone());
-    #[cfg(windows)]
-    let process_tree = crate::platform::windows::process_tree_port(config.inherited_env.clone());
-    harvest_ready_jobs(
-        connection,
-        config,
-        runtime_instance_id,
-        checkouts.single(),
-        &process_tree,
-        now,
-    )?;
     // owner R62：candidate ref 到期回收是 Core 每個 tick 的獨立清理步驟，不屬 worktree 清理；
     // 它逐 ref 記錄錯誤、不回傳 Err，所以與下方 `cleanup::run` 互不阻擋。
     cleanup::recycle_for_repos(connection, &mut checkouts, now);
     cleanup::run(connection, config, &mut checkouts)?;
-    for claim in &open_claims {
-        if stop_requested(&config.paths.state_dir) {
-            return Ok(());
-        }
-        let Some((git, _access)) = checkouts.for_claim(claim) else {
-            continue;
-        };
-        if let Err(error) = crate::harvest::resume_planner_adoptions(connection, git, &claim.id) {
-            match error {
-                crate::harvest::PlannerResumeError::Facts(error) => {
-                    persist_facts_unavailable_view(connection, &claim.id, now, &error)?
-                }
-                crate::harvest::PlannerResumeError::Adoption(error) => {
-                    persist_planner_adoption_failure_view(connection, &claim.id, now, &error)?
-                }
-            }
-        }
-    }
     Ok(())
 }
 
@@ -855,6 +865,74 @@ pub fn process_claim_with_supersede_hook_for_test(
     result
 }
 
+fn prepare_claim(
+    connection: &Connection,
+    config: &DaemonConfig,
+    runtime_instance_id: &str,
+    git: &mut GitCli,
+    claim: &thala_domain::ids::ClaimId,
+    now: u64,
+) -> io::Result<bool> {
+    if claim_is_closed(connection, claim)? {
+        // The open-claim snapshot was taken before another claim in this tick closed it.
+        return Ok(false);
+    }
+    // Derivation and reconciliation also run merge-tree --write-tree. Leave all pending
+    // work intact during maintenance, including the missing-ref grace counters.
+    if !crate::gates::git_effects_open(connection)? {
+        return Ok(false);
+    }
+    let mut facts =
+        match load_claim_facts_for_tick(connection, claim, runtime_instance_id, now, config) {
+            Ok(facts) => facts,
+            Err(error) => {
+                persist_facts_unavailable_view(connection, claim, now, &error)?;
+                return Ok(false);
+            }
+        };
+    // The facts loader must first isolate malformed snapshots. An adoption
+    // read error must not bypass that existing recovery path (C6).
+    let adopted = match crate::harvest::resume_planner_adoptions(connection, git, claim) {
+        Ok(adopted) => adopted,
+        Err(error) => {
+            match error {
+                crate::harvest::PlannerResumeError::Facts(error) => {
+                    persist_facts_unavailable_view(connection, claim, now, &error)?
+                }
+                crate::harvest::PlannerResumeError::Adoption(error) => {
+                    persist_planner_adoption_failure_view(connection, claim, now, &error)?
+                }
+            }
+            return Ok(false);
+        }
+    };
+    if adopted {
+        facts = match load_claim_facts_for_tick(connection, claim, runtime_instance_id, now, config)
+        {
+            Ok(facts) => facts,
+            Err(error) => {
+                persist_facts_unavailable_view(connection, claim, now, &error)?;
+                return Ok(false);
+            }
+        };
+    }
+    let git_reconciliation_path =
+        Path::new(&config.paths.state_dir).join("core-git-operation-reconciliation.json");
+    let Some(_) = reconcile_pending_git_operations_for_tick(
+        connection,
+        git,
+        &facts,
+        Some(&git_reconciliation_path),
+        now,
+        120,
+    )?
+    else {
+        // 合併結果尚無法驗證，不得以未完成的查詢繼續本輪推導或再次執行。
+        return Ok(false);
+    };
+    Ok(true)
+}
+
 fn process_claim(
     connection: &Connection,
     config: &DaemonConfig,
@@ -881,55 +959,14 @@ fn process_claim(
                 return Ok(());
             }
         };
-    // The facts loader must first isolate malformed snapshots. An adoption
-    // read error must not bypass that existing recovery path (C6).
-    let adopted = match crate::harvest::resume_planner_adoptions(connection, git, claim) {
-        Ok(adopted) => adopted,
-        Err(error) => {
-            match error {
-                crate::harvest::PlannerResumeError::Facts(error) => {
-                    persist_facts_unavailable_view(connection, claim, now, &error)?
-                }
-                crate::harvest::PlannerResumeError::Adoption(error) => {
-                    persist_planner_adoption_failure_view(connection, claim, now, &error)?
-                }
-            }
-            return Ok(());
+    if thala_store::write::pauses::is_paused(connection, claim).map_err(store_error)? {
+        // 只保存已採用的成果。不得以完整推導重新入列、派工或套用回答。
+        let path =
+            Path::new(&config.paths.state_dir).join("core-git-operation-reconciliation.json");
+        for intent in thala_domain::next_step::collected_candidate_refs(&facts, git) {
+            run_git_operation_with_state(connection, git, &facts, &intent, Some(&path))?;
         }
-    };
-    if adopted {
-        facts = match load_claim_facts_for_tick(connection, claim, runtime_instance_id, now, config)
-        {
-            Ok(facts) => facts,
-            Err(error) => {
-                persist_facts_unavailable_view(connection, claim, now, &error)?;
-                return Ok(());
-            }
-        };
-    }
-    let git_reconciliation_path =
-        Path::new(&config.paths.state_dir).join("core-git-operation-reconciliation.json");
-    let Some(changed) = reconcile_pending_git_operations_for_tick(
-        connection,
-        git,
-        &facts,
-        Some(&git_reconciliation_path),
-        now,
-        120,
-    )?
-    else {
-        // 合併結果尚無法驗證，不得以未完成的查詢繼續本輪推導或再次執行。
         return Ok(());
-    };
-    if changed {
-        facts = match load_claim_facts_for_tick(connection, claim, runtime_instance_id, now, config)
-        {
-            Ok(facts) => facts,
-            Err(error) => {
-                persist_facts_unavailable_view(connection, claim, now, &error)?;
-                return Ok(());
-            }
-        };
     }
     admit_merged_queue(connection, &facts, git)?;
     let mut derivation = derive_core_step_for_tick(connection, &facts, git, config, now)?;
@@ -1228,9 +1265,22 @@ fn process_claim(
             _ => {}
         }
     }
-    for (request_id, _) in
+    for (request_id, request) in
         thala_store::facts::load_pending_answer_requests(connection, claim).map_err(store_error)?
     {
+        // 恢復後先重新排隊。等輪到這張 claim，再由原判定核對核准與 ship candidate。
+        use thala_domain::next_step::{Question, WaitingCondition};
+        if matches!(request.question, Question::FinalApproval(ref id)
+            if facts.ship_candidates.iter().any(|s| s.id == *id))
+            && effective_step.actions().iter().any(|action| {
+                matches!(
+                    action,
+                    NextAction::Waiting(WaitingCondition::MergeQueueTurn { .. })
+                )
+            })
+        {
+            continue;
+        }
         if thala_store::write::apply_answer_request_for_tick(
             connection,
             &request_id,
@@ -1672,7 +1722,7 @@ fn derive_core_step_with_history(
     // Exit evidence allows retries in the domain, but a job's successful result
     // may still be awaiting this tick's harvest (planner: plan adoption; builder
     // or reviewer: candidate／evidence). For every persona keep only that stage
-    // waiting until collection (#111); do not reorder the tick phases.
+    // waiting until collection (#111), including results arriving after harvest.
     let mut awaiting_collection = None;
     for (i, action) in step.actions().iter().enumerate() {
         if let NextAction::ReadyJob(ready) = action {
@@ -5202,6 +5252,58 @@ mod tests {
         config.repo_id = facts.claim.repo.to_string();
         config.api_profiles.clear();
         config
+    }
+
+    #[test]
+    fn queued_pause_follows_recovery_of_a_merge_before_and_after_branch_update() {
+        use thala_domain::git_operation::{GitOperationResult, OutcomeUnknown};
+        use thala_domain::projection::{PauseKey, PauseState};
+        use thala_store::write::{pauses, record_merge_intent};
+        for update in [false, true] {
+            let (mut fixture, db, facts, op) = m4_pending_merge();
+            let config = m4_fixture_config(&fixture, &facts);
+            let scope = PauseKey::Repo(facts.claim.repo.clone());
+            let before = fixture.cli.resolve_ref("refs/heads/main").unwrap();
+            let result = fixture.cli.execute_merge_with_intent(&op, None, |intent| {
+                record_merge_intent(&db, intent).unwrap();
+                let request = pauses::pause(&db, &scope, "cli", "等待合併").unwrap();
+                assert_eq!(request.active[0].state, PauseState::Queued);
+                assert_eq!(
+                    request.active[0].pending.git_operations,
+                    std::slice::from_ref(&op.id)
+                );
+                if update {
+                    Ok(())
+                } else {
+                    Err(OutcomeUnknown)
+                }
+            });
+            assert_eq!(result.is_ok(), update);
+            assert_eq!(
+                fixture.cli.resolve_ref("refs/heads/main").unwrap() != before,
+                update
+            );
+            // 即使分支已更新也不寫收據，讓下一輪依原路徑對帳。
+            run_tick(
+                &db,
+                &config,
+                "restart",
+                JobIsolation::UidSeparated,
+                &mut fixture.cli,
+                &mut TargetTipWatch::default(),
+            )
+            .unwrap();
+            let requests = pauses::active(&db, None).unwrap();
+            assert_eq!(requests[0].state, PauseState::Paused);
+            let fresh = thala_store::facts::load_claim_facts(&db, &facts.claim.id).unwrap();
+            let merged = fresh.git_operations.iter().find(|g| g.id == op.id).unwrap();
+            let Some(GitOperationResult::Succeeded { completed_seq, .. }) = &merged.result else {
+                panic!("{merged:?}");
+            };
+            assert!(*completed_seq < requests[0].applied_seq.unwrap());
+            assert_ne!(fixture.cli.resolve_ref("refs/heads/main").unwrap(), before);
+            assert!(fresh.claim.closure.is_none());
+        }
     }
 
     #[test]

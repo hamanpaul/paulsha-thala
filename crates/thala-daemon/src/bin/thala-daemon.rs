@@ -3298,6 +3298,10 @@ fn store_io(error: impl std::fmt::Display) -> io::Error {
     io::Error::other(error.to_string())
 }
 
+#[cfg(all(test, unix))]
+#[path = "../../tests/common/executable.rs"]
+mod executable;
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -5408,9 +5412,18 @@ esac
     }
 
     #[cfg(unix)]
+    fn write_core_stub(executable: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt;
+        super::executable::write_script(
+            executable,
+            "#!/bin/sh -u\nprintf '%s' \"$0\" > \"${THALA_CONFIG%/*}/spawned-core\"\n",
+        );
+        fs::set_permissions(executable, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[cfg(unix)]
     #[test]
     fn s17c_2_fresh_volume_core_init_then_daemon_starts_selected_release() {
-        use std::os::unix::fs::PermissionsExt;
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
         let config: thala_daemon::config::DaemonConfig =
@@ -5435,12 +5448,7 @@ esac
         fs::create_dir_all(&release).unwrap();
         let executable = release.join("thala-core");
         let observed = root.join("spawned-core");
-        fs::write(
-            &executable,
-            format!("#!/bin/sh\nprintf '%s' \"$0\" > '{}'\n", observed.display()),
-        )
-        .unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        write_core_stub(&executable);
         let mut child = super::spawn_core(
             &config,
             &root.join("daemon.json"),
@@ -5471,7 +5479,6 @@ esac
     #[cfg(unix)]
     #[test]
     fn managed_local_spawns_selected_release_and_refuses_missing_current() {
-        use std::os::unix::fs::PermissionsExt;
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
         let config: thala_daemon::config::DaemonConfig =
@@ -5496,12 +5503,7 @@ esac
         fs::create_dir_all(&release).unwrap();
         let executable = release.join("thala-core");
         let observed = root.join("spawned-core");
-        fs::write(
-            &executable,
-            format!("#!/bin/sh\nprintf '%s' \"$0\" > '{}'\n", observed.display()),
-        )
-        .unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        write_core_stub(&executable);
         let mut child = super::spawn_core(
             &config,
             &root.join("daemon.json"),

@@ -138,6 +138,8 @@ M4 以單一 Docker 容器部署（`tini` → `thala-init` → `thala-daemon` �
 
 唯讀監看可從 host 執行 `thala-ctl exec decision-queue` 與 `thala-ctl exec next-step --claim <CLAIM>`。兩者預設輸出 JSON，分別等同 monitor 的 DecisionQueue 與 NextStep view；不存在的 claim 回傳錯誤及非零退出碼。decision queue 是 `[claim, question]` 配對陣列；next-step 包含 `claim`、`facts_seq`、`rendered`（`actions`、`action_attempts`，有資料時含 `selection_traces`）、`questions`、`progress`、`closed`、`derived_unix`。這些命令也可直接以 `thala decision-queue` 和 `thala next-step --claim <CLAIM>` 執行。
 
+`satisfy_until_done` 的 claim 以 `done` 結案後，`next-step` 的 `progress.criteria` 會保留結案時全部通過的結果，即使目標分支繼續前進也一樣。取消或退回時保留原本的驗收進度。
+
 | `thala-ctl` 子命令 | 用法與說明 |
 |---|---|
 | `build` | `thala-ctl build [--tag <T>]`：檢查乾淨工作樹與 vendor sha256、建置 image，並抽出同版本 `$THALA_HOST_ROOT/bin/thala-installer`。 |

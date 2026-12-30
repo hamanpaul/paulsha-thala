@@ -1814,6 +1814,28 @@ mod tests {
                 && entry.job.as_ref() == Some(&job.r#ref)
                 && entry.detail.contains("baseline.json")
                 && entry.detail.contains("BuildId")));
+
+        // 同一 stage 的新 attempt 已量測成功，不能繼續顯示舊的受阻原因。
+        job.r#ref.attempt += 1;
+        job.last_runtime_envelope.as_mut().unwrap().nonce = "second".into();
+        thala_store::write::insert_job(&db, &job).unwrap();
+        let mut success = result;
+        success.result_seq = Seq(13);
+        success.binding.job = job.r#ref.clone();
+        success.binding.actual_build = job.input.expected_build;
+        success.outcome = JobOutcome::Completed {
+            payload: serde_json::Value::Null,
+        };
+        thala_store::write::accept_job_result(&db, &job, &success).unwrap();
+        let MonitorReply::Doctor(view) =
+            query(&db, &MonitorQuery::Doctor, root.path(), root.path())
+        else {
+            panic!("doctor 查詢失敗")
+        };
+        assert!(!view
+            .entries
+            .iter()
+            .any(|entry| entry.detail.contains("baseline.json")));
     }
 
     #[test]

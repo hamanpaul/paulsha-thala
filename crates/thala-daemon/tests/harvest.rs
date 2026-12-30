@@ -89,6 +89,27 @@ fn m7_baseline_rejected_by_core_blocks_review_and_gate_even_without_terminal() {
 }
 
 #[test]
+fn m7_baseline_checked_but_wrapper_could_not_measure_the_tree() {
+    use thala_domain::job::{FailureClass, JobOutcome};
+    let fixture = common::harvest::CoreHarvestFixture::reviewer("m7-tree-unmeasured");
+    fs::write(pin_baseline(&fixture, &[]), b"[]").unwrap();
+    fixture.update_terminal(|terminal| {
+        let location = terminal.build_location.as_mut().unwrap();
+        location.measured_with_isolated_git = false;
+        location.head_tree = None;
+    });
+    common::wp10_harvest::confirm_synthetic_exit(&fixture);
+    fixture.collect_with_real_core();
+    let result = fixture.result();
+    assert_eq!(result.binding.actual_build, None);
+    assert_eq!(
+        result.outcome,
+        JobOutcome::Failed(FailureClass::ExecutorConfig)
+    );
+    assert!(fixture.evidence().is_none());
+}
+
+#[test]
 fn m7_large_baseline_reviewer_evidence_is_applied() {
     use thala_daemon::envelope_io::{read_json, write_json_atomic, MAX_ENVELOPE_BYTES};
     use thala_domain::job::TrackedFileBaseline;

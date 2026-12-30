@@ -19,24 +19,6 @@ pub enum GitOperationKind {
     Resync,
 }
 
-impl GitOperationKind {
-    /// 暫停擋下新的推進，已退役的分支、到期的 ref 與封存仍依原規則清理。
-    pub fn advances_claim(self) -> bool {
-        match self {
-            Self::FormShipCandidate
-            | Self::CreatePullRequest
-            | Self::Merge
-            | Self::CloseIssue
-            | Self::CreateCandidateRef
-            | Self::Resync => true,
-            Self::Archive | Self::RecycleCandidateRef | Self::DeleteBranch => false,
-        }
-    }
-}
-
-/// 合併前已暫停且對帳確認未更新分支。恢復後重新檢查原有的 ship candidate。
-pub const MERGE_PAUSED: &str = "core-merge-paused";
-
 /// Expected merge output referenced by the ship binding contract.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

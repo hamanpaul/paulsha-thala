@@ -59,11 +59,6 @@ pub fn apply(
     event: &MergeQueueEvent,
 ) -> Result<(MergeQueue, bool), StoreError> {
     let current = load(tx, key)?;
-    if let MergeQueueEvent::ClaimReady { claim, .. } = event {
-        if crate::write::pauses::is_paused(tx, claim)? {
-            return Ok((current, false));
-        }
-    }
     let event = match event {
         MergeQueueEvent::ClaimReady { claim, .. }
             if !current.entries.iter().any(|entry| &entry.claim == claim) =>

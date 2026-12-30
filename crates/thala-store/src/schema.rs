@@ -406,6 +406,6 @@ pub const TRIGGERS: &[&str] = &[
     "scheduling_policy_versions_no_delete",
     "scheduling_events_immutable",
     "scheduling_events_no_delete",
-    "pauses_close_once",
+    "pauses_apply_once",
     "pauses_no_delete",
 ];

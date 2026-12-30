@@ -1,20 +1,15 @@
-//! 暫停與派工、啟動、合併意圖共用 SQLite 寫入順序。Git 與程序都在交易外執行。
+//! CLI 只追加請求。Core 在每輪收取與對帳後，依序套用同一批請求。
 use super::*;
 use rusqlite::Connection;
 use thala_domain::merge_queue::MergeQueueEvent;
-use thala_domain::projection::{PauseKey, PauseRecord};
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct PausePendingRecord {
-    pub jobs: Vec<JobRef>,
-    pub merges: Vec<OperationId>,
-}
+use thala_domain::projection::{
+    PauseAction, PauseKey, PausePendingRecord, PauseRecord, PauseState,
+};
 
 #[derive(Debug)]
 pub struct PauseReceipt {
     pub changed: bool,
     pub active: Vec<PauseRecord>,
-    pub pending: PausePendingRecord,
 }
 
 fn ids(scope: &PauseKey) -> [Option<&str>; 2] {
@@ -37,34 +32,17 @@ pub fn is_paused(db: &Connection, claim: &ClaimId) -> Result<bool, StoreError> {
     }
     Ok(db
         .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM pauses WHERE closed_seq IS NULL
+            "SELECT EXISTS(SELECT 1 FROM pauses WHERE closed_seq IS NULL AND applied_seq IS NOT NULL
         AND (claim_id=?1 OR repo=(SELECT repo FROM claims WHERE claim_id=?1)))",
         )?
         .query_row([claim.as_ref()], |row| row.get(0))?)
 }
 
-pub(super) fn require_running(db: &Connection, claim: &ClaimId) -> Result<(), StoreError> {
-    if is_paused(db, claim)? {
-        return Err(StoreError::ClaimPaused);
-    }
-    Ok(())
-}
-
-/// 離列後即使已經恢復，舊的合併請求也不能沿用原本的隊首資格。
-pub fn merge_interrupted(
-    db: &Connection,
-    claim: &ClaimId,
-    requested: Seq,
-) -> Result<bool, StoreError> {
-    if schema(db)? < 8 {
-        return Ok(false);
-    }
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pauses WHERE (closed_seq IS NULL OR opened_seq >= ?2)
-         AND (claim_id=?1 OR repo=(SELECT repo FROM claims WHERE claim_id=?1)))",
-        params![claim.as_ref(), requested.0],
-        |r| r.get(0),
-    )?)
+fn key(row: &rusqlite::Row<'_>) -> rusqlite::Result<PauseKey> {
+    Ok(match row.get::<_, Option<String>>(0)? {
+        Some(id) => PauseKey::Claim(id.into()),
+        None => PauseKey::Repo(row.get::<_, String>(1)?.into()),
+    })
 }
 
 /// claim 包含所屬 repo，repo 包含其中各張 claim。呼叫者可用同一讀取交易取得進度。
@@ -73,26 +51,46 @@ pub fn active(db: &Connection, scope: Option<&PauseKey>) -> Result<Vec<PauseReco
         return Ok(Vec::new());
     }
     let mut stmt = db.prepare_cached(
-        "SELECT p.claim_id,p.repo,p.opened_seq,p.opened_unix,p.opened_by,p.reason
+        "SELECT p.claim_id,p.repo,p.opened_seq,p.opened_unix,p.opened_by,p.reason,p.applied_seq,p.applied_unix
         FROM pauses p WHERE p.closed_seq IS NULL AND (
         (?1 IS NULL AND ?2 IS NULL) OR p.claim_id=?1 OR p.repo=?2
         OR p.repo=(SELECT repo FROM claims WHERE claim_id=?1)
         OR p.claim_id IN (SELECT claim_id FROM claims WHERE repo=?2))
         ORDER BY p.opened_seq",
     )?;
-    let rows = stmt.query_map(scope.map_or([None, None], ids), |r| {
-        Ok(PauseRecord {
-            scope: match r.get::<_, Option<String>>(0)? {
-                Some(id) => PauseKey::Claim(id.into()),
-                None => PauseKey::Repo(r.get::<_, String>(1)?.into()),
+
+    let mut rows = stmt.query(scope.map_or([None, None], ids))?;
+    let mut records = Vec::new();
+    while let Some(r) = rows.next()? {
+        let scope = key(r)?;
+        let pending = pending(db, &scope)?;
+        let applied_seq = r.get::<_, Option<u64>>(6)?.map(Seq);
+        let reason = r.get::<_, Option<String>>(5)?;
+        let state = if applied_seq.is_none() {
+            PauseState::Queued
+        } else if pending.is_empty() {
+            PauseState::Paused
+        } else {
+            PauseState::Waiting
+        };
+        records.push(PauseRecord {
+            scope,
+            state,
+            pending,
+            applied_seq,
+            action: if reason.is_some() {
+                PauseAction::Pause
+            } else {
+                PauseAction::Resume
             },
+            reason,
             opened_seq: Seq(r.get(2)?),
             opened_unix: r.get(3)?,
             opened_by: r.get(4)?,
-            reason: r.get(5)?,
-        })
-    })?;
-    Ok(rows.collect::<Result<_, _>>()?)
+            applied_unix: r.get(7)?,
+        });
+    }
+    Ok(records)
 }
 
 pub fn pending(db: &Connection, scope: &PauseKey) -> Result<PausePendingRecord, StoreError> {
@@ -104,17 +102,20 @@ pub fn pending(db: &Connection, scope: &PauseKey) -> Result<PausePendingRecord, 
         )?
         .query_map(ids(scope), job_ref)?
         .collect::<Result<_, _>>()?;
-    let merges = db
+    let git_operations = db
         .prepare_cached(
             "SELECT operation_id FROM git_operations g
-        JOIN merge_intents USING (operation_id) JOIN claims c USING (claim_id)
+        JOIN claims c USING (claim_id)
         WHERE (c.claim_id=?1 OR c.repo=?2) AND g.result_kind IS NULL ORDER BY operation_id",
         )?
         .query_map(ids(scope), |r| {
             Ok(OperationId::from(r.get::<_, String>(0)?))
         })?
         .collect::<Result<_, _>>()?;
-    Ok(PausePendingRecord { jobs, merges })
+    Ok(PausePendingRecord {
+        jobs,
+        git_operations,
+    })
 }
 
 fn job_ref(r: &rusqlite::Row<'_>) -> rusqlite::Result<JobRef> {
@@ -164,7 +165,7 @@ pub fn pause(
             "暫停理由須有 1 到 256 個字且不含控制字元".into(),
         ));
     }
-    change(db, scope, actor, Some(reason.trim()), None)
+    enqueue(db, scope, actor, Some(reason.trim()), None)
 }
 
 pub fn resume(
@@ -173,11 +174,11 @@ pub fn resume(
     actor: &str,
     expect: Option<Seq>,
 ) -> Result<PauseReceipt, StoreError> {
-    change(db, scope, actor, None, expect)
+    enqueue(db, scope, actor, None, expect)
 }
 
 // repo 登記由持有既有設定鎖的 CLI 核對，空 repo 也可以先暫停。
-fn change(
+fn enqueue(
     db: &Connection,
     scope: &PauseKey,
     actor: &str,
@@ -209,44 +210,109 @@ fn change(
             }
             PauseKey::Repo(_) => None,
         };
-        let mut records = active(tx, Some(scope))?;
-        let existing = records.iter().find(|p| p.scope == *scope);
-        if let (Some(old), Some(seq)) = (existing, expect) {
-            if seq != old.opened_seq {
+
+        let [id, repo] = ids(scope);
+        let last = tx
+            .query_row(
+                "SELECT opened_seq,reason IS NOT NULL FROM pauses
+            WHERE closed_seq IS NULL AND (claim_id=?1 OR repo=?2)
+            ORDER BY opened_seq DESC LIMIT 1",
+                params![id, repo],
+                |r| Ok((Seq(r.get(0)?), r.get::<_, bool>(1)?)),
+            )
+            .optional()?;
+        if let (Some((old, true)), Some(expected)) = (last, expect) {
+            if old != expected {
                 return Err(StoreError::InvalidData("暫停序號已變更".into()));
             }
         }
-        let changed = reason.is_some() != existing.is_some();
+        let changed = reason.is_some() != last.is_some_and(|(_, pause)| pause);
         if changed {
             let now = current_unix_seconds();
             let seq = allocate_seq(tx)?;
-            let [id, repo] = ids(scope);
-            if let Some(reason) = reason {
-                witness_bump(tx,"pauses",tx.execute("INSERT INTO pauses
-                    (claim_id,repo,opened_seq,opened_unix,opened_by,reason) VALUES (?1,?2,?3,?4,?5,?6)",
-                    params![id,repo,seq,now,actor,reason])?)?;
-                release_ready(tx, scope, now)?;
-            } else {
-                tx.execute(
-                    "UPDATE pauses SET closed_seq=?3, closed_unix=?4, closed_by=?5
-                    WHERE closed_seq IS NULL AND (claim_id=?1 OR repo=?2)",
-                    params![id, repo, seq, now, actor],
-                )?;
-            }
-            insert_notification_tx(
+            witness_bump(
                 tx,
-                claim,
-                NotificationKind::NextStepChanged,
-                current_facts_seq(tx)?,
-                now,
+                "pauses",
+                tx.execute(
+                    "INSERT INTO pauses
+                (claim_id,repo,opened_seq,opened_unix,opened_by,reason) VALUES (?1,?2,?3,?4,?5,?6)",
+                    params![id, repo, seq, now, actor, reason],
+                )?,
             )?;
-            records = active(tx, Some(scope))?;
+            notify(tx, claim, now)?;
         }
         Ok(PauseReceipt {
             changed,
-            active: records,
-            pending: pending(tx, scope)?,
+            active: active(tx, Some(scope))?,
         })
+    })
+}
+
+fn notify(tx: &Transaction<'_>, claim: Option<&ClaimId>, now: u64) -> Result<(), StoreError> {
+    insert_notification_tx(
+        tx,
+        claim,
+        NotificationKind::NextStepChanged,
+        current_facts_seq(tx)?,
+        now,
+    )
+}
+
+/// 每輪一次。沒有待處理的請求時只讀取，不占用 SQLite 寫鎖。
+pub fn apply_queued(db: &Connection) -> Result<(), StoreError> {
+    if schema(db)? < 8 || !db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM pauses WHERE applied_seq IS NULL AND closed_seq IS NULL)"
+    )?.query_row([],|r|r.get::<_,bool>(0))? {
+        return Ok(());
+    }
+    immediate(db, |tx| {
+        match require_no_release_switch(tx) {
+            Err(StoreError::ReleaseSwitchInProgress) => return Ok(()),
+            other => other?,
+        }
+        let queued = tx
+            .prepare(
+                "SELECT claim_id,repo,opened_seq,reason IS NOT NULL FROM pauses
+            WHERE applied_seq IS NULL AND closed_seq IS NULL ORDER BY opened_seq",
+            )?
+            .query_map([], |r| {
+                Ok((key(r)?, r.get::<_, i64>(2)?, r.get::<_, bool>(3)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let now = current_unix_seconds();
+        let mut held = BTreeSet::new();
+        for (scope, request, pause) in queued {
+            let seq = allocate_seq(tx)?;
+            if pause {
+                held.insert(scope.clone());
+            } else {
+                held.remove(&scope);
+                let [id, repo] = ids(&scope);
+                tx.execute(
+                    "UPDATE pauses SET closed_seq=?3 WHERE applied_seq IS NOT NULL
+                    AND closed_seq IS NULL AND (claim_id=?1 OR repo=?2)",
+                    params![id, repo, seq],
+                )?;
+            }
+            tx.execute(
+                "UPDATE pauses SET applied_seq=?2,applied_unix=?3,
+                closed_seq=CASE WHEN reason IS NULL THEN ?2 END WHERE opened_seq=?1",
+                params![request, seq, now],
+            )?;
+            notify(
+                tx,
+                match &scope {
+                    PauseKey::Claim(id) => Some(id),
+                    PauseKey::Repo(_) => None,
+                },
+                now,
+            )?;
+        }
+        // 同批已恢復者不撤銷預留，也不改變原合併位置。
+        for scope in held {
+            release_ready(tx, &scope, now)?;
+        }
+        Ok(())
     })
 }
 
@@ -254,13 +320,11 @@ pub(super) fn close_claim(
     tx: &Transaction<'_>,
     claim: &ClaimId,
     seq: i64,
-    now: i64,
 ) -> Result<(), StoreError> {
     if schema(tx)? >= 8 {
         tx.execute(
-            "UPDATE pauses SET closed_seq=?2, closed_unix=?3, closed_by='core'
-            WHERE claim_id=?1 AND closed_seq IS NULL",
-            params![claim.as_ref(), seq, now],
+            "UPDATE pauses SET closed_seq=?2 WHERE claim_id=?1 AND closed_seq IS NULL",
+            params![claim.as_ref(), seq],
         )?;
     }
     Ok(())

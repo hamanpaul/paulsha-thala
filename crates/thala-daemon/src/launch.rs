@@ -242,9 +242,6 @@ pub fn launch_ready_jobs_with_runtime_timeout(
         if daemon_shutdown_requested() {
             break;
         }
-        if thala_store::write::pauses::is_paused(connection, &job.claim).map_err(store_io)? {
-            continue;
-        }
         let scoped = match claim_repo_config(connection, config, &job.claim) {
             Ok(scoped) => scoped,
             Err(error) => {

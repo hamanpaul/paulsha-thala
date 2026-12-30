@@ -3927,41 +3927,33 @@ fn cascade_rollback_state(conn: &Connection, claims: &[ClaimId]) -> Vec<String> 
 }
 
 #[test]
-fn paused_child_defers_parent_done_and_all_sibling_closures_until_resume() {
+fn parent_done_ends_both_queued_and_applied_child_pauses() {
     use thala_domain::projection::PauseKey;
     use thala_store::write::pauses;
-    for integrated in [true, false] {
-        let family = family("pause-family", &["research", "other"]);
-        let conn = family.conn();
-        let parent = &family.parent.facts.claim.id;
-        let child = family.child("research");
-        let other = family.child("other");
-        let done = Closure::Done(integrate(
-            &family,
-            if integrated {
-                &["other", "research"]
-            } else {
-                &["other"]
-            },
-        ));
-        let scope = PauseKey::Claim(child.clone());
-        pauses::pause(conn, &scope, "cli", "確認結果").unwrap();
-        let before = facts_seq(conn);
-        let result = write::close_claim(conn, parent, &done, 5_000, 60);
-        assert!(matches!(result, Err(StoreError::ClaimPaused)), "{result:?}");
-        assert_eq!(facts_seq(conn), before);
-        for id in [parent, &child, &other] {
-            assert_eq!(closure_columns(conn, id), (None, None, None));
-        }
-        assert!(pauses::resume(conn, &scope, "cli", None).unwrap().changed);
-        write::close_claim(conn, parent, &done, 5_100, 60).unwrap();
-        assert_eq!(closure_columns(conn, parent).0.as_deref(), Some("done"));
-        assert_eq!(closure_columns(conn, &other).0.as_deref(), Some("done"));
+    let family = family("pause-family", &["research", "other"]);
+    let conn = family.conn();
+    let done = Closure::Done(integrate(&family, &["research", "other"]));
+    let pause_child = |name| {
+        pauses::pause(
+            conn,
+            &PauseKey::Claim(family.child(name)),
+            "cli",
+            "確認結果",
+        )
+        .unwrap()
+    };
+    pause_child("research");
+    pauses::apply_queued(conn).unwrap();
+    pause_child("other");
+    assert!(pauses::is_paused(conn, &family.child("research")).unwrap());
+    write::close_claim(conn, &family.parent.facts.claim.id, &done, 5_000, 60).unwrap();
+    for name in ["research", "other"] {
         assert_eq!(
-            closure_columns(conn, &child).0.as_deref(),
-            Some(if integrated { "done" } else { "reject" })
+            closure_columns(conn, &family.child(name)).0.as_deref(),
+            Some("done")
         );
     }
+    assert!(pauses::active(conn, None).unwrap().is_empty());
 }
 
 #[test]

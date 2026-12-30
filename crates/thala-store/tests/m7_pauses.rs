@@ -62,7 +62,7 @@ use common::m3::{dispatch_record, seeded_m3};
 use thala_domain::ids::{ClaimId, Seq};
 use thala_domain::job::JobIsolation;
 use thala_domain::merge_queue::MergeQueueEvent;
-use thala_domain::projection::PauseKey;
+use thala_domain::projection::{PauseAction, PauseKey, PauseState};
 use thala_store::merge_queue;
 use thala_store::write::{self, pauses::*, DispatchOutcome};
 
@@ -83,6 +83,8 @@ fn overlapping_pauses_are_idempotent_and_cannot_resume_a_newer_pause() {
     .is_err());
     let first = pause(&db, &claim, "cli", "最初原因").unwrap();
     assert!(first.changed);
+    assert_eq!(first.active[0].state, PauseState::Queued);
+    assert!(!is_paused(&db, &f.claim.id).unwrap());
     let seq = first.active[0].opened_seq;
     let changes = || {
         db.query_row("SELECT total_changes()", [], |r| r.get::<_, u64>(0))
@@ -94,19 +96,36 @@ fn overlapping_pauses_are_idempotent_and_cannot_resume_a_newer_pause() {
     assert_eq!(again.active, first.active);
     assert_eq!(writes, changes());
     assert_eq!(pause(&db, &repo, "cli", "維護").unwrap().active.len(), 2);
+    apply_queued(&db).unwrap();
+    assert!(active(&db, None)
+        .unwrap()
+        .iter()
+        .all(|p| p.state == PauseState::Paused));
     let still = resume(&db, &claim, "cli", None).unwrap();
     assert!(still.changed);
-    assert_eq!(still.active.len(), 1);
-    assert_eq!(still.active[0].scope, repo);
+    assert_eq!(still.active.len(), 3);
+    assert_eq!(still.active[2].action, PauseAction::Resume);
+    assert_eq!(still.active[2].state, PauseState::Queued);
     let writes = changes();
     assert!(!resume(&db, &claim, "cli", Some(seq)).unwrap().changed);
     assert_eq!(writes, changes());
     pause(&db, &claim, "cli", "第二次").unwrap();
     assert!(resume(&db, &claim, "cli", Some(seq)).is_err());
-    assert_eq!(
-        resume(&db, &repo, "cli", None).unwrap().active[0].scope,
-        claim
-    );
+    resume(&db, &repo, "cli", None).unwrap();
+    apply_queued(&db).unwrap();
+    let remaining = active(&db, None).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].scope, claim);
+    assert_eq!(remaining[0].reason.as_deref(), Some("第二次"));
+    let applied: Vec<i64> = db
+        .prepare("SELECT applied_seq FROM pauses ORDER BY opened_seq")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(applied.len(), 5);
+    assert!(applied.windows(2).all(|pair| pair[0] < pair[1]));
     assert!(is_paused(&db, &f.claim.id).unwrap());
     write::cancel_claim(&db, &f.claim.id, "撤回", 42, 0).unwrap();
     assert!(active(&db, None).unwrap().is_empty());
@@ -114,7 +133,9 @@ fn overlapping_pauses_are_idempotent_and_cannot_resume_a_newer_pause() {
     assert!(facts::witness_check(&db).unwrap().is_empty());
     assert!(facts::mutation_audit_findings(&db).unwrap().is_empty());
     assert!(db.execute("DELETE FROM pauses", []).is_err());
-    assert!(db.execute("UPDATE pauses SET closed_by='x'", []).is_err());
+    assert!(db
+        .execute("UPDATE pauses SET applied_seq=9999", [])
+        .is_err());
 }
 
 #[test]
@@ -138,11 +159,15 @@ fn pause_releases_ready_and_queue_position_without_spending_a_retry() {
     let first = queue()[0].ready_seq;
     let job = dispatch_record(&f, &budget, "paused", 1);
     write::dispatch_job(&db, &job, 8, 10).unwrap();
-    assert!(pause(&db, &repo, "cli", "確認")
-        .unwrap()
-        .pending
-        .jobs
-        .is_empty());
+    pause(&db, &repo, "cli", "先確認").unwrap();
+    resume(&db, &repo, "cli", None).unwrap();
+    apply_queued(&db).unwrap();
+    assert!(active(&db, None).unwrap().is_empty());
+    assert_eq!(queue()[0].ready_seq, first);
+    assert!(facts::load_claim_facts(&db, id).unwrap().jobs[0].current);
+    pause(&db, &repo, "cli", "確認").unwrap();
+    assert!(facts::load_claim_facts(&db, id).unwrap().jobs[0].current);
+    apply_queued(&db).unwrap();
     assert!(!write::begin_launch(&db, &job.job.r#ref, JobIsolation::UidSeparated).unwrap());
     let after = facts::load_claim_facts(&db, id).unwrap();
     assert!(!after.jobs[0].current);
@@ -156,12 +181,11 @@ fn pause_releases_ready_and_queue_position_without_spending_a_retry() {
         thala_domain::budget::LedgerKind::Release
     );
     let next = dispatch_record(&f, &budget, "resumed", 2);
-    assert_eq!(
-        write::dispatch_job(&db, &next, 8, 11).unwrap(),
-        DispatchOutcome::CapacityFull
-    );
-    assert!(queue().is_empty());
+    assert!(after.merge_queue.position.is_none());
     resume(&db, &repo, "cli", None).unwrap();
+    assert!(is_paused(&db, id).unwrap());
+    apply_queued(&db).unwrap();
+    assert!(!is_paused(&db, id).unwrap());
     assert!(queue()[0].ready_seq > first);
     assert_eq!(
         write::dispatch_job(&db, &next, 8, 12).unwrap(),
@@ -178,14 +202,22 @@ fn launch_committed_first_remains_reserved_until_confirmed_not_started() {
     assert!(write::begin_launch(&db, reference, JobIsolation::UidSeparated).unwrap());
     let scope = PauseKey::Claim(f.claim.id.clone());
     let receipt = pause(&db, &scope, "cli", "等待").unwrap();
-    assert_eq!(receipt.pending.jobs, std::slice::from_ref(reference));
-    assert!(!write::begin_launch(&db, reference, JobIsolation::UidSeparated).unwrap());
+    assert_eq!(
+        receipt.active[0].pending.jobs,
+        std::slice::from_ref(reference)
+    );
+    apply_queued(&db).unwrap();
+    assert_eq!(active(&db, None).unwrap()[0].state, PauseState::Waiting);
     let running = facts::load_claim_facts(&db, &f.claim.id).unwrap();
     assert_eq!(running.resources.subscription_reservations.len(), 1);
     assert!(running.resources.subscription_reservations[0]
         .released_seq
         .is_none());
     write::clear_launch_pending(&db, reference).unwrap();
+    assert!(
+        !write::begin_launch(&db, reference, JobIsolation::UidSeparated).unwrap(),
+        "確認程序未啟動後，不得重啟暫停範圍的 job"
+    );
     assert!(pending(&db, &scope).unwrap().jobs.is_empty());
     let current = facts::load_claim_facts(&db, &f.claim.id).unwrap();
     assert!(!current.jobs[0].current);
@@ -203,6 +235,8 @@ fn resume_leaves_drain_intact_and_release_switch_refuses_both_mutations() {
     gate(Drain, true);
     pause(&db, &repo, "cli", "檢查").unwrap();
     gate(ReleaseSwitch, true);
+    apply_queued(&db).unwrap();
+    assert!(!is_paused(&db, &f.claim.id).unwrap());
     assert!(matches!(
         resume(&db, &repo, "cli", None),
         Err(thala_store::connection::StoreError::ReleaseSwitchInProgress)
@@ -212,7 +246,10 @@ fn resume_leaves_drain_intact_and_release_switch_refuses_both_mutations() {
         Err(thala_store::connection::StoreError::ReleaseSwitchInProgress)
     ));
     gate(ReleaseSwitch, false);
+    apply_queued(&db).unwrap();
+    assert!(is_paused(&db, &f.claim.id).unwrap());
     resume(&db, &repo, "cli", None).unwrap();
+    apply_queued(&db).unwrap();
     let job = dispatch_record(&f, &budget, "after-resume", 1);
     assert_eq!(
         write::dispatch_job(&db, &job, 8, 20).unwrap(),

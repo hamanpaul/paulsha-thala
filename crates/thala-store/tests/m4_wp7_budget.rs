@@ -780,6 +780,7 @@ fn pause_before_launch_returns_api_budget_and_creates_no_usage() {
         "等候",
     )
     .unwrap();
+    thala_store::write::pauses::apply_queued(&db).unwrap();
     assert_eq!(
         load_api_budget_remaining_by_profile(&db).unwrap()["p"],
         Units(200)

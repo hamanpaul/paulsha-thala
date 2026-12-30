@@ -32,8 +32,6 @@ pub const BUSY_TIMEOUT_MS: u32 = 5000;
 /// store 層錯誤。
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
-    #[error("claim 或所屬 repo 已暫停")]
-    ClaimPaused,
     /// 底層 SQLite 錯誤。
     #[error("sqlite 錯誤：{0}")]
     Sqlite(#[from] rusqlite::Error),

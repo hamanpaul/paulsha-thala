@@ -2886,10 +2886,6 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
                 failure: GitOperationFailure::ExpectedTargetMismatch { actual },
                 ..
             }) => target_moved_to = Some(actual.clone()),
-            Some(GitOperationResult::Failed {
-                failure: GitOperationFailure::ProviderRejected { code, .. },
-                ..
-            }) if code == crate::git_operation::MERGE_PAUSED => {}
             Some(GitOperationResult::Failed { .. }) => {
                 merge_reconciliation = Some(MergeReconciliation::NotInHistory)
             }

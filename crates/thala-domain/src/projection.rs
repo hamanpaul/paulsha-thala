@@ -21,21 +21,54 @@ use crate::workflow::{ComparisonSchedule, KindParams, Workflow, WorkflowIdentity
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PauseKey {
     Claim(ClaimId),
     Repo(RepoId),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PauseState {
+    Queued,
+    Waiting,
+    Paused,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PauseAction {
+    Pause,
+    Resume,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PausePendingRecord {
+    pub jobs: Vec<JobRef>,
+    pub git_operations: Vec<crate::ids::OperationId>,
+}
+
+impl PausePendingRecord {
+    pub fn is_empty(&self) -> bool {
+        self.jobs.is_empty() && self.git_operations.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PauseRecord {
     pub scope: PauseKey,
+    pub action: PauseAction,
+    pub state: PauseState,
     pub opened_seq: Seq,
     pub opened_unix: u64,
     pub opened_by: String,
-    pub reason: String,
+    pub reason: Option<String>,
+    pub applied_seq: Option<Seq>,
+    pub applied_unix: Option<u64>,
+    pub pending: PausePendingRecord,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

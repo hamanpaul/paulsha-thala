@@ -3090,8 +3090,10 @@ fn load_latest_snapshots(
         let mut rows = statement.query([kind_name.as_str()])?;
         while let Some(row) = rows.next()? {
             let id: String = row.get(0)?;
-            if matches!(kind, SnapshotKind::PullRequest | SnapshotKind::ProviderStatus)
-                && !crate::forge::snapshot_matches_repo(connection, &id, claim.repo.as_ref())?
+            if matches!(
+                kind,
+                SnapshotKind::PullRequest | SnapshotKind::ProviderStatus
+            ) && !crate::forge::snapshot_matches_repo(connection, &id, claim.repo.as_ref())?
             {
                 continue;
             }

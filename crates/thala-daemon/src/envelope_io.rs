@@ -7,6 +7,8 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 
 pub const MAX_ENVELOPE_BYTES: usize = 4 * 1024 * 1024;
+// baseline 每個 tracked 檔案一筆，與 launch、terminal 等固定大小的輸入分開限制。
+const MAX_BASELINE_BYTES: usize = 256 * 1024 * 1024;
 
 /// Distinguishes the temporaries of every write this process makes, even when writers share a
 /// target concurrently.
@@ -187,6 +189,13 @@ pub fn read_json<T: DeserializeOwned>(path: impl AsRef<Path>) -> io::Result<T> {
     serde_json::from_slice(&bytes).map_err(invalid_data)
 }
 
+pub(crate) fn read_baseline_json(
+    runtime_dir: &Path,
+) -> io::Result<Vec<thala_domain::job::TrackedFileBaseline>> {
+    let bytes = read_limited_nofollow(&runtime_dir.join("baseline.json"), MAX_BASELINE_BYTES)?;
+    serde_json::from_slice(&bytes).map_err(invalid_data)
+}
+
 pub fn read_limited_nofollow(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
     with_limited_nofollow(path, limit, |reader, len| {
         let mut bytes = Vec::with_capacity(len);
@@ -337,6 +346,28 @@ fn invalid_data(error: impl std::fmt::Display) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn m7_large_baseline_still_has_a_size_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        File::create(dir.path().join("baseline.json"))
+            .unwrap()
+            .set_len(MAX_BASELINE_BYTES as u64 + 1)
+            .unwrap();
+        let error = read_baseline_json(dir.path()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("size limit"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn m7_large_baseline_refuses_a_symlink_to_valid_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("other.json");
+        fs::write(&target, b"[]").unwrap();
+        std::os::unix::fs::symlink(target, dir.path().join("baseline.json")).unwrap();
+        assert!(read_baseline_json(dir.path()).is_err());
+    }
 
     #[cfg(unix)]
     #[test]

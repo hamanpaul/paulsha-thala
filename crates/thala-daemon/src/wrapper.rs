@@ -1392,7 +1392,7 @@ fn measure_worktree_as_current_uid(
         git_bin,
     };
     let baseline: Option<Vec<TrackedFileBaseline>> = if launch.checkout_baseline_digest.is_some() {
-        match crate::envelope_io::read_json(runtime_dir.join("baseline.json")) {
+        match crate::envelope_io::read_baseline_json(runtime_dir) {
             Ok(baseline) => Some(baseline),
             Err(error) => {
                 diagnostics.push(format!(

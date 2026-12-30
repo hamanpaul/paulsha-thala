@@ -29,6 +29,7 @@
 - Linux 的 agent job 每秒回收已結束的孤兒程序，保留仍在執行的程序及直接子程序的結束碼。回收失敗時只記錄一次，job 繼續執行。
 - `thala-ctl` 任一路徑無法量測時，對執行中的服務開啟 `HostDiskLow`，回報第一條失敗路徑並以 `FAILED`（退出碼 4）結束。兩種 `doctor` 都依序列出各路徑可用量，量不到時顯示 `avail=unknown`。
 - F-CHD12 測試使用各自的 Git 物件目錄。Python gate 納入 wp4a2 回歸，只有需要 Cargo 產物的案例在缺少該產物時明確略過，仍由 Rust 測試執行。
+- 大型 repo 的 reviewer 與 gate 共用 256 MiB 的 baseline 讀取上限。無法量測 BuildId 時保留歷史、不自動重試，並在 status 與 doctor 顯示原因。
 
 ## [0.0.3] - 2026-12-30
 

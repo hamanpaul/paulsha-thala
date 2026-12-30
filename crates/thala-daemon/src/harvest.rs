@@ -466,9 +466,19 @@ fn harvest_job_with_throttle_fence(
             Seq(0),
         )
     };
+    // 可讀的 baseline 也不能代替失敗的 worktree 量測。確實量到不同的 tree 或
+    // tracked 檔案變更時，仍依原來的契約違規規則處理。
+    let location_failed = terminal
+        .as_ref()
+        .and_then(|t| t.build_location.as_ref())
+        .is_some_and(|location| {
+            !location.measured_with_isolated_git
+                || !location.cwd_in_worktree
+                || !location.worktree_fresh_at_launch
+        });
     if job.input.expected_build.is_some()
         && result.binding.actual_build.is_none()
-        && baseline_failed
+        && (baseline_failed || location_failed)
         && matches!(
             result.outcome,
             JobOutcome::Completed { .. } | JobOutcome::Failed(FailureClass::ProcessCrash)
@@ -1531,11 +1541,7 @@ pub(crate) fn job_output_doctor_entries(
         facts::visit_job_results(connection, &claim.id, &mut |result| {
             if let Some(stage) = measured.get(&result.binding.job) {
                 // 同一 stage 後來已有新結果時，不再提示先前的量測失敗。
-                if matches!(
-                    result.outcome,
-                    JobOutcome::Failed(FailureClass::ExecutorConfig)
-                ) && result.binding.actual_build.is_none()
-                {
+                if result.failed_to_measure_build() {
                     failed_measurements.insert(stage, result.binding.job.clone());
                 } else {
                     failed_measurements.remove(stage);

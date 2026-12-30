@@ -1486,6 +1486,7 @@ fn measure_worktree_as_current_uid(
         }
         None => None,
     };
+    let tracked_measured = current.is_some();
     let tracked_matches_baseline = match (baseline, current) {
         (Some(mut before), Some(mut after)) => {
             let mismatches = baseline_mismatch_paths(&mut before, &mut after);
@@ -1535,7 +1536,9 @@ fn measure_worktree_as_current_uid(
             input: launch.build_input.unwrap_or(BuildInputKind::NoCandidate),
             gate_job,
             mutating_job: !gate_job && launch.persona == Persona::Builder,
-            measured_with_isolated_git: head_tree.is_some() && launch_tree.is_some(),
+            measured_with_isolated_git: head_tree.is_some()
+                && launch_tree.is_some()
+                && (tracked_measured || (!gate_job && launch.persona == Persona::Builder)),
             cwd_in_worktree,
             worktree_fresh_at_launch,
             tracked_matches_baseline,

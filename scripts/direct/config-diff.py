@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""upgrade-runtime 成功後，比對兩版出貨預設與已安裝設定。只讀取 JSON。"""
+"""為 upgrade-runtime 比對兩版出貨預設與已安裝設定。只讀取 JSON。"""
 import json
 from pathlib import Path
 import re

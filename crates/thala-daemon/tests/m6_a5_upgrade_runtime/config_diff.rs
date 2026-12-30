@@ -280,6 +280,34 @@ fn upgrade_distinguishes_empty_fields_null_and_false_and_skips_removed_tables() 
 }
 
 #[test]
+fn upgrade_shows_new_required_fields_if_the_switched_runtime_cannot_start() {
+    for case in ["backup", "up", "doctor"] {
+        let (f, out) = run_configured(case, true, |root| {
+            shipped(root, OLD, "daemon.default.json", &json!({}));
+            shipped(
+                root,
+                NEW,
+                "daemon.default.json",
+                &json!({"gate_timeout_secs":7200}),
+            );
+        });
+        let report = text(&out);
+        assert_eq!(out.status.code(), Some(4), "{report}");
+        assert!(
+            report.starts_with("FAILED ") && !log(&f).contains("exec drain --reopen"),
+            "{report}"
+        );
+        let switched = case != "backup";
+        assert_eq!(report.contains("rollback-runtime"), switched, "{report}");
+        assert_eq!(
+            report.contains("設定新增 gate_timeout_secs 未設定 → 7200"),
+            switched,
+            "{report}"
+        );
+    }
+}
+
+#[test]
 fn upgrade_missing_or_malformed_defaults_is_advisory_and_does_not_guess() {
     for bad in [None, Some("private-invalid"), Some("[]")] {
         let report = upgrade(json!({}), |root| {

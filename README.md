@@ -92,7 +92,7 @@ target/debug/thala-daemon --config "$HOME/.config/thala/daemon.json"
 
 ### 直接部署換版時核對設定
 
-Linux 同 UID 直接部署換版前，先更新主機端的 `thala-ctl` 及同版的 `scripts/direct/`。單 repo 和多 repo 都用 `thala-ctl upgrade-runtime <image>`。升級成功後，命令會對照兩版出貨預設和目前的 `daemon.json`，列出新版新增但尚未設定的欄位，以及仍沿用舊預設的變更。例如可能看到以下提示。
+Linux 同 UID 直接部署換版前，先更新主機端的 `thala-ctl` 及同版的 `scripts/direct/`。單 repo 和多 repo 都用 `thala-ctl upgrade-runtime <image>`。命令會對照兩版出貨預設和目前的 `daemon.json`，列出新版新增但尚未設定的欄位，以及仍沿用舊預設的變更。切換 runtime 後，即使新版未能啟動也看得到提示。例如可能看到以下兩項。
 
 ```text
 設定新增 toolchain_executables.rustfmt 未設定 → （已隱藏）

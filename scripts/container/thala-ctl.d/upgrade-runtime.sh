@@ -2,7 +2,7 @@
 # 直接部署升級：停止服務前保留備份與退回所需紀錄。
 thala_ctl_direct_upgrade_runtime() {
   if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
-    echo 'OK upgrade-runtime <image> [--force]：備份並升級 runtime'
+    echo 'OK upgrade-runtime <image> [--force]：備份並升級 runtime，提示設定差異'
     return 0
   fi
   local image="${1:-}" force=false ctl output rc previous runtime image_id release old_versions new_versions versions labels freeze seq=0 owned=false state_root release_root previous_release backup builtin note
@@ -35,6 +35,11 @@ PY
   labels=$(docker image inspect --format '{{json .Config.Labels}}' "$image") || { echo 'FAILED 無法讀取 image labels'; return 4; }
   freeze=$("$ctl" exec trial freeze status 2>&1) || { echo 'REFUSED 無法核對凍結狀態'; return 3; }
   thala_ctl_trial_freeze_absent "$freeze" || { echo 'REFUSED 試跑凍結期間不可升級'; return 3; }
+  # 排空前先比對，避免延長停機。切換後才提示，包含新版因缺少欄位而無法啟動的情況。
+  local changes
+  changes=$(python3 -I "${BASH_SOURCE[0]%/*}/../../direct/config-diff.py" \
+    "$THALA_DIRECT_CONFIG" "$THALA_DIRECT_RUN_DIR" "$THALA_DIRECT_RUNTIMES" "$previous" "$runtime" 2>/dev/null) \
+    || changes='無法比對設定，請手動核對 daemon.json 與出貨預設。'
   local -a drain=(exec drain --reason upgrade)
   [[ "$force" == true ]] || drain+=(--wait --timeout "${THALA_DRAIN_TIMEOUT:-120}")
   output=$("$ctl" "${drain[@]}" 2>&1) || { rc=$?; thala_ctl_image_result "$rc" '排空失敗；未停止服務' "$output"; return "$rc"; }
@@ -64,13 +69,13 @@ PY
   output=$(thala_ctl_direct_systemctl stop "$THALA_DIRECT_UNIT" 2>&1) || { thala_ctl_image_result 4 "停止服務失敗；$note" "$output"; return 4; }
   output=$(thala_ctl_direct_wait_stopped 2>&1) || { thala_ctl_image_result 4 "等待服務停止失敗；$note" "$output"; return 4; }
   output=$(thala_ctl_runtime_switch "$runtime" 2>&1) || { thala_ctl_image_result 4 "切換 runtime 失敗；$note" "$output"; return 4; }
-  output=$("$ctl" up --resume-fresh 2>&1) || { thala_ctl_image_result 4 "啟動失敗；$note" "$output"; return 4; }
-  output=$(thala_ctl_wait_release_settled "$builtin" 2>&1) || { thala_ctl_image_result 4 "release 未收斂；$note" "$output"; return 4; }
+  output=$("$ctl" up --resume-fresh 2>&1) || { thala_ctl_image_result 4 "啟動失敗；$note" "$output" "$changes"; return 4; }
+  output=$(thala_ctl_wait_release_settled "$builtin" 2>&1) || { thala_ctl_image_result 4 "release 未收斂；$note" "$output" "$changes"; return 4; }
   output=$(thala_ctl_doctor_strict_settle) || {
     local report
     report=$("$ctl" exec doctor --json 2>&1) || true
     printf '%s\n' "$report" | sed 's/^/  /' >&2
-    thala_ctl_image_result 4 "doctor 失敗；$note" "$output"; return 4
+    thala_ctl_image_result 4 "doctor 失敗；$note" "$output" "$changes"; return 4
   }
   note='Drain 非本次開啟，保留'
   if [[ "$owned" == true ]]; then
@@ -80,15 +85,10 @@ PY
       if [[ "$rc" == 3 ]]; then
         note='Drain 身分已變更或已關閉，保留現狀'
       else
-        thala_ctl_image_result 4 "重開 Drain 失敗；備份=$backup；下一步：thala-ctl rollback-runtime；Drain 保持" "$output"; return 4
+        thala_ctl_image_result 4 "重開 Drain 失敗；備份=$backup；下一步：thala-ctl rollback-runtime；Drain 保持" "$output" "$changes"; return 4
       fi
     }
     [[ "$rc" == 3 ]] || note='Drain 已重開'
   fi
-  # 比對失敗只提示，不能改變升級結果或把設定內容、路徑帶進輸出。
-  local changes
-  changes=$(python3 -I "${BASH_SOURCE[0]%/*}/../../direct/config-diff.py" \
-    "$THALA_DIRECT_CONFIG" "$THALA_DIRECT_RUN_DIR" "$THALA_DIRECT_RUNTIMES" "$previous" "$runtime" 2>/dev/null) \
-    || changes='無法比對設定，請手動核對 daemon.json 與出貨預設。'
   thala_ctl_image_result 0 "runtime=$runtime；備份=$backup；$note" "image labels=$labels" "$versions" "$changes" "$output"
 }

@@ -90,7 +90,7 @@ C9 跨程序測試預設以 `test-installer-process-clock` 逐次回覆第 9 步
 
 2026-12-29 的 owner 裁決允許在維持 F-C9-19 目的且能測紅時縮短實等。F-CHD12 登記的變動限於 `c9_engine_process_entry`、`c9_restart_check_window_uses_adapter_period_other_process` 和 `c9_restart_check_window_observes_full_thirty_seconds` 三個既有測試。測試收集條件不變。用 `test-installer-probes` 驗證 29 秒提早完成會使完整觀察及最後一次探測失敗，只略過終點探測則只會使最後一次探測失敗。用 `test-historical-assertions` 核對既有測試的完整變更紀錄。
 
-R105-F6 寫鎖、替換安裝、關機確認與 RC 外連判定沿用相同做法，未另有裁決。四組都保留實等案例，發版前與 `test-github-backoff-wall`、`test-installer-process` 一併執行：`test-stall-wall`、`test-installer-wall`、`test-shutdown-wall`、`test-regressions-rc-wall`。
+owner 已於 2026-12-30 追認 R105-F6 資料庫寫鎖、替換安裝、關機確認與 RC 外連判定四組測試以測試時鐘縮短等待。四組都保留實等案例 `test-stall-wall`、`test-installer-wall`、`test-shutdown-wall`、`test-regressions-rc-wall`，發版前必須與 `test-github-backoff-wall`、`test-installer-process` 一併執行。
 
 僅在 test-support 的安裝測試資料讀取端，若剛開啟的 `writer.json` 沒有任何位元組，等 1 毫秒後從同一個已核對的檔案再讀一次。`test-installer-pid` 驗證寫入完成、仍空白、格式錯誤、路徑遭替換與符號連結的行為。
 

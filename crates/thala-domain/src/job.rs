@@ -367,6 +367,45 @@ pub enum JobOutcome {
     Failed(FailureClass),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuilderBlockerKind {
+    SpecConflict,
+    NotFixableByFileChanges,
+}
+
+/// builder 只回報修復限制，不替主 agent 改判 finding。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BuilderBlocker {
+    pub kind: BuilderBlockerKind,
+    pub evidence: crate::ids::EvidenceId,
+    pub finding: String,
+    pub reason: crate::ids::NonEmptyString,
+}
+
+impl JobOutcome {
+    /// 只有明確的結構化回報才交主 agent，summary 仍只用於顯示。
+    pub fn builder_blocker(&self) -> Option<BuilderBlocker> {
+        let Self::Completed { payload } = self else {
+            return None;
+        };
+        let value = payload.get("blocker")?;
+        if payload
+            .as_object()?
+            .keys()
+            .any(|key| !matches!(key.as_str(), "blocker" | "summary"))
+            || payload
+                .get("summary")
+                .is_some_and(|summary| !summary.is_string())
+        {
+            return None;
+        }
+        let blocker = BuilderBlocker::deserialize(value).ok()?;
+        (!blocker.finding.trim().is_empty()).then_some(blocker)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JobResult {

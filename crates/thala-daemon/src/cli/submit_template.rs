@@ -130,14 +130,16 @@ pub(super) fn expand(
 impl Template {
     // 只補不存在的欄位。null、false、0 和空集合都交由既有型別照原值解析。
     fn fill(self, mut input: Value, branch: Option<&str>) -> Result<SubmitRecord, CliError> {
-        let generated = format!("claim-{}", Digest::of(&input));
+        if input.get("claim").is_none() {
+            let digest = Digest::of(&input).to_string();
+            input["claim"] = json!(format!("claim-{}", &digest[..16]));
+        }
         let fields = input
             .as_object_mut()
             .ok_or(CliError::Input("送件須為 JSON 物件"))?;
         let claim = fields
-            .entry("claim")
-            .or_insert(json!(generated))
-            .as_str()
+            .get("claim")
+            .and_then(Value::as_str)
             .ok_or(CliError::Input("claim 格式錯誤"))?
             .to_owned();
         let target = fields

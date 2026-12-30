@@ -146,8 +146,10 @@ fn preview_resolves_only_the_named_repo_by_criterion_id_without_a_database() {
         site.put(repo, &defaults);
         let input = request(repo);
         let record = site.preview(&input);
-        let claim = format!("claim-{}", thala_domain::digest::Digest::of(&input));
+        let digest = thala_domain::digest::Digest::of(&input).to_string();
+        let claim = format!("claim-{digest:.16}");
         assert_eq!(record["claim"], claim);
+        assert_eq!(record["claim"].as_str().unwrap().len(), 22);
         assert_eq!(record["budget"]["id"], format!("budget-{claim}"));
         assert_eq!(record["spec"]["id"], format!("spec-{claim}"));
         assert_eq!(record["repo"], repo);

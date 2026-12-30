@@ -65,7 +65,8 @@ fn reject_and_cancel_are_visible_even_when_view_is_open() {
         panic!("status reply")
     };
     let value = serde_json::to_value(&reply.claims[0]).unwrap();
-    assert_eq!(value["closed"], false);
+    assert_eq!(value["closed"], true);
+    assert_eq!(value["view_stale"], false);
     assert_eq!(value["closure"]["reject"]["reason"], "cancelled");
     assert!(value["closure"]["reject"]["decided_by"]
         .as_str()

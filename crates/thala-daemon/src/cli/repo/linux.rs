@@ -43,23 +43,23 @@ struct Applied {
 fn applied(config: &DaemonConfig) -> Result<[RepoConfigRecord; 2], CliError> {
     let dir = Path::new(&config.paths.state_dir);
     let read = |name: &str, lock: &str| {
-        // 舊程序留下的 tick 不能當作載入成功。
-        let file = File::open(dir.join(lock)).map_err(|_| {
-            CliError::Rejected("請先確認 daemon 與 Core 正在執行，若已變更全域設定請先重啟服務")
+        const OFFLINE: &str = "請先確認 daemon 與 Core 正在執行，若已變更全域設定請先重啟服務";
+        // 沒有回報時不碰單例鎖，避免恰好擋住服務啟動。舊 tick 仍須核對程序存活。
+        let applied = read_json::<Applied>(dir.join(name)).map_err(|error| {
+            CliError::Rejected(if error.kind() == std::io::ErrorKind::NotFound {
+                OFFLINE
+            } else {
+                "尚未取得 daemon 與 Core 的 repo 登記，請確認服務版本與啟動狀態"
+            })
         })?;
+        let file = File::open(dir.join(lock)).map_err(|_| CliError::Rejected(OFFLINE))?;
         if !matches!(
             file.try_lock_shared(),
             Err(std::fs::TryLockError::WouldBlock)
         ) {
-            return Err(CliError::Rejected(
-                "請先確認 daemon 與 Core 正在執行，若已變更全域設定請先重啟服務",
-            ));
+            return Err(CliError::Rejected(OFFLINE));
         }
-        read_json::<Applied>(dir.join(name))
-            .map(|s| s.repo_config)
-            .map_err(|_| {
-                CliError::Rejected("尚未取得 daemon 與 Core 的 repo 登記，請確認服務版本與啟動狀態")
-            })
+        Ok(applied.repo_config)
     };
     Ok([
         read("daemon-ready.json", "daemon.lock")?,

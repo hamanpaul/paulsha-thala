@@ -46,6 +46,10 @@ fn start(alpha: &TestRuntime, config: &DaemonConfig) -> (DaemonProcess, PathBuf)
 }
 
 fn add(path: &Path, beta: &TestRuntime) -> Output {
+    add_from(path, &beta.repo_dir)
+}
+
+fn add_from(path: &Path, source: &Path) -> Output {
     cli(
         path,
         &[
@@ -55,7 +59,7 @@ fn add(path: &Path, beta: &TestRuntime) -> Output {
             BETA,
             "--target-branch",
             "main",
-            beta.repo_dir.to_str().unwrap(),
+            source.to_str().unwrap(),
         ],
     )
 }
@@ -351,4 +355,71 @@ fn submit_holds_only_the_shared_config_lock_and_never_waits_for_the_repo() {
     let file = submit_file(&alpha, ALPHA, "shared-lock");
     let out = cli(&path, &["submit", "--file", file.to_str().unwrap()]);
     assert!(out.status.success(), "{out:?}");
+}
+
+#[test]
+fn interrupted_add_can_register_the_retained_checkout_then_sync_a_newer_upstream() {
+    let alpha = TestRuntime::new().unwrap();
+    let beta = TestRuntime::new().unwrap();
+    let (config, _) = setup(&alpha);
+    let (mut daemon, path) = start(&alpha, &config);
+    let original = fs::read(&path).unwrap();
+    let dest = alpha.root.path().join("git/team/beta");
+    let absent = alpha.root.path().join("private-source-do-not-print");
+    let missing = add_from(&path, &absent);
+    assert!(!String::from_utf8_lossy(&missing.stderr).contains("private-source-do-not-print"));
+    rejected(missing, "git ls-remote <來源>");
+    alpha
+        .git_fixture(&[
+            "clone",
+            "--no-local",
+            beta.repo_dir.to_str().unwrap(),
+            dest.to_str().unwrap(),
+        ])
+        .unwrap();
+    let inode = fs::metadata(&dest).unwrap().ino();
+    let tip = |repo: &Path| {
+        GitCli::open(repo)
+            .unwrap()
+            .resolve_ref("refs/heads/main")
+            .unwrap()
+            .unwrap()
+    };
+    let initial = tip(&dest);
+    beta.git_fixture(&["commit", "--allow-empty", "-qm", "upstream"])
+        .unwrap();
+    let upstream = tip(&beta.repo_dir);
+    assert_ne!(upstream, initial);
+    let result = add(&path, &beta);
+    let detail = String::from_utf8_lossy(&result.stderr);
+    for expected in [
+        "refs/heads/main",
+        initial.as_ref(),
+        upstream.as_ref(),
+        dest.to_str().unwrap(),
+        "sync-target",
+    ] {
+        assert!(detail.contains(expected), "{detail}");
+    }
+    rejected(result, "保留的 checkout 本身");
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert_eq!(tip(&dest), initial);
+    let retry = add_from(&path, &dest);
+    assert!(retry.status.success(), "{retry:?}");
+    wait(&mut daemon, || {
+        list(&path).matches("可派工=是").count() == 2
+    });
+    assert_eq!(tip(&dest), initial);
+    let sync = cli(
+        &path,
+        &[
+            "sync-target",
+            "--repo",
+            BETA,
+            beta.repo_dir.to_str().unwrap(),
+        ],
+    );
+    assert!(sync.status.success(), "{sync:?}");
+    assert_eq!(tip(&dest), upstream);
+    assert_eq!(fs::metadata(dest).unwrap().ino(), inode);
 }

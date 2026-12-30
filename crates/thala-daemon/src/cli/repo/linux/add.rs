@@ -81,9 +81,18 @@ fn seed(config: &DaemonConfig, id: &str, source: &str, existing: bool) -> Result
     if !output.status.success() {
         let detail = String::from_utf8_lossy(&output.stdout);
         return Err(if detail.starts_with("來源與 checkout 不符") {
-            CliError::ConfigRejected(detail.trim().to_owned())
+            let mut message = detail.trim().to_owned();
+            if existing {
+                if let Some(repo) = config.repos.iter().find(|r| r.repo_id == id) {
+                    message.push_str(&format!(
+                        "\n若尚未登記，核對後可用保留的 checkout 本身當來源重跑 repo add（{}），登記後再用 sync-target 快轉上游",
+                        repo.repo_dir
+                    ));
+                }
+            }
+            CliError::ConfigRejected(message)
         } else {
-            CliError::Rejected("種入或比對失敗，請核對來源、HEAD、分支與目錄")
+            CliError::Rejected("種入或比對失敗，請先執行 git ls-remote <來源> 檢查存取權、HEAD 與分支，再核對目的目錄")
         });
     }
     Ok(())

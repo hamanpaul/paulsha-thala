@@ -27,7 +27,24 @@ src=/srv/projects/beta
 
 `已登記` 表示 checkout 已種入且設定已換檔。`repo list` 顯示「待載入」時，等下一輪再查。待 daemon 與 Core 都已載入，確認新 repo 的分支及「可派工=是」後再送件。既有派工閘門不會自動解除，實際派工仍看 slot、quota 和 budget。若個別 checkout 損壞，依該列原因修復後再查，其他 repo 繼續執行。
 
-若有未套用的全域變更，先還原該變更或另排重啟。等鎖逾時或操作中斷時，先查 `repo list`，再用原參數重跑。保留的 checkout 會比對來源 HEAD、各分支 refs 與物件完整性。若不同，依印出的差異核對，勿刪除 checkout。更新既有分支請用[日常同步上游](#sync-target)。
+若有未套用的全域變更，先還原該變更或另排重啟。種入失敗時可先用 `git ls-remote "$src"` 檢查來源、存取權、HEAD 與分支。請勿貼出含憑證的輸出。
+
+### 中斷後從保留的 checkout 接續
+
+等鎖逾時或操作中斷時，先查 `repo list`。已登記就等兩個程序載入。尚未登記時用原參數重跑，指令會核對保留的 checkout 與來源的 HEAD、各分支 refs 和物件完整性。
+
+若 checkout 已放妥而上游又有新提交，重跑會列出兩端差異。先核對錯誤訊息裡的受管路徑、repo 身分及分支。確認要保留這份 checkout 時，**用它本身當來源重新登記**，再以原上游為來源[快轉受管分支](#sync-target)。以下接續上面的例子，請依實際路徑調整。
+
+```bash
+kept="$HOME/.local/share/thala/$instance/data/git/team/beta"
+git -C "$kept" show-ref --heads
+"$ctl" repo add --repo team/beta --target-branch main "$kept"
+"$ctl" repo list
+# 等待登記已載入
+"$ctl" sync-target --repo team/beta --branch main "$src"
+```
+
+若分支已分岔，保留受管提交，依同步章節核對差異，勿刪除或覆寫 checkout。強制結束也可能留下與目的目錄同層的 `.thala-add-*` 私有暫存目錄。確認沒有 `repo add` 正在執行、該目錄確屬中斷的種入且未被登記後，才逐一清除。不要用萬用字元批次刪除。
 
 ## 1. 記下原部署與目標
 

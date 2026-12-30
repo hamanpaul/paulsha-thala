@@ -6,7 +6,7 @@
 
 ## 1. 記下原部署與目標
 
-以該部署的非 root 帳號在對應版本的 Thala 原始碼根目錄操作。以下用 Bash，先依[直接部署布局](m6-design/wp-a0-direct-deploy.md)替換實際 instance 與路徑。`B` 要在這三個目錄之外，空間足夠且僅部署帳號能讀取。使用既有、可信任的 `ctl.env`，`thala-ctl` 會以 shell 載入它。
+以該部署的非 root 帳號在現役版本的 Thala 原始碼根目錄操作。以下用 Bash，先依[直接部署布局](m6-design/wp-a0-direct-deploy.md)替換實際 instance 與路徑。將 `m7_src` 設為與目標映像同一提交的完整原始碼根目錄。若現役版本已是該提交，可用 `m7_src="$PWD"`。`B` 要在這三個部署目錄之外，空間足夠且僅部署帳號能讀取。使用既有、可信任的 `ctl.env`，`thala-ctl` 會以 shell 載入它。
 
 ```bash
 set -euo pipefail
@@ -17,7 +17,11 @@ S="$HOME/.local/share/thala/$instance/data"
 P="$HOME/.local/share/thala/$instance/runtimes"
 B="$(mktemp -d "$HOME/thala-before-repos.XXXXXXXX")"
 export THALA_HOST_ENV="$C/ctl.env"
-ctl="$PWD/scripts/container/thala-ctl"
+ctl_before="$PWD/scripts/container/thala-ctl"
+ctl="$ctl_before"
+m7_src=/srv/src/thala-m7
+ctl_m7="$m7_src/scripts/container/thala-ctl"
+"$ctl_m7" seed-repo --help | grep -F -- '--repo ID'
 python3 -I scripts/direct/ctl-env.py check --instance "$instance" \
   --config "$C/daemon.json" --runtimes-dir "$P"
 "$ctl" preflight
@@ -162,6 +166,12 @@ PY
 
 ## 4. 轉換設定，只種入 beta
 
+先切換主機端的 `thala-ctl`，沿用原 instance 的 `THALA_HOST_ENV`。`upgrade-runtime` 不會更新步驟 1 的原始碼目錄。若仍用 0.0.2 或 0.0.3 的腳本，種入時會遇到 `seed-repo 未知參數 --repo`。
+
+```bash
+ctl="$ctl_m7"
+```
+
 保留 `daemon.json` 所有其他欄位，將頂層 `repo_id`、`repo_dir` 和可選的 `forge` 移到第一筆。加入非空的 `repos` 清單。以下為變動部分，範例路徑需換成實際的絕對路徑，JSON 不會展開環境變數。
 
 ```json
@@ -259,4 +269,4 @@ git -C "$beta" show refs/heads/main:.thala/gates/integration.json
 - 設定檢查失敗且尚未換檔時，保留舊設定。已換檔但新程式尚未寫入任何多 repo 狀態時，停機後可將備份的 `daemon.json` 以原權限放回，保留 beta checkout 供排查，再以原單 repo 設定檢查。
 - 已有多 repo 寫入時，若只想移除 beta，保留新版程式和歷史。確認 beta 無未結案 claim、未完成 git 操作及存留 worktree，排空停機後從 `repos` 移除 beta，保留 alpha 的清單形式與目錄，重做設定和啟動檢查。
 - 要退回 0.0.3 時，雖然 schema 沒有變更，舊程式無法解讀按 repo 區分的 gate 儲存鍵。先停止送件、排空停機，另存目前完整部署與操作紀錄，核對換版後發生的提交、合併和外部操作。還原會放棄備份以後的狀態，須取得資料損失的明確同意。將現有目錄移到保留位置，再將同一時間點的 `$B/config`、`$B/data`、`$B/runtimes` 與自訂備份各自還原到原絕對路徑，保留權限、連結和擁有者。只切回程式、只還原 SQLite 或刪除 beta 設定都不足以退版。若備份來自新版，另需有與 0.0.3 對應的完整備份才可退回。
-- 核對 `P/current`、原 HEAD、各目標分支、volume key、歷史 claim 與 `doctor --strict`。依原來服務狀態決定是否使用 `up --resume-fresh`，既有部署不可使用 `up --fresh` 重新初始化。未確認完整性或沒有可用備份時保持停機。
+- 還原步驟 3 的完整備份後，以 `ctl="$ctl_before"` 切回與備份對應的主機端工具。核對 `P/current`、原 HEAD、各目標分支、volume key、歷史 claim 與 `doctor --strict`。依原來服務狀態決定是否使用 `up --resume-fresh`，既有部署不可使用 `up --fresh` 重新初始化。未確認完整性或沒有可用備份時保持停機。

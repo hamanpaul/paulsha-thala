@@ -20,6 +20,8 @@
 
 ### Fixed
 
+- 補上多 repo 升級手冊中主機端 `thala-ctl` 的檢查與切換步驟，避免種入第二個 repo 時使用不支援 `--repo` 的舊腳本。
+
 - 修正 provider 冷卻時的選模紀錄，將限流與 5 小時額度耗盡分開記錄，保留既有改選與到期恢復行為。
 - Git 查詢暫時失敗時，Core 保留已核准的 plan 及預留中的 gate，恢復後沿用原有 attempt。確認 gate 來源 commit 或目標分支不存在時仍會重新規劃。
 - 主 agent 拒絕最終核准時，Core 記錄理由、以 reject 結案並釋放 merge queue，下一張 claim 可接續處理。

@@ -23,6 +23,7 @@ use crate::config::{DaemonConfig, ForgeAccessRecord};
 
 mod repos;
 pub use repos::{doctor_entries, request_manual_refresh};
+pub(crate) use repos::{enabled as forge_enabled, route as forge_route};
 
 #[cfg(test)]
 #[path = "../tests/m7_repo_forge/requests.rs"]

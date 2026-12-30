@@ -12,7 +12,7 @@ use std::io;
 use thala_domain::projection::{DoctorEntry, DoctorKind};
 use thala_store::connection::StoreError;
 
-fn enabled(access: &ForgeAccessRecord) -> bool {
+pub(crate) fn enabled(access: &ForgeAccessRecord) -> bool {
     access.hourly_request_limit > 0
         && access.repo_slug.split('/').count() == 2
         && access.repo_slug.split('/').all(|part| {
@@ -44,7 +44,7 @@ impl DaemonConfig {
 }
 
 /// 只信已登記的對應。舊 PR 與 M5 issue 只有 slug，須能唯一定位才可使用對應的憑證。
-fn route<'a>(config: &'a DaemonConfig, key: &ForgeObjectKey) -> Option<&'a str> {
+pub(crate) fn route<'a>(config: &'a DaemonConfig, key: &ForgeObjectKey) -> Option<&'a str> {
     let (repo_id, raw) = match key.repo_object() {
         Some((id, raw)) => (Some(id), raw),
         None => (None, key.0.as_str()),

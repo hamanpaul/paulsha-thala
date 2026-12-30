@@ -144,3 +144,60 @@ fn m7_gate_source_outside_target_history_still_requires_planning() {
         "{step:#?}"
     );
 }
+
+/// 前兩次查詢實際成功，直到試合併才無法啟動 Git。整輪推導不得寫入任何決定。
+#[cfg(unix)]
+#[test]
+fn m7_merge_preview_spawn_failure_after_successful_queries_aborts_claim_without_writes() {
+    use std::os::unix::fs::PermissionsExt;
+    let (fixture, connection, initial, _) = p9_ship_fixture();
+    let config = m4_fixture_config(&fixture, &initial);
+    let claim = &initial.claim.id;
+    thala_store::write::adopt_plan_with_review(
+        &connection,
+        initial.plan.as_ref().unwrap(),
+        &thala_domain::ids::DecisionId::from("m7-accepted-plan"),
+        None,
+        &|source| source == &initial.merge_queue.current_tip,
+    )
+    .unwrap();
+    // main 前進後，Core 要用 source 的 commit 試合併才能決定是否 resync。
+    fixture.commit_file("target.txt", b"target\n", "advance main");
+    let directory = tempfile::tempdir().unwrap();
+    let mut git = fixture.cli.clone();
+    git.git_bin = directory.path().join("git-wrapper");
+    std::fs::write(
+        &git.git_bin,
+        r#"#!/bin/sh
+git "$@" || exit $?
+echo "$*" >> "$0.log"
+case " $* " in
+  *" patch-id --stable "*) rm "$0" ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&git.git_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let changes = || {
+        connection
+            .query_row("SELECT total_changes()", [], |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
+    let before = changes();
+    let result = process_claim(
+        &connection,
+        &config,
+        RUNTIME,
+        JobIsolation::UidSeparated,
+        &mut git,
+        claim,
+        unix_now(),
+    );
+    let trace = std::fs::read_to_string(git.git_bin.with_extension("log")).unwrap();
+    assert!(trace.contains("refs/heads/main"), "{trace}");
+    assert!(trace.contains("merge-base --is-ancestor"), "{trace}");
+    assert!(!git.git_bin.exists(), "{trace}");
+    assert_eq!(changes(), before, "{trace}\n{result:?}");
+    let error = result.unwrap_err();
+    assert!(error.to_string().contains("merge-tree"), "{trace}\n{error}");
+}

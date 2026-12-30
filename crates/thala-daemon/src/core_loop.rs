@@ -30,7 +30,7 @@ use thala_domain::projection::TickStatsView;
 use thala_domain::ship_candidate::{ShipCandidate, TargetTip};
 use thala_domain::skill::SkillListSnapshot;
 use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
-use thala_git::cli::GitCli;
+use thala_git::cli::{GitCli, GitCliError};
 use thala_store::connection::{Connection, StoreConnectionReceipt};
 use thala_store::write::DispatchRecord;
 
@@ -1209,11 +1209,9 @@ fn admit_merged_queue(connection: &Connection, facts: &ClaimFacts, git: &GitCli)
     else {
         return Ok(());
     };
-    let reconciliation = reconcile_merge(
-        operation,
-        ship,
-        &ConflictPreviewHistory::new(facts, git, Some(connection)),
-    );
+    let history = ConflictPreviewHistory::for_merge(facts, git, Some(connection), Some(operation));
+    let reconciliation = reconcile_merge(operation, ship, &history);
+    history.check_queries()?;
     let key = thala_store::merge_queue::key_for(
         facts.claim.repo.clone(),
         facts.claim.target_branch.clone(),
@@ -1567,11 +1565,8 @@ fn derive_core_step_for_tick_once(
             first
         }
     };
-    // GitHistoryPort 以空 tip 或 false 表示查無資料。查詢未執行時，這些值不可靠，
-    // 不能讓 PlanInvalid 取代預留中的 gate 或觸發重派，留給下一輪重新推導。
-    if let Some(error) = history.query_error.take() {
-        return Err(git_error(error));
-    }
+    // GitHistoryPort 的空值無法區分查無資料與查詢失敗。後者不得據以寫入，留給下一輪重新推導。
+    history.check_queries()?;
     if let Derivation::Continue(step) = &mut derivation {
         for trace in step.selection_traces.values_mut() {
             trace.excluded.extend(
@@ -1834,7 +1829,7 @@ static LOOKUP_FAILURES: std::sync::Mutex<LookupFailureLog> =
 
 struct ConflictPreviewHistory<'a> {
     git: &'a GitCli,
-    query_error: Cell<Option<thala_git::cli::GitCliError>>,
+    query_error: Cell<Option<GitCliError>>,
     scrub_environment: Option<&'a BTreeMap<String, String>>,
     connection: Option<&'a Connection>,
     merge_intent: io::Result<Option<thala_domain::merge_queue::MergeIntentRecord>>,
@@ -1857,13 +1852,7 @@ impl<'a> ConflictPreviewHistory<'a> {
             .iter()
             .filter(|operation| operation.kind == GitOperationKind::Merge)
             .max_by(|a, b| (a.requested_seq, &a.id).cmp(&(b.requested_seq, &b.id)));
-        let merge_intent = match (connection, operation) {
-            (Some(connection), Some(operation)) => {
-                thala_store::facts::load_merge_intent(connection, &operation.id)
-                    .map_err(store_error)
-            }
-            _ => Ok(None),
-        };
+        let mut history = Self::for_merge(facts, git, connection, operation);
         let resolution_ship_ids = facts
             .candidates
             .iter()
@@ -1872,7 +1861,7 @@ impl<'a> ConflictPreviewHistory<'a> {
                 _ => None,
             })
             .collect::<std::collections::BTreeSet<_>>();
-        let unverified_conflict_trees = facts
+        history.unverified_conflict_trees = facts
             .ship_candidates
             .iter()
             .filter(|ship| ship.conflict.is_some() && resolution_ship_ids.contains(&ship.id))
@@ -1882,10 +1871,9 @@ impl<'a> ConflictPreviewHistory<'a> {
                     .iter()
                     .find(|candidate| candidate.id == ship.source)
                     .and_then(|candidate| {
-                        <GitCli as thala_domain::ports::GitHistoryPort>::commit_of_candidate(
-                            git,
-                            &candidate.identity,
-                        )
+                        history
+                            .query(git.candidate_commit_query(&candidate.identity))
+                            .flatten()
                     })
                     .and_then(|source| {
                         if connection.is_some_and(|connection| {
@@ -1893,11 +1881,10 @@ impl<'a> ConflictPreviewHistory<'a> {
                         }) {
                             return None;
                         }
-                        git.form_ship_candidate_preview_with_conflicts(
+                        history.query(git.form_ship_candidate_preview_with_conflicts(
                             &source,
                             &ship.expected_target.commit,
-                        )
-                        .ok()
+                        ))
                     })
                     .is_some_and(|(tree, conflict)| {
                         tree == ship.result_tree && conflict == ship.conflict
@@ -1905,13 +1892,29 @@ impl<'a> ConflictPreviewHistory<'a> {
                 (!valid).then(|| ship.result_tree.clone())
             })
             .collect();
+        history
+    }
+
+    fn for_merge(
+        facts: &ClaimFacts,
+        git: &'a GitCli,
+        connection: Option<&'a Connection>,
+        operation: Option<&GitOperation>,
+    ) -> Self {
+        let merge_intent = match (connection, operation) {
+            (Some(connection), Some(operation)) => {
+                thala_store::facts::load_merge_intent(connection, &operation.id)
+                    .map_err(store_error)
+            }
+            _ => Ok(None),
+        };
         Self {
             git,
             query_error: Cell::new(None),
             scrub_environment: None,
             connection,
             merge_intent,
-            unverified_conflict_trees,
+            unverified_conflict_trees: BTreeSet::new(),
             claim: facts.claim.id.clone(),
             candidate_ids: facts
                 .candidates
@@ -1919,6 +1922,24 @@ impl<'a> ConflictPreviewHistory<'a> {
                 .map(|candidate| (candidate.identity.clone(), candidate.id.clone()))
                 .collect(),
         }
+    }
+
+    fn record_error(&self, error: GitCliError) {
+        self.query_error
+            .set(self.query_error.take().or(Some(error)));
+    }
+
+    fn query<T>(&self, result: Result<T, GitCliError>) -> Option<T> {
+        result.map_err(|error| self.record_error(error)).ok()
+    }
+
+    fn check_queries(&self) -> io::Result<()> {
+        if let Err(error) = &self.merge_intent {
+            return Err(io::Error::other(error.to_string()));
+        }
+        self.query_error
+            .take()
+            .map_or(Ok(()), |error| Err(git_error(error)))
     }
 }
 
@@ -1928,10 +1949,8 @@ impl thala_domain::ports::GitHistoryPort for ConflictPreviewHistory<'_> {
         _repo: &thala_domain::ids::RepoId,
         branch: &thala_domain::ids::BranchName,
     ) -> thala_domain::ids::CommitId {
-        self.git.branch_tip(branch).unwrap_or_else(|error| {
-            self.query_error.set(Some(error));
-            thala_domain::ids::CommitId::from("")
-        })
+        self.query(self.git.branch_tip(branch))
+            .unwrap_or_else(|| thala_domain::ids::CommitId::from(""))
     }
 
     fn contains(
@@ -1940,23 +1959,24 @@ impl thala_domain::ports::GitHistoryPort for ConflictPreviewHistory<'_> {
         branch: &thala_domain::ids::BranchName,
         commit: &thala_domain::ids::CommitId,
     ) -> bool {
-        self.git
-            .branch_contains(branch, commit)
-            .unwrap_or_else(|error| {
-                self.query_error.set(Some(error));
-                false
-            })
+        self.query(self.git.branch_contains(branch, commit))
+            .unwrap_or(false)
     }
 
     fn tree_of(&self, commit: &thala_domain::ids::CommitId) -> Option<thala_domain::ids::TreeId> {
-        thala_domain::ports::GitHistoryPort::tree_of(self.git, commit)
+        // reconcile_merge 在 contains 成功後要求一定有 tree。查詢失敗時以空值維持
+        // 該契約，check_queries 會在寫入前捨棄整次推導。
+        Some(
+            self.query(self.git.tree_id_of(commit))
+                .unwrap_or_else(|| thala_domain::ids::TreeId::from("")),
+        )
     }
 
     fn parents(
         &self,
         commit: &thala_domain::ids::CommitId,
     ) -> Option<Vec<thala_domain::ids::CommitId>> {
-        thala_domain::ports::GitHistoryPort::parents(self.git, commit)
+        self.query(self.git.parents_checked(commit)).flatten()
     }
 
     fn relation_to_tip(
@@ -1965,7 +1985,14 @@ impl thala_domain::ports::GitHistoryPort for ConflictPreviewHistory<'_> {
         branch: &thala_domain::ids::BranchName,
         commit: &thala_domain::ids::CommitId,
     ) -> thala_domain::ports::Relation {
-        thala_domain::ports::GitHistoryPort::relation_to_tip(self.git, repo, branch, commit)
+        use thala_domain::ports::Relation;
+        if self.tip(repo, branch) == *commit {
+            Relation::IsTip
+        } else if self.contains(repo, branch, commit) {
+            Relation::Ancestor
+        } else {
+            Relation::NotInHistory
+        }
     }
 
     fn merge_preview(
@@ -1974,21 +2001,23 @@ impl thala_domain::ports::GitHistoryPort for ConflictPreviewHistory<'_> {
         source: &thala_domain::ids::CommitId,
         strategy: thala_domain::ship_candidate::MergeStrategy,
     ) -> thala_domain::ports::MergePreview {
+        let empty = || thala_domain::ports::MergePreview {
+            result_tree: thala_domain::ids::TreeId::from(""),
+            conflicts: Vec::new(),
+        };
         if self
             .connection
             .is_some_and(|connection| !crate::gates::git_effects_open(connection).unwrap_or(false))
         {
-            return thala_domain::ports::MergePreview {
-                result_tree: thala_domain::ids::TreeId::from(""),
-                conflicts: Vec::new(),
-            };
+            return empty();
         }
-        thala_domain::ports::GitHistoryPort::merge_preview(self.git, target, source, strategy)
+        self.query(self.git.merge_preview_checked(target, source, strategy))
+            .unwrap_or_else(empty)
     }
 
     fn find_by_expected_result(
         &self,
-        repo: &thala_domain::ids::RepoId,
+        _repo: &thala_domain::ids::RepoId,
         branch: &thala_domain::ids::BranchName,
         expected_target: &thala_domain::ids::CommitId,
         expected_source: Option<&thala_domain::ids::CommitId>,
@@ -2002,30 +2031,36 @@ impl thala_domain::ports::GitHistoryPort for ConflictPreviewHistory<'_> {
             .ok()?
             .as_ref()
             .map(|intent| ExpectedResult::MergeCommit(intent.planned_commit.clone()));
-        thala_domain::ports::GitHistoryPort::find_by_expected_result(
-            self.git,
-            repo,
+        self.query(self.git.find_by_expected_result_checked(
             branch,
             expected_target,
             expected_source,
             strategy,
             intent_result.as_ref().unwrap_or(expected),
-        )
+        ))
+        .flatten()
     }
 
     fn commit_of_candidate(
         &self,
         candidate: &thala_domain::candidate::CandidateIdentity,
     ) -> Option<thala_domain::ids::CommitId> {
-        thala_domain::ports::GitHistoryPort::commit_of_candidate(self.git, candidate)
+        self.query(self.git.candidate_commit_query(candidate))
+            .flatten()
     }
 
     fn commit_of_candidate_checked(
         &self,
         candidate: &thala_domain::candidate::CandidateIdentity,
     ) -> Result<Option<thala_domain::ids::CommitId>, String> {
-        let result =
-            thala_domain::ports::GitHistoryPort::commit_of_candidate_checked(self.git, candidate);
+        // R102-F20 已把正常啟動後的掃描錯誤轉為 Waiting 診斷。程序無法啟動則中止整輪。
+        let result = self.git.candidate_commit_query(candidate).map_err(|error| {
+            let message = error.to_string();
+            if matches!(error, GitCliError::Start { .. }) {
+                self.record_error(error);
+            }
+            message
+        });
         let candidate_id = self
             .candidate_ids
             .iter()
@@ -2057,7 +2092,14 @@ impl thala_domain::ports::GitHistoryPort for ConflictPreviewHistory<'_> {
         auto_merge: &thala_domain::ids::TreeId,
         resolved: &thala_domain::ids::TreeId,
     ) -> thala_domain::ship_candidate::ResolutionDiff {
-        thala_domain::ports::GitHistoryPort::resolution_diff(self.git, auto_merge, resolved)
+        self.resolution_diff_checked(auto_merge, resolved)
+            .unwrap_or_else(|_| thala_domain::ship_candidate::ResolutionDiff {
+                regions: vec![thala_domain::ship_candidate::DiffRegion {
+                    file: String::new(),
+                    start: 0,
+                    end: 0,
+                }],
+            })
     }
 
     fn resolution_diff_checked(
@@ -2071,6 +2113,7 @@ impl thala_domain::ports::GitHistoryPort for ConflictPreviewHistory<'_> {
             ));
         }
         thala_domain::ports::GitHistoryPort::resolution_diff_checked(self.git, auto_merge, resolved)
+            .inspect_err(|error| self.record_error(GitCliError::History(error.clone())))
     }
 
     fn changed_paths(
@@ -2078,11 +2121,11 @@ impl thala_domain::ports::GitHistoryPort for ConflictPreviewHistory<'_> {
         base: &thala_domain::ids::CommitId,
         commit: &thala_domain::ids::CommitId,
     ) -> Option<std::collections::BTreeSet<String>> {
-        thala_domain::ports::GitHistoryPort::changed_paths(self.git, base, commit)
+        self.query(self.git.touched_paths(commit, base))
     }
 
     fn reachable(&self, commit: &thala_domain::ids::CommitId) -> Option<bool> {
-        thala_domain::ports::GitHistoryPort::reachable(self.git, commit)
+        self.query(self.git.reachable_checked(commit))
     }
 }
 
@@ -3126,14 +3169,11 @@ fn reconcile_pending_git_operations_with_state(
             // A durable intent identifies the exact CAS commit. A different commit with
             // the same tree and parents cannot settle it (D-15 / m4-wp9-r10 (a)). Keep
             // M1's expected-tree recovery only for operations without an M4 intent.
-            let mut reconciliation_operation = operation.clone();
-            if let Some(intent) = thala_store::facts::load_merge_intent(connection, &operation.id)
-                .map_err(store_error)?
-            {
-                reconciliation_operation.expected_result =
-                    Some(ExpectedResult::MergeCommit(intent.planned_commit));
-            }
-            let result = match reconcile_merge(&reconciliation_operation, ship, git) {
+            let history =
+                ConflictPreviewHistory::for_merge(facts, git, Some(connection), Some(operation));
+            let reconciliation = reconcile_merge(operation, ship, &history);
+            history.check_queries()?;
+            let result = match reconciliation {
                 MergeReconciliation::Done { .. }
                 | MergeReconciliation::ReceiptMissingRecovered { .. } => {
                     // Keep the missing-receipt V8 path observable, while settling the requested

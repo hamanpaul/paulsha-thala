@@ -44,13 +44,16 @@ fn applied(config: &DaemonConfig) -> Result<[RepoConfigRecord; 2], CliError> {
     let dir = Path::new(&config.paths.state_dir);
     let read = |name: &str, lock: &str| {
         // 舊程序留下的 tick 不能當作載入成功。
-        let file = File::open(dir.join(lock))
-            .map_err(|_| CliError::Rejected("請先確認 daemon 與 Core 正在執行"))?;
+        let file = File::open(dir.join(lock)).map_err(|_| {
+            CliError::Rejected("請先確認 daemon 與 Core 正在執行，若已變更全域設定請先重啟服務")
+        })?;
         if !matches!(
             file.try_lock_shared(),
             Err(std::fs::TryLockError::WouldBlock)
         ) {
-            return Err(CliError::Rejected("請先確認 daemon 與 Core 正在執行"));
+            return Err(CliError::Rejected(
+                "請先確認 daemon 與 Core 正在執行，若已變更全域設定請先重啟服務",
+            ));
         }
         read_json::<Applied>(dir.join(name))
             .map(|s| s.repo_config)
@@ -145,31 +148,38 @@ fn list(config: &DaemonConfig, path: &Path) -> Result<String, CliError> {
     for repo in config.registrations() {
         let id = &repo.repo_id;
         let dir = Path::new(&repo.repo_dir);
-        let state = match &running {
-            Err(error) => error.message().to_owned(),
-            Ok(records) if records.iter().any(|r| r.global != current.global) => RESTART.to_owned(),
-            Ok(records)
-                if records
-                    .iter()
-                    .any(|r| r.repos.get(id) != current.repos.get(id)) =>
-            {
-                "待載入".to_owned()
+        let state = (|| -> Result<(), String> {
+            let records = running
+                .as_ref()
+                .map_err(|error| error.message().to_owned())?;
+            if records.iter().any(|r| r.global != current.global) {
+                return Err(RESTART.into());
             }
-            _ => match config.for_repo(id) {
-                Err(error) => format!("checkout 無法使用，{error}"),
-                Ok(_) => match checkout(&repo) {
-                    Err(CliError::IoAt { stage, detail }) => format!("{stage}失敗，{detail}"),
-                    Err(error) => error.message().to_owned(),
-                    Ok(_) if crate::gates::RepoAccess::try_acquire(dir, true).is_none() => {
-                        "同步中或等待同步驗證".into()
-                    }
-                    Ok(_) if !allowed => "派工閘門已關閉".into(),
-                    Ok(_) => "已載入".into(),
-                },
-            },
-        };
+            if records
+                .iter()
+                .any(|r| r.repos.get(id) != current.repos.get(id))
+            {
+                return Err("待載入".into());
+            }
+            config
+                .for_repo(id)
+                .map_err(|error| format!("checkout 無法使用，{error}"))?;
+            let _lock =
+                crate::gates::RepoAccess::try_acquire(dir, true).ok_or("同步中或等待同步驗證")?;
+            checkout(&repo).map_err(|error| match error {
+                CliError::IoAt { stage, detail } => format!("{stage}失敗，{detail}"),
+                error => error.message().to_owned(),
+            })?;
+            if !allowed {
+                return Err("派工閘門已關閉".into());
+            }
+            Ok(())
+        })();
         let branch = repo.target_branch.as_deref().unwrap_or("依 claim");
-        let yes = if state == "已載入" { "是" } else { "否" };
+        let (yes, state) = match &state {
+            Ok(()) => ("是", "已載入"),
+            Err(reason) => ("否", reason.as_str()),
+        };
         rows.push(format!(
             "repo={id} target_branch={branch} 可派工={yes} 狀態={state}"
         ));

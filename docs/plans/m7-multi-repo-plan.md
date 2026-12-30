@@ -6,7 +6,7 @@
 
 ## 設定與升級
 
-實際升級請依[同 UID 直接部署操作手冊](../m7-multi-repo-upgrade.md)排空、備份、加入第二個 repo 並檢查。手冊附有 Rust 與 Python 的 gate 範例及退回步驟。
+實際升級請依[同 UID 直接部署操作手冊](../m7-multi-repo-upgrade.md)線上加入第二個 repo 並檢查。手冊另附 Rust 與 Python 的 gate 範例、離線備份及退回步驟。
 
 `daemon.json` 的全域設定不變。新格式以非空的 `repos` 清單取代頂層 `repo_id`、`repo_dir`、`forge`。以下只列變動欄位。
 
@@ -20,7 +20,7 @@
 ```
 
 - `claim.repo` 精確對應穩定的 `repo_id`，沿用既有名稱或 `owner/name`。不以陣列位置、目錄或 forge 推斷身分。拒絕重複識別、路徑重疊、混用新舊設定和未登記的 repo。指定 `target_branch` 時只接受該分支，省略時沿用 claim 的分支。每筆可單獨設定既有格式的 `forge`。
-- 舊檔原樣啟動，保留舊路徑與舊版空識別行為。要加入第二個 repo 時先停止派工、收完執行中的 job、備份，再將原 repo 的欄位原值移入清單，加入第二筆並以 `seed-repo --repo beta` 種入。既有 claim、queue、git 操作、合併紀錄都不改寫。若舊識別為空，須先核對歷史 claim 的 repo，禁止猜測或自動改名。
+- 舊檔原樣啟動，保留舊路徑與舊版空識別行為。直接部署以 `repo add` 轉換原登記並種入第二筆。若要保留退回舊版的能力，轉換前先按手冊離線備份。既有 claim、queue、git 操作、合併紀錄都不改寫。若舊識別為空，須先核對歷史 claim 的 repo，禁止猜測或自動改名。
 - 直接部署將新 checkout 放在部署根目錄下的 `git/<repo_id>`，容器對應 `/git/<repo_id>`。清單模式在 `worktree_root/.repos/<repo_id>/` 與 `isolation_root/.repos/<repo_id>/` 下分開管理各 repo。舊 claim 識別不可用點開頭，升級後依資料庫登記的 repo 在原路徑清理舊 worktree，原根目錄的未登記目錄仍按原規則隔離。worktree 等待 job 結束、收取和產物保存、解除引用，不套用 candidate ref 的保留秒數。設定與種入都拒絕 checkout 和全域受管資料路徑重疊，包含符號連結別名。另拒絕路徑跳脫與共用 Git 物件庫造成的交叉寫入。舊單 repo 不搬目錄。未指定 repo 的操作若無法唯一定位則拒絕。
 
 ## 權責與資料庫
@@ -47,7 +47,7 @@
 - 開放容器多 repo 前，需補齊多 UID 下各 repo 的掛載、擁有者與 worktree 權限檢查，讓備份及還原涵蓋所有 checkout 與同一時間點的 SQLite，再以兩個 repo 跑完容器種入、啟動、派工、收取、重啟、合併與清理。
 
 - 沿用全域派工順序與現有上限，不另設權重或保留額度。僅在沒有未結案 claim、未完成 git 操作及存留 worktree 時允許離線移除 repo，保留歷史資料。最終核准拒絕時結案，其他問題的拒絕語意另案處理。
-- 首輪以停止派工後離線修改設定為限。下節提議開放直接部署線上增減 repo。權重配置、每 repo 授權範本管理可後續處理。跨 repo 的單一 claim、跨主機執行與分散式狀態不在本次範圍。
+- 直接部署線上增減 repo 的步驟見下節。權重配置、每 repo 授權範本管理可後續處理。跨 repo 的單一 claim、跨主機執行與分散式狀態不在本次範圍。
 
 ## T8 線上新增與移除 repo
 
@@ -60,7 +60,7 @@
 
 ### 指令與生效時點
 
-- `thala-ctl repo add --repo ID [--target-branch BRANCH] <來源>` 先用現有[設定檢查](../../crates/thala-daemon/src/config.rs)核對識別、路徑、分支及物件庫隔離。沿用 [seed-repo](../../scripts/container/thala-ctl.d/seed-repo.py) 在同檔案系統的私有暫存目錄種入，只處理新 repo。比對來源 HEAD、分支 refs、指定目標並通過 `git fsck` 後，才將 checkout 放到 `git/<repo_id>` 並公布設定。省略目標時沿用 claim 的分支。
+- `thala-ctl repo add --repo ID [--target-branch BRANCH] <來源>` 先用現有[設定檢查](../../crates/thala-daemon/src/config.rs)核對識別、路徑、分支及物件庫隔離。沿用 [seed-repo](../../scripts/container/thala-ctl.d/seed-repo.py) 在同檔案系統的私有暫存目錄種入，只處理新 repo。可用 `--forge-config FILE` 帶入單一 `forge` 物件。比對來源 HEAD、分支 refs、指定目標並通過 `git fsck` 後，才將 checkout 放到 `git/<repo_id>` 並公布設定。省略目標時沿用 claim 的分支。
 - 首次新增依[手冊第 3、4 節](../m7-multi-repo-upgrade.md)核對全部歷史，再把頂層 `repo_id`、`repo_dir`、可選的 `forge` 原值移到第一筆，保留其餘欄位。舊識別為空時，只採用能與原 checkout 核對的唯一非空歷史識別。無歷史須先由管理者明定原識別，歸屬有疑義就保留原設定。原 repo 不搬、不重種、不釘新分支。舊 job 按原登記路徑收取與清理，新 worktree 才走 `.repos/<repo_id>`。
 - `thala-ctl repo remove --repo ID` 只取消登記。鎖內核對該 repo 的未結案 claim、未完成 git 操作及存留 worktree（SQLite 登記、Git 清單與實體目錄，含舊路徑，排除主 checkout）。任一存在就列出識別或路徑並拒絕，無法查明也拒絕。保留 checkout 及全部歷史。清單剩一筆仍用清單，拒絕移除最後一筆，以符合非空約束。
 - `thala-ctl repo list` 列出每個已登記 repo 的目標分支或「依 claim」、狀態、可否派工與阻擋原因。daemon 與 Core 在既有的 `daemon-ready.json` 和 `core-tick.json` 各自回報已套用的登記摘要。任一方尚未套用的新 repo 顯示「待載入」，兩方均套用後再依服務、派工閘門、checkout 及同步狀態判斷可否派工。實際名額和 budget 仍由派工時檢查。
@@ -71,7 +71,6 @@
 2. 公布設定時才短暫取得設定目錄的排他鎖，避免兩個寫入者互相覆蓋。鎖內重讀原檔、比對起始版本並重查條件，版本已變就重試。`submit` 自核對最新登記到提交完成持有該目錄的共享鎖。送件先完成時移除會看見 claim，移除先完成時送件會被拒絕。種入與網路操作都在鎖外。
 3. 沿用 [JSON 原子換檔](../../crates/thala-daemon/src/envelope_io.rs)流程，在設定檔同目錄以原擁有者、`0600` 寫入暫存檔，驗證、同步檔案、`rename`、同步父目錄。換檔前失敗保留原檔。若已放妥 checkout，重跑須核對來源、refs 與完整性才可沿用，衝突不覆寫。以 `rename` 為提交點。換檔後若中斷，重跑先讀現況，已達相同結果即成功，避免回蓋後續變更。
 4. 每個程序每輪固定使用一份已驗證設定，只允許登記增減及首次格式轉換。讀取失敗或夾帶全域變更就保留上次有效設定、回報原因並重試。取得 repo 鎖後再核對目前登記，過期的操作留待下一輪，特別防止舊單 repo 模式把新 repo 的 job 送到原 checkout。既有 job 照常收取。
-
 5. `add` 與 `remove` 在建立目錄、種入或備份前，先比對設定檔與兩個程序回報的全域設定摘要，公布前再確認一次。若已有尚未生效的全域變更，拒絕並提示先重啟。新 repo 的 checkout 無法使用時，逐一列出原因，其他 repo 照常派工、收取與合併。
 6. 移除後保留歷史查詢，候選 refs 及磁碟回收只走已登記 checkout。重開同一工作項目是再提交 claim，未登記時明確拒絕。若重新加入同一 ID，沿用原 checkout 與歷史，核對來源 HEAD 與分支 refs，列出不符的 ref 及兩端版本，禁止覆寫或重種。
 

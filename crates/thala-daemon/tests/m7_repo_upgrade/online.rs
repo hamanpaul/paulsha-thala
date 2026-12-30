@@ -321,3 +321,34 @@ fn unnamed_single_repo_requires_unique_history_and_matching_checkout() {
         1
     );
 }
+
+fn submit_file(runtime: &TestRuntime, repo: &str, claim: &str) -> PathBuf {
+    let file = common::cli::write_submit(runtime, claim, true).unwrap();
+    let mut record: SubmitRecord = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    record.repo = repo.into();
+    record.target_branch = "main".into();
+    record.authorization.same_uid_opt_in = true;
+    fs::write(&file, serde_json::to_vec(&record).unwrap()).unwrap();
+    file
+}
+
+#[test]
+fn submit_holds_only_the_shared_config_lock_and_never_waits_for_the_repo() {
+    let alpha = TestRuntime::new().unwrap();
+    let beta = TestRuntime::new().unwrap();
+    let (config, _) = setup(&alpha);
+    let (mut daemon, path) = start(&alpha, &config);
+    let guard = fs::File::open(alpha.repo_dir.join(".git")).unwrap();
+    guard.try_lock().unwrap();
+    let added = add(&path, &beta);
+    assert!(added.status.success(), "{added:?}");
+    wait(&mut daemon, || {
+        list(&path).contains("repo=team/beta target_branch=main 可派工=是")
+    });
+    assert!(list(&path).contains("repo=team/alpha target_branch=依 claim 可派工=否"));
+    let reader = fs::File::open(path.parent().unwrap()).unwrap();
+    reader.try_lock_shared().unwrap();
+    let file = submit_file(&alpha, ALPHA, "shared-lock");
+    let out = cli(&path, &["submit", "--file", file.to_str().unwrap()]);
+    assert!(out.status.success(), "{out:?}");
+}

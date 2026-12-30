@@ -185,9 +185,11 @@ fn m7_repo_launch_wrapper_uses_only_its_claim_checkout() {
         let launch: LaunchRecord =
             serde_json::from_slice(&fs::read(runtime.join("launch.json")).unwrap()).unwrap();
         let worktree = PathBuf::from(launch.worktree_path.unwrap());
-        assert!(
-            worktree.starts_with(Path::new(&site.config.paths.worktree_root).join(&repo.repo_id))
-        );
+        let expected = site.config.for_repo(&repo.repo_id).unwrap();
+        assert_eq!(scoped.paths.worktree_root, expected.paths.worktree_root);
+        assert_eq!(scoped.paths.isolation_root, expected.paths.isolation_root);
+        assert!(Path::new(&scoped.paths.worktree_root).ends_with(&repo.repo_id));
+        assert!(worktree.starts_with(&scoped.paths.worktree_root));
         assert_eq!(worktree.join("beta.txt").exists(), index == 1);
         assert!(worktree.join("builder-output.txt").is_file());
     }

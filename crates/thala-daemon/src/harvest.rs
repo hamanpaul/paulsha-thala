@@ -938,7 +938,8 @@ fn validate_builder_blocker(
         return;
     };
     if let JobOutcome::Completed { payload } = outcome {
-        let reason = crate::feedback::scrub(blocker.reason.as_str(), &BTreeMap::new());
+        let mut reason = crate::feedback::scrub(blocker.reason.as_str().trim(), &BTreeMap::new());
+        crate::feedback::truncate(&mut reason, 2_000);
         payload["blocker"]["reason"] = serde_json::Value::String(reason);
     }
 }

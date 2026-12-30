@@ -421,6 +421,7 @@ enum TickGit<'a> {
     Repos(
         &'a DaemonConfig,
         BTreeMap<&'a str, (Option<&'a str>, GitCli)>,
+        BTreeSet<String>,
     ),
 }
 
@@ -440,6 +441,7 @@ impl<'a> TickGit<'a> {
                 .ok_or_else(|| io::Error::other("缺少單 repo 的 Git checkout"));
         }
         let mut repos = BTreeMap::new();
+        let mut messages = BTreeSet::new();
         for repo in &config.repos {
             let id = repo.repo_id.as_str();
             match config
@@ -449,10 +451,12 @@ impl<'a> TickGit<'a> {
                 Ok(git) => {
                     repos.insert(id, (repo.target_branch.as_deref(), git));
                 }
-                Err(error) => eprintln!("repo={id} 無法開啟 checkout，暫停處理：{error}"),
+                Err(error) => {
+                    messages.insert(format!("repo={id} 無法開啟 checkout，暫停處理：{error}"));
+                }
             }
         }
-        Ok(Self::Repos(config, repos))
+        Ok(Self::Repos(config, repos, messages))
     }
 
     fn for_claim(
@@ -461,16 +465,16 @@ impl<'a> TickGit<'a> {
     ) -> Option<(&mut GitCli, crate::gates::RepoAccess)> {
         let (git, enabled, config) = match self {
             Self::Single(git, enabled) => (&mut **git, *enabled, None),
-            Self::Repos(config, repos) => {
+            Self::Repos(config, repos, messages) => {
                 let Some((_, git)) = repos.get_mut(claim.repo.as_ref()).filter(|(branch, _)| {
                     !branch.is_some_and(|expected| expected != claim.target_branch.as_ref())
                 }) else {
                     // 已取消登記的結案歷史正常保留，不能每輪清理都報錯。
                     if claim.closure.is_none() {
-                        eprintln!(
+                        messages.insert(format!(
                             "repo={} claim {} 的目標未登記或 checkout 暫時無法讀取",
                             claim.repo, claim.id
-                        );
+                        ));
                     }
                     return None;
                 };
@@ -511,6 +515,7 @@ fn run_tick_with_timing<'a>(
     restore_expired_authorizations(connection, now)?;
     let open_claims = thala_store::facts::load_open_claims(connection).map_err(store_error)?;
     let mut checkouts = TickGit::open(config, git.into())?;
+    let mut messages = BTreeSet::new();
     // A claim that closed no longer needs its unreadable-tip state; dropping it here keeps the
     // set bounded by open claims and lets a reopened-then-unreadable claim print again.
     target_tips
@@ -522,10 +527,10 @@ fn run_tick_with_timing<'a>(
         }
         let claim_started = Instant::now();
         if !config.repo_id.is_empty() && claim.repo.as_ref() != config.repo_id {
-            eprintln!(
+            messages.insert(format!(
                 "claim {} 的 repo {} 與 daemon 的 repo id {} 不符，略過處理",
                 claim.id, claim.repo, config.repo_id
-            );
+            ));
             continue;
         }
         let Some((git, _access)) = checkouts.for_claim(claim) else {
@@ -537,7 +542,10 @@ fn run_tick_with_timing<'a>(
         // The tip sync must precede every loader of this claim's facts (bootstrap_gates included),
         // so facts and launch read the tip as of this tick.
         if let Err(error) = sync_target_tip(connection, git, claim, now, target_tips) {
-            eprintln!("目標分支 tip 同步失敗，claim {}：{error}", claim.id);
+            messages.insert(format!(
+                "目標分支 tip 同步失敗，claim {}：{error}",
+                claim.id
+            ));
             if !config.repos.is_empty() {
                 continue;
             }
@@ -546,13 +554,16 @@ fn run_tick_with_timing<'a>(
         if listed && target_tips.unreadable.contains(&claim.id) {
             continue;
         }
-        if let Err(error) = bootstrap_gates(connection, git, &claim.id, listed) {
-            eprintln!(
-                "repo={} claim {} 無法載入 gate：{error}",
-                claim.repo, claim.id
-            );
-            if listed {
-                continue;
+        match bootstrap_gates(connection, git, &claim.id, listed) {
+            Ok(warnings) => messages.extend(warnings),
+            Err(error) => {
+                messages.insert(format!(
+                    "repo={} claim {} 無法載入 gate：{error}",
+                    claim.repo, claim.id
+                ));
+                if listed {
+                    continue;
+                }
             }
         }
         if let Err(error) = process_claim(
@@ -565,11 +576,20 @@ fn run_tick_with_timing<'a>(
             now,
         ) {
             // A malformed claim must not stop other claims from progressing this tick.
-            eprintln!("Core could not reconcile claim {}: {error}", claim.id);
+            messages.insert(format!("Core 無法處理 claim {}：{error}", claim.id));
         }
         let claim_elapsed_ms = duration_millis(claim_started.elapsed());
         slowest_claim_ms.set(slowest_claim_ms.get().max(claim_elapsed_ms));
     }
+    // 同一輪的派工、清理及採納可能查找同一張 claim。只保留這輪仍有的問題，
+    // 結案或恢復正常後，下一次再出現相同訊息時會重新通知。
+    if let TickGit::Repos(_, _, checkout_messages) = &mut checkouts {
+        messages.append(checkout_messages);
+    }
+    for message in messages.difference(&target_tips.messages) {
+        eprintln!("{message}");
+    }
+    target_tips.messages = messages;
     if stop_requested(&config.paths.state_dir) {
         return Ok(());
     }
@@ -3874,9 +3894,9 @@ fn bootstrap_gates(
     git: &GitCli,
     claim: &thala_domain::ids::ClaimId,
     listed: bool,
-) -> io::Result<()> {
+) -> io::Result<Vec<String>> {
     let facts = thala_store::facts::load_claim_facts(connection, claim).map_err(store_error)?;
-    let (base, gates) = target_gates(git, &facts, listed)?;
+    let (base, gates, mut warnings) = target_gates(git, &facts, listed)?;
     for gate in gates {
         let record = GateRecord {
             content_digest: Digest::of(&gate),
@@ -3888,13 +3908,13 @@ fn bootstrap_gates(
             thala_store::write::insert_repo_gate(connection, &facts.claim.repo, &record)
                 .map_err(store_error)?;
         } else if let Err(error) = thala_store::write::insert_gate(connection, &record) {
-            eprintln!(
-                "gate bootstrap rejected .thala/gates/{}.json: {error}",
+            warnings.push(format!(
+                "claim {claim} 無法登記 gate .thala/gates/{}.json：{error}",
                 record.gate.id
-            );
+            ));
         }
     }
-    Ok(())
+    Ok(warnings)
 }
 
 /// Core 在寫入前核對同一份目標歷史。daemon 在啟動已派工的 job 前重讀，
@@ -3903,7 +3923,7 @@ pub(crate) fn target_gates(
     git: &GitCli,
     facts: &ClaimFacts,
     listed: bool,
-) -> io::Result<(thala_domain::ids::CommitId, Vec<Gate>)> {
+) -> io::Result<(thala_domain::ids::CommitId, Vec<Gate>, Vec<String>)> {
     let base = git
         .branch_tip(&facts.claim.target_branch)
         .map_err(git_error)?;
@@ -3914,6 +3934,7 @@ pub(crate) fn target_gates(
         )));
     }
     let mut gates = Vec::new();
+    let mut warnings = Vec::new();
     for path in git.list_tree_at(&base, ".thala/gates").map_err(git_error)? {
         let Some(filename) = path.strip_prefix(".thala/gates/") else {
             continue;
@@ -3932,7 +3953,7 @@ pub(crate) fn target_gates(
             Ok(gate) => gate,
             Err(error) if listed => return Err(io::Error::other(format!("{path}：{error}"))),
             Err(error) => {
-                eprintln!("{path}：{error}");
+                warnings.push(format!("{path}：{error}（claim {}）", facts.claim.id));
                 continue;
             }
         };
@@ -3945,7 +3966,7 @@ pub(crate) fn target_gates(
         }
         gates.push(gate);
     }
-    Ok((base, gates))
+    Ok((base, gates, warnings))
 }
 
 fn parse_gate_definition(expected_id: &str, bytes: &[u8]) -> io::Result<Gate> {
@@ -3973,6 +3994,7 @@ fn parse_gate_definition(expected_id: &str, bytes: &[u8]) -> io::Result<Gate> {
 #[derive(Default)]
 struct TargetTipWatch {
     unreadable: BTreeSet<thala_domain::ids::ClaimId>,
+    messages: BTreeSet<String>,
 }
 
 /// Keeps the claim's `GitTargetTip` snapshot equal to the live tip of its (repo, branch) every tick

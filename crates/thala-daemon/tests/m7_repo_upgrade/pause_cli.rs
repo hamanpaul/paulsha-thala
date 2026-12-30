@@ -14,7 +14,7 @@ fn pause_layers_before_first_view_match_online_and_offline() {
     let beta = TestRuntime::new().unwrap();
     let (mut config, _) = setup(&alpha);
     register_both(&mut config, &alpha, &beta);
-    let (daemon, path) = start(&alpha, &config);
+    let (mut daemon, path) = start(&alpha, &config);
     let path = &path;
     let id = "pause-test";
     let both = cli(
@@ -34,10 +34,19 @@ fn pause_layers_before_first_view_match_online_and_offline() {
             "維護",
             "--wait",
             "--timeout",
-            "0",
+            "20",
         ],
     );
-    assert!(first.contains("changed=true") && first.contains("等待完成"));
+    assert!(
+        first.contains("已排入 changed=true")
+            && first.contains("等待完成")
+            && first.contains("已暫停"),
+        "{first}"
+    );
+    let empty: serde_json::Value = serde_json::from_str(&ok(path, &["status"])).unwrap();
+    assert_eq!(empty["repo_pauses"][0]["scope"]["repo"], BETA);
+    assert_eq!(empty["repo_pauses"][0]["state"], "paused");
+    assert!(ok(path, &["status", "--text"]).contains("理由=維護"));
     let repos = list(path);
     assert!(
         repos.contains("repo=team/beta target_branch=main 可派工=否 狀態=已暫停"),
@@ -51,7 +60,19 @@ fn pause_layers_before_first_view_match_online_and_offline() {
 
     let file = submit_file(&alpha, BETA, id);
     ok(path, &["submit", "--file", file.to_str().unwrap()]);
-    ok(path, &["pause", "--claim", id, "--reason", "確認需求"]);
+    ok(
+        path,
+        &[
+            "pause",
+            "--claim",
+            id,
+            "--reason",
+            "確認需求",
+            "--wait",
+            "--timeout",
+            "20",
+        ],
+    );
     let same = ok(path, &["pause", "--claim", id, "--reason", "不同原因"]);
     assert!(
         same.contains("changed=false") && same.contains("確認需求") && !same.contains("不同原因")
@@ -70,6 +91,9 @@ fn pause_layers_before_first_view_match_online_and_offline() {
     assert_eq!(holds[0]["scope"]["repo"], BETA);
     assert_eq!(holds[1]["scope"]["claim"], id);
     assert_eq!(holds[1]["reason"], "確認需求");
+    assert_eq!(holds[1]["state"], "paused");
+    assert_eq!(holds[1]["action"], "pause");
+    assert!(holds[1]["applied_seq"].as_u64().unwrap() > holds[1]["opened_seq"].as_u64().unwrap());
     assert_eq!(
         holds[1]["opened_by"],
         format!("cli uid={}", fs::metadata(path).unwrap().uid())
@@ -86,9 +110,11 @@ fn pause_layers_before_first_view_match_online_and_offline() {
         "暫停序號已變更",
     );
     let resumed = ok(path, &["resume", "--repo", BETA]);
-    assert!(resumed.contains("仍暫停 claim=pause-test"));
-    assert!(list(path)
-        .contains("repo=team/beta target_branch=main 可派工=是 狀態=已載入 單獨暫停的 claim=1"));
+    assert!(resumed.contains("仍暫停 claim=pause-test") && resumed.contains("恢復 排隊中"));
+    wait(&mut daemon, || {
+        list(path)
+            .contains("repo=team/beta target_branch=main 可派工=是 狀態=已載入 單獨暫停的 claim=1")
+    });
     drop(daemon);
     let offline = status();
     assert_eq!(offline["degraded"], true);
@@ -108,6 +134,37 @@ fn pause_layers_before_first_view_match_online_and_offline() {
         ],
     );
     assert!(ok(path, &["resume", "--claim", id]).contains("changed=false"));
+    let resuming = next();
+    assert_eq!(resuming["pauses"][0]["state"], "paused");
+    assert_eq!(resuming["pauses"][1]["state"], "queued");
+    assert_eq!(resuming["pauses"][1]["action"], "resume");
+    assert_eq!(status()["claims"][0]["pauses"], resuming["pauses"]);
+
+    // 即使範圍內沒有 job，daemon 離線時也不能回報已暫停。
+    let timed = cli(
+        path,
+        &[
+            "pause",
+            "--repo",
+            ALPHA,
+            "--reason",
+            "尚未開工",
+            "--wait",
+            "--timeout",
+            "0",
+        ],
+    );
+    assert_eq!(timed.status.code(), Some(5), "{timed:?}");
+    assert!(String::from_utf8_lossy(&timed.stderr).contains("請求仍有效"));
+    let queued: serde_json::Value = serde_json::from_str(&ok(path, &["status"])).unwrap();
+    assert_eq!(queued["repo_pauses"][0]["state"], "queued");
+    assert!(ok(path, &["status", "--text"]).contains("暫停 排隊中"));
+    let repos = list(path);
+    assert!(
+        repos.contains("暫停 排隊中") && repos.contains("尚未開工"),
+        "{repos}"
+    );
+    assert!(ok(path, &["resume", "--repo", ALPHA]).contains("恢復 排隊中"));
 }
 
 #[test]
@@ -141,7 +198,7 @@ fn pause_wait_keeps_timeout_active_and_releases_config_lock_while_waiting() {
     );
     assert_eq!(timed.status.code(), Some(5), "{timed:?}");
     let msg = String::from_utf8(timed.stderr).unwrap();
-    assert!(msg.contains("未解除暫停") && msg.contains('@'), "{msg}");
+    assert!(msg.contains("請求仍有效") && msg.contains('@'), "{msg}");
     let child = cli_command(
         &path,
         &[
@@ -160,8 +217,21 @@ fn pause_wait_keeps_timeout_active_and_releases_config_lock_while_waiting() {
     .spawn()
     .unwrap();
     wait(&mut daemon, || {
-        pauses::active(&db, None).unwrap().len() == 2
+        let active = pauses::active(&db, None).unwrap();
+        active.len() == 2 && active.iter().all(|p| p.applied_seq.is_some())
     });
+    let step: serde_json::Value =
+        serde_json::from_str(&ok(&path, &["next-step", "--claim", a.as_ref()])).unwrap();
+    assert_eq!(step["pauses"][0]["state"], "waiting");
+    assert_eq!(
+        step["pauses"][0]["pending"]["jobs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(ok(&path, &["status", "--text"]).contains("等待目前步驟完成"));
+    assert!(list(&path).contains("可派工=否 狀態=等待目前步驟完成"));
     let guard = fs::File::open(path.parent().unwrap()).unwrap();
     wait(&mut daemon, || guard.try_lock().is_ok());
     drop(guard);

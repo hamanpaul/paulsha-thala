@@ -1872,10 +1872,9 @@ mod tests {
         let peer = accept.join().unwrap().unwrap();
         assert_eq!(local, Some(peer), "本地位址必須等於對端看到的來源位址");
 
-        let closed = TcpListener::bind(("127.0.0.1", 0))
-            .unwrap()
-            .local_addr()
-            .unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let closed = listener.local_addr().unwrap();
+        super::managed_probe_tests::stop_listening(listener);
         let (connected, local) =
             probe_socket::connect_with_local(closed, Duration::from_millis(250));
         assert!(!connected, "已關閉的埠不得判為連上");

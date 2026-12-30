@@ -107,7 +107,7 @@ fn upgrade_two_repos_from_schema_seven_keeps_closed_claim() {
 #[test]
 fn paused_work_survives_restart_collects_once_and_resumes_at_the_next_step() {
     use super::sync::{awaiting_approval, wait_for_claim};
-    use thala_domain::projection::{PauseKey, PauseState};
+    use thala_domain::projection::{PauseKey, PauseStateKind};
     use write::pauses::{active, is_paused, pause, resume};
     let alpha = TestRuntime::new().unwrap();
     let beta = TestRuntime::new().unwrap();
@@ -146,10 +146,10 @@ fn paused_work_survives_restart_collects_once_and_resumes_at_the_next_step() {
             .any(|j| matches!(j.state, JobState::Launched(_)))
     });
     let running = pause(&db, &one, "cli", "讓這一步完成").unwrap();
-    assert_eq!(running.active[0].state, PauseState::Queued);
+    assert_eq!(running.active[0].state, PauseStateKind::Queued);
     assert_eq!(running.active[0].pending.jobs.len(), 1);
     wait_for_claim(&mut daemon, &db, &a, |_| {
-        active(&db, Some(&one)).unwrap()[0].state == PauseState::Waiting
+        active(&db, Some(&one)).unwrap()[0].state == PauseStateKind::Waiting
     });
     // 固定收取與建立 ref 之間的空檔，不能讓 --wait 提早回覆已暫停。
     db.execute_batch(
@@ -167,7 +167,7 @@ fn paused_work_survives_restart_collects_once_and_resumes_at_the_next_step() {
     });
     assert_eq!(
         active(&db, Some(&one)).unwrap()[0].state,
-        PauseState::Waiting
+        PauseStateKind::Waiting
     );
     db.execute_batch("DROP TRIGGER interrupt_ref").unwrap();
     resume(&db, &all, "cli", None).unwrap();
@@ -204,7 +204,7 @@ fn paused_work_survives_restart_collects_once_and_resumes_at_the_next_step() {
         1
     );
     wait_for_claim(&mut daemon, &db, &a, |_| {
-        active(&db, Some(&one)).unwrap()[0].state == PauseState::Paused
+        active(&db, Some(&one)).unwrap()[0].state == PauseStateKind::Paused
     });
 
     // 先答覆 beta，再讓 Core 重啟一輪。暫停期間留住原問題與回答。

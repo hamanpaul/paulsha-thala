@@ -3,7 +3,7 @@ use super::*;
 use rusqlite::Connection;
 use thala_domain::merge_queue::MergeQueueEvent;
 use thala_domain::projection::{
-    PauseAction, PauseKey, PausePendingRecord, PauseRecord, PauseState,
+    PauseKey, PausePendingRecord, PauseRecord, PauseRequestKind, PauseStateKind,
 };
 
 #[derive(Debug)]
@@ -67,11 +67,11 @@ pub fn active(db: &Connection, scope: Option<&PauseKey>) -> Result<Vec<PauseReco
         let applied_seq = r.get::<_, Option<u64>>(6)?.map(Seq);
         let reason = r.get::<_, Option<String>>(5)?;
         let state = if applied_seq.is_none() {
-            PauseState::Queued
+            PauseStateKind::Queued
         } else if pending.is_empty() {
-            PauseState::Paused
+            PauseStateKind::Paused
         } else {
-            PauseState::Waiting
+            PauseStateKind::Waiting
         };
         records.push(PauseRecord {
             scope,
@@ -79,9 +79,9 @@ pub fn active(db: &Connection, scope: Option<&PauseKey>) -> Result<Vec<PauseReco
             pending,
             applied_seq,
             action: if reason.is_some() {
-                PauseAction::Pause
+                PauseRequestKind::Pause
             } else {
-                PauseAction::Resume
+                PauseRequestKind::Resume
             },
             reason,
             opened_seq: Seq(r.get(2)?),

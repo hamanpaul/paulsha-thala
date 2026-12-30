@@ -235,7 +235,12 @@ impl Env {
     }
 
     /// 以 scheduling.json 為底，改 revision、只留指定 harness 的 models 與訂閱規則。
-    fn policy_file(&self, revision: &str, harnesses: &[&str], codex_slots: Option<u32>) -> PathBuf {
+    fn policy_file(
+        &self,
+        revision: &str,
+        harnesses: &[&str],
+        configure: impl FnOnce(&mut Value),
+    ) -> PathBuf {
         let mut policy: Value =
             serde_json::from_str(include_str!("../../../config/scheduling.json")).unwrap();
         policy["revision"] = json!(revision);
@@ -247,10 +252,7 @@ impl Env {
             .as_object_mut()
             .unwrap()
             .retain(|name, _| harnesses.contains(&name.as_str()));
-        if let Some(slots) = codex_slots {
-            policy["subscriptions"]["codex"]["concurrency_rules"] =
-                json!([{"remaining_gte_pct": 0, "slots": slots}]);
-        }
+        configure(&mut policy["subscriptions"]);
         let path = self
             .runtime
             .root
@@ -499,15 +501,17 @@ fn one_claim_through_guard_line_reassignment_and_policy_switches() {
     fs::create_dir_all(&env.exec_count_dir).unwrap();
     env.install_claim("m6-e2e");
     let claim = env.claims[0].clone();
-    // 週剩餘與重置時間：claude 20%、5 天；codex 16%、6 天；agy 60%、2 天。
+    // claude 預留 5% 後剛好剩 10%，達到 v1、v2 的 90% 守門線且未低於共用下限。
+    let guard_line =
+        |subscriptions: &mut Value| subscriptions["claude"]["max_used_pct"] = json!(90);
     env.seed_resources([
-        ("claude", CLAUDE, 20, 5 * DAY),
+        ("claude", CLAUDE, 15, 5 * DAY),
         ("codex", CODEX, 16, 6 * DAY),
         ("agy", AGY, 60, 2 * DAY),
     ]);
 
     // 步驟 1：啟動 Core 之前先啟用 v1（三個 harness）。
-    let v1_file = env.policy_file("e2e-v1", &["claude", "codex", "agy"], None);
+    let v1_file = env.policy_file("e2e-v1", &["claude", "codex", "agy"], guard_line);
     let (v1_seq, v1_digest) = env.apply(&v1_file, "none", "v1");
     let mut core = common::core_loop::spawn_core(&env.runtime, &env.config, INSTANCE).unwrap();
     core.wait_for_first_tick().unwrap();
@@ -578,7 +582,7 @@ fn one_claim_through_guard_line_reassignment_and_policy_switches() {
     assert_eq!(retry_count(&env, &claim), 1);
 
     // 步驟 4：啟用 v2（claude、codex）：尚未啟動的 attempt 2 釋放並重選。
-    let v2_file = env.policy_file("e2e-v2", &["claude", "codex"], None);
+    let v2_file = env.policy_file("e2e-v2", &["claude", "codex"], guard_line);
     let (v2_seq, v2_digest) = env.apply(&v2_file, &v1_seq.to_string(), "v2");
     let third = wait_until("attempt 3", || env.try_job(&claim, 3));
     env.wait_ticks(3);
@@ -626,7 +630,7 @@ fn one_claim_through_guard_line_reassignment_and_policy_switches() {
         count_file.is_file().then_some(())
     });
     let rows3 = env.rows(&third);
-    let v3_file = env.policy_file("e2e-v3", &["claude"], None);
+    let v3_file = env.policy_file("e2e-v3", &["claude"], |_| {});
     let (v3_seq, v3_digest) = env.apply(&v3_file, &v2_seq.to_string(), "v3");
     env.wait_ticks(3);
     assert_eq!(env.rows(&third), rows3, "attempt 3 的列不得改變");
@@ -880,7 +884,9 @@ fn full_subscription_slot_sends_the_second_claim_to_another_subscription() {
         ("agy", AGY, 60, 2 * DAY),
     ]);
     // 策略只列 claude 與 codex，codex 固定 1 格。
-    let file = env.policy_file("e2e-slots", &["claude", "codex"], Some(1));
+    let file = env.policy_file("e2e-slots", &["claude", "codex"], |subscriptions| {
+        subscriptions["codex"]["concurrency_rules"] = json!([{"remaining_gte_pct": 0, "slots": 1}]);
+    });
     env.apply(&file, "none", "slots");
     let mut core = common::core_loop::spawn_core(&env.runtime, &env.config, INSTANCE).unwrap();
     core.wait_for_first_tick().unwrap();

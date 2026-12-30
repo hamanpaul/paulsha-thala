@@ -1620,7 +1620,7 @@ fn m5_container_default_config_has_owner_tier_table() {
         ReviewerTierRuleKind::ReviewerAboveBuilder
     );
 
-    // tier 表由 config/scheduling.json（owner-2026-12-07-r1）推導；不在此寫死第二份名單。
+    // tier 表由 config/scheduling.json 推導，避免在此維護第二份名單。
     let policy: serde_json::Value =
         serde_json::from_str(include_str!("../../../config/scheduling.json")).unwrap();
     let tier_of = |t: &str| match t {
@@ -1646,7 +1646,7 @@ fn m5_container_default_config_has_owner_tier_table() {
             })
             .collect(),
     };
-    assert_eq!(expected.revision, "owner-2026-12-07-r1");
+    assert_eq!(expected.revision, "owner-2026-12-12-r1");
     let set = config.capability_tiers.clone().expect("tier table present");
     assert_eq!(set, expected);
 

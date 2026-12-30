@@ -8,7 +8,9 @@
 - `subscriptions`：`max_used_pct`（1..=100）與依序比對的 `concurrency_rules`（`remaining_gte_pct`／`expires_within_secs` 至少一個，`slots`>0）。
 - `digest`：canonical JSON 的 SHA-256，同內容同 digest。
 
-**核定範圍**：`config/scheduling.json` 的 `owner-2026-12-07-r1` 由 owner 2026-12-07 核定，包含各模型的 tier 與角色（tier3 只當 planner、reviewer）、三個 profile 的偏好、預設的 `balanced`、守門線（claude 85，codex、copilot、agy 90）與並行格數；角色下限是 2026-12-05 的裁決。核定的是數值，不代表已在正式環境啟用。owner 2026-12-12 把 claude 的週額度守門線改為 95%，這個檔案還沒有改；啟用策略前要先做成新的 revision。
+**核定範圍**　owner 於 2026-12-12 將 claude 的週額度守門線從 85% 調為 95%。`config/scheduling.json` 使用新 revision `owner-2026-12-12-r1`，其餘沿用 2026-12-07 核定的 `owner-2026-12-07-r1`。codex、copilot、agy 仍為 90%，各模型的 tier 與角色（tier3 只當 planner、reviewer）、三個 profile 的偏好、預設的 `balanced` 與並行格數不變。角色下限依 2026-12-05 的裁決。
+
+[選模與預留的共用規則](m6-design/wp-b0-dynamic-scheduling.md#51-已知週額度)仍要求預留後至少剩 10%，用量也必須低於各訂閱的守門線。例如預留後用量恰為 90% 時，claude 能通過額度檢查，codex 已達守門線。剩餘低於 10% 時，claude 也無法通過。
 
 ## 目前行為
 
@@ -29,6 +31,10 @@
 退出碼：0 成功；2 用法錯誤（缺少參數、日期或偏移無效、檔案無法讀取）；3 拒絕（驗證有問題、預期狀態序號不符、每日彙整截止序號大於目前序號或維護中）；4 資料庫操作失敗。
 
 ### 切換與退回
+
+升級不會改寫既有 `daemon.json` 或已啟用的策略。預設設定產生器只取策略的模型表和 revision 產生 `capability_tiers`，守門線不在這張表。使用自訂策略時，複製原策略，將 `subscriptions.claude.max_used_pct` 改為 `95` 並指定新的 `revision`。若另在 `daemon.json` 保存策略副本，也要手動同步 `scheduling_policy.subscriptions.claude.max_used_pct` 與 `scheduling_policy.revision`。未設這段可省略。
+
+啟用前請確認策略與本機的模型清單相符。無旗標產生的預設設定未列出隨版策略中的 `pi/claude-sonnet-5-5`，直接驗證會回傳退出碼 3。請使用符合本機設定且經核准的策略，通過驗證並取得授權後再啟用。
 
 1. `thala scheduling show` 取得目前 `state_seq`（從未啟用過時用 `none`；停用之後用停用事件的序號）。
 2. `thala scheduling validate --file <新策略>` 確認無問題。

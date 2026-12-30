@@ -190,12 +190,13 @@ class GenerateDefaultConfigForgeRegressions(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(
                 hashlib.sha256(output.read_bytes()).hexdigest(),
-                # 納入 agy 額度與限流 markers 及 paths.program_root 後的無旗標基準；A3-1 再加入 judgment_uid、judgment_proxy_uid；harness 表對齊正式設定（claude-opus-5-5、codex 模型階梯、mai-code-2、launch_argv）；capability_tiers 改由 config/scheduling.json（owner-2026-12-07-r1）推導。
+                # 納入 agy 額度與限流 markers 及 paths.program_root 後的無旗標基準；A3-1 再加入 judgment_uid、judgment_proxy_uid；harness 表對齊正式設定（claude-opus-5-5、codex 模型階梯、mai-code-2、launch_argv）。
+                # capability_tiers 由 config/scheduling.json 推導，含策略 revision。
                 # b0auth-a：codex、claude 新增 auth_required markers。
                 # a3harnesscfg-b：codex config_files 涵蓋 local。
                 # agy 403 與 copilot 停用訊息的分類已調整。
                 # gate_timeout_secs 依 owner 核准調整為 7200 秒。
-                "b39f4c6e077130c2004cd57be41a48dace5262091c9d49745ca74eae9e3937ea",
+                "4dc7adfa862f592d28fb1915e7c1d820be4bbd0bebe2c919c9dab411a08b06d0",
             )
             self.assertIsNone(json.loads(output.read_text(encoding="utf-8"))["forge"])
 

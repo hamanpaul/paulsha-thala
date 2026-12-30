@@ -795,6 +795,78 @@ fn m5_exit_p8b_r62_ref_waits_for_builder_worktree_deletion_across_restart() {
 }
 
 #[test]
+fn m7_unattempted_missing_branch_skips_facts_until_it_appears() {
+    use thala_domain::worktree::{WorktreeEvent, WorktreeIntent, WorktreeRecord};
+
+    let site = site();
+    let branch = "thala/late/build/1";
+    let claim = add_claim_with(&site, "late", Some(wall_now()), |facts, _| {
+        let job = facts.candidates[0]
+            .accepted
+            .as_ref()
+            .unwrap()
+            .by_job
+            .clone()
+            .unwrap();
+        let path = Path::new(&site.config.paths.worktree_root)
+            .join(facts.claim.id.as_ref())
+            .join(job.job.as_ref())
+            .join(job.attempt.to_string());
+        facts.worktrees.push(WorktreeRecord {
+            intent: WorktreeIntent {
+                id: thala_domain::ids::WorktreeId(format!("{}@{}", job.job, job.attempt)),
+                job,
+                claim: facts.claim.id.clone(),
+                path: path.to_string_lossy().into_owned(),
+                branch: Some(branch.into()),
+                temp_ref: None,
+            },
+            events: vec![
+                (Seq(1), WorktreeEvent::Intended),
+                (Seq(2), WorktreeEvent::Created),
+                (Seq(3), WorktreeEvent::Deleted),
+            ],
+        });
+    });
+    let selected = || {
+        let mut git = site.repo.cli.clone();
+        cleanup::pending_branch_claims(&site.connection, &mut TickGit::Single(&mut git, false))
+            .unwrap()
+    };
+    let attempts = || {
+        thala_store::facts::load_git_operations(&site.connection, &claim.claim)
+            .unwrap()
+            .into_iter()
+            .filter(|op| op.kind == GitOperationKind::DeleteBranch)
+            .collect::<Vec<_>>()
+    };
+    let git = &site.repo.cli;
+    let reference = format!("refs/heads/{branch}");
+    let other = format!("{reference}0");
+    assert!(git
+        .update_ref_cas(&other, &claim.free.commit, None)
+        .unwrap());
+    assert!(selected().is_empty(), "同前綴的其他分支不能觸發 facts 載入");
+    tick(&site, "absent");
+    assert!(attempts().is_empty(), "分支不存在時不補造操作");
+
+    assert!(git
+        .update_ref_cas(&reference, &claim.free.commit, None)
+        .unwrap());
+    assert_eq!(selected(), ["late"]);
+    tick(&site, "appeared");
+    assert!(git.resolve_ref(&reference).unwrap().is_none());
+    assert_eq!(git.resolve_ref(&other).unwrap(), Some(claim.free.commit));
+    let ops = attempts();
+    assert_eq!(ops.len(), 1);
+    assert!(matches!(
+        ops[0].result,
+        Some(GitOperationResult::Succeeded { .. })
+    ));
+    assert!(selected().is_empty());
+}
+
+#[test]
 fn m7_closed_ref_cleanup_is_scoped_to_the_repo_and_exact_claim() {
     use crate::config::RepoRegistrationRecord;
     use thala_domain::projection::DoctorKind;

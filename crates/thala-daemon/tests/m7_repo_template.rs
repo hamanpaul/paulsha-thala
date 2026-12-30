@@ -4,6 +4,8 @@ mod common;
 #[allow(dead_code)]
 #[path = "support/direct_ctl.rs"]
 mod direct_ctl;
+#[path = "m7_repo_template/submit.rs"]
+mod submit;
 
 use common::TestRuntime;
 use serde_json::{json, Value};
@@ -98,11 +100,12 @@ impl Site {
         path
     }
 
-    fn invoke(&self, input: &Value, args: &[&str]) -> Output {
+    fn command(&self, input: &Value, args: &[&str]) -> Command {
         let config = common::cli::write_config(&self.runtime, &self.config).unwrap();
         let file = self.runtime.root.path().join("request.json");
         fs::write(&file, serde_json::to_vec(input).unwrap()).unwrap();
-        Command::new(env!("CARGO_BIN_EXE_thala"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_thala"));
+        command
             .env_clear()
             .env("HOME", self.runtime.root.path())
             .arg("--config")
@@ -110,9 +113,12 @@ impl Site {
             .args(["submit", "--file"])
             .arg(file)
             .args(args)
-            .current_dir(&self.runtime.repo_dir)
-            .output()
-            .unwrap()
+            .current_dir(&self.runtime.repo_dir);
+        command
+    }
+
+    fn invoke(&self, input: &Value, args: &[&str]) -> Output {
+        self.command(input, args).output().unwrap()
     }
 
     fn preview(&self, input: &Value) -> Value {

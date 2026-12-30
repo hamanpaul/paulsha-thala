@@ -740,6 +740,10 @@ fn unix_now() -> u64 {
         .map_or(0, |duration| duration.as_secs())
 }
 
+#[cfg(all(test, unix))]
+#[path = "../tests/m7_repo_disk/daemon.rs"]
+mod m7_repo_disk;
+
 #[cfg(test)]
 mod tests {
     use super::*;

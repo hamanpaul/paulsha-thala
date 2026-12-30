@@ -67,8 +67,7 @@ fn overridden_findings(
         .collect()
 }
 
-#[test]
-fn m7_all_dismissed_asks_for_disposition_until_the_main_agent_selects_repair() {
+fn dismissed_review() -> (Connection, ClaimId, EvidenceId) {
     use thala_domain::ids::NonEmptyString;
 
     let mut facts = ClaimFactsBuilder::new("dismissed")
@@ -103,6 +102,39 @@ fn m7_all_dismissed_asks_for_disposition_until_the_main_agent_selects_repair() {
     };
     let db = thala_store::connection::open_in_memory().unwrap();
     write_claim_facts_fixture(&db, &facts).unwrap();
+    (db, claim, evidence)
+}
+
+#[test]
+fn m7_dismissed_answers_advance_once_per_finding_then_request_one_review() {
+    let (db, claim, evidence) = dismissed_review();
+    for finding in [FIRST, SECOND] {
+        let question = Question::FindingDisposition {
+            evidence: evidence.clone(),
+            finding: finding.into(),
+        };
+        assert_eq!(
+            derive(&db, &claim).actions(),
+            &[NextAction::AskMainAgent(question.clone())]
+        );
+        let keep = FindingDisposition::Dismissed {
+            reason: thala_domain::ids::NonEmptyString::new(&format!("已確認：{finding}")).unwrap(),
+        };
+        assert_eq!(answer(&db, &claim, &question, keep), "applied");
+    }
+    let step = derive(&db, &claim);
+    assert!(
+        matches!(
+            step.actions(),
+            [NextAction::ReadyJob(job)] if job.stage == StageId::from("review")
+        ),
+        "{step:#?}"
+    );
+}
+
+#[test]
+fn m7_all_dismissed_asks_for_disposition_until_the_main_agent_selects_repair() {
+    let (db, claim, evidence) = dismissed_review();
     let question = Question::FindingDisposition {
         evidence: evidence.clone(),
         finding: FIRST.into(),

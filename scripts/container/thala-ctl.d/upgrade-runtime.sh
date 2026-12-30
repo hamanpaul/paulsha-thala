@@ -85,5 +85,10 @@ PY
     }
     [[ "$rc" == 3 ]] || note='Drain 已重開'
   fi
-  thala_ctl_image_result 0 "runtime=$runtime；備份=$backup；$note" "image labels=$labels" "$versions" "$output"
+  # 比對失敗只提示，不能改變升級結果或把設定內容、路徑帶進輸出。
+  local changes
+  changes=$(python3 -I "${BASH_SOURCE[0]%/*}/../../direct/config-diff.py" \
+    "$THALA_DIRECT_CONFIG" "$THALA_DIRECT_RUN_DIR" "$THALA_DIRECT_RUNTIMES" "$previous" "$runtime" 2>/dev/null) \
+    || changes='無法比對設定，請手動核對 daemon.json 與出貨預設。'
+  thala_ctl_image_result 0 "runtime=$runtime；備份=$backup；$note" "image labels=$labels" "$versions" "$changes" "$output"
 }

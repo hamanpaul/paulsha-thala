@@ -8,6 +8,8 @@
 
 ### Added
 
+- Linux 同 UID 直接部署的 `upgrade-runtime` 會提示新版新增但尚未設定的欄位，以及仍沿用舊預設的變更。保留自訂值與 repo 登記，不改寫 `daemon.json`。
+
 - Linux 同 UID 直接部署支援 `thala-ctl repo remove`，檢查未結案 claim、未完成 git 操作及存留 worktree，保留 checkout 和歷史。
 
 - 加入同 UID 直接部署的第二個 repo 操作手冊。CLI 與種入會檢查部署及目錄限制，健康檢查按 repo 判斷 forge 刷新是否逾期。以兩個 Git repo 驗證升級、重啟、預留結算、核准及合併。

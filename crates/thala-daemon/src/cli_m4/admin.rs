@@ -63,6 +63,11 @@ pub(crate) fn run(
         AdminCommand::CheckConfig => {
             let mut errors = Vec::new();
             let mut warnings = Vec::new();
+            for repo in &config.repos {
+                if let Err(error) = config.scoped_repo(repo, true) {
+                    errors.push(format!("repo={}：{error}", repo.repo_id));
+                }
+            }
             for table in &config.harness_tables {
                 if crate::agents::harness_table_free_commands_valid(table) {
                     continue;

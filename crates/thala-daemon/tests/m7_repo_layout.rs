@@ -224,3 +224,49 @@ fn m7_upgrade_keeps_pending_closed_worktree_until_safe_then_removes_it() {
     assert_eq!(fs::read(beta_path.join("data")).unwrap(), b"beta");
     assert_eq!(checkout(&beta), beta_head);
 }
+
+#[cfg(unix)]
+#[test]
+fn m7_admin_check_config_rejects_aliases_even_before_seed() {
+    use std::os::unix::fs::symlink;
+
+    let alpha = TestRuntime::new().unwrap();
+    let beta = TestRuntime::new().unwrap();
+    let mut config = two_repos(&alpha, &beta);
+    let check = |config: &DaemonConfig, expected: i32| {
+        let output = common::cli::run(&alpha, config, &["admin", "check-config"]).unwrap();
+        assert_eq!(output.status.code(), Some(expected), "{output:?}");
+        if expected != 0 {
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("repo=beta"),
+                "{output:?}"
+            );
+        }
+    };
+    check(&config, 0);
+    let alias = beta.root.path().join("checkout-alias");
+    symlink(&alpha.repo_dir, &alias).unwrap();
+    for path in [alias.clone(), alias.join("new/checkout")] {
+        config.repos[1].repo_dir = path.to_string_lossy().into_owned();
+        check(&config, 3);
+        assert!(config.for_repo("org/repo").is_ok());
+    }
+    // 種入前允許尚未建立的正常目錄，檢查過程不得替它建立 checkout。
+    let missing = beta.root.path().join("new/checkout");
+    config.repos[1].repo_dir = missing.to_string_lossy().into_owned();
+    check(&config, 0);
+    assert!(!missing.exists());
+    config.repos[1].repo_dir = beta.repo_dir.to_string_lossy().into_owned();
+    let objects = beta.repo_dir.join(".git/objects");
+    fs::create_dir_all(objects.join("info")).unwrap();
+    fs::write(
+        objects.join("info/alternates"),
+        alpha
+            .repo_dir
+            .join(".git/objects")
+            .as_os_str()
+            .as_encoded_bytes(),
+    )
+    .unwrap();
+    check(&config, 3);
+}

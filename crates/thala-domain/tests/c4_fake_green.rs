@@ -1994,6 +1994,124 @@ fn c4_1302_actual_is_runtime_pin_rejected() {
     );
 }
 
+fn gate_measurements(measured: &[bool]) -> ClaimFacts {
+    let mut facts = development_facts();
+    ensure_claim_budget(&mut facts);
+    facts.authorization.retry_limit = 1;
+    facts.evidence.retain(|evidence| {
+        !evidence
+            .criteria
+            .contains(&AcceptanceCriterionId::from("AC-1"))
+    });
+    let expected = BuildId::of_candidate(&candidate(&facts).identity);
+    for (index, &success) in measured.iter().enumerate() {
+        let attempt = index as u32 + 1;
+        let (mut job, mut result) = gate_job_result(
+            &facts,
+            "unit-gate",
+            &format!("m7-measurement-{attempt}"),
+            Some(expected),
+            success.then_some(expected),
+            if success {
+                JobOutcome::Completed {
+                    payload: serde_json::Value::Null,
+                }
+            } else {
+                JobOutcome::Failed(thala_domain::job::FailureClass::ExecutorConfig)
+            },
+            Some(0),
+        );
+        job.agent_model = AgentModel::local_gate();
+        job.r#ref.attempt = attempt;
+        result.binding.job = job.r#ref.clone();
+        result.binding.resolved_agent_model = job.agent_model.clone();
+        result.result_seq = Seq(facts.observed_seq.0 + u64::from(attempt));
+        facts.jobs.push(job);
+        facts.pending_results.push(result);
+    }
+    facts
+}
+
+fn assert_gate_reissued(step: &thala_domain::next_step::NextStep, attempt: u32) {
+    let stage = StageId::from("unit-gate");
+    assert!(!step.trace.reconciled.retry_counts.contains_key(&stage));
+    assert!(
+        step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::ReadyJob(ready) if ready.stage == stage && ready.attempt == attempt
+        )),
+        "{:?}",
+        step.actions()
+    );
+}
+
+#[test]
+fn m7_baseline_first_failure_reissues_without_retry_and_success_breaks_the_streak() {
+    for measured in [&[false][..], &[false, true, false]] {
+        let facts = gate_measurements(measured);
+        let derivation = assert_both_paths(&facts, &DeterministicFallback);
+        let step = continue_step(&derivation);
+        let job = facts.jobs.last().unwrap();
+        assert!(step
+            .trace
+            .reconciled
+            .history_only
+            .contains(&(job.r#ref.clone(), vec![BindingMismatch::BuildId],)));
+        assert_gate_reissued(step, job.r#ref.attempt + 1);
+    }
+}
+
+#[test]
+fn m7_baseline_second_failure_waits_until_authorization_revision() {
+    let mut facts = gate_measurements(&[false, false]);
+    facts.blocked_deadline_passed = true;
+    let derivation = assert_both_paths(&facts, &DeterministicFallback);
+    let step = continue_step(&derivation);
+    let stage = StageId::from("unit-gate");
+    assert!(!step.trace.reconciled.retry_counts.contains_key(&stage));
+    assert!(!step.actions().iter().any(|action| matches!(
+        action, NextAction::ReadyJob(ready) if ready.stage == stage
+    )));
+    let view = thala_domain::projection::derived_view_for(step, &facts, &facts.workflow, 0);
+    let text = view
+        .rendered
+        .actions
+        .iter()
+        .find(|label| label.contains("BuildId"))
+        .unwrap();
+    for term in ["baseline.json", "BuildId", "連續", "revise-authorization"] {
+        assert!(text.contains(term), "{text}");
+    }
+    assert!(!view
+        .rendered
+        .actions
+        .iter()
+        .any(|label| label.contains("請主 agent 處理阻塞")));
+    assert!(!view
+        .questions
+        .iter()
+        .any(|q| matches!(q, Question::ResolveBlocked(_))));
+
+    // 授權內容與 retry_limit 都不變。新版生效後只計算新的結果。
+    let second = facts.pending_results.last().unwrap().result_seq;
+    for (mut facts, attempt) in [(facts, 3), (gate_measurements(&[false, false, false]), 4)] {
+        let mut revised = facts.authorization.clone();
+        revised.version += 1;
+        facts.authorization_latest_version = revised.version;
+        facts.latest_authorization = Some(revised);
+        facts.authorization_latest_seq = Some(Seq(second.0 + 1));
+        if attempt == 4 {
+            facts.pending_results.last_mut().unwrap().result_seq = Seq(second.0 + 2);
+        }
+        let derivation = thala_domain::next_step::derive_next_step(
+            &facts,
+            &facts_git_for_test(&facts),
+            &DeterministicFallback,
+        );
+        assert_gate_reissued(continue_step(&derivation), attempt);
+    }
+}
+
 #[test]
 fn c4_1302_actual_missing_rejected() {
     let mut facts = development_facts();

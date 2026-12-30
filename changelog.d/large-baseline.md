@@ -1,0 +1,1 @@
+- 大型 repo 的 reviewer 與 gate 共用 256 MiB 的 baseline 讀取上限。無法量測 BuildId 時不扣重試次數，首次自動重派，同一 stage 連續兩次失敗才停派。status 與 doctor 顯示原因，更新授權後可重派。

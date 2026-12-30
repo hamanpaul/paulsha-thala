@@ -15,7 +15,7 @@ use thala_domain::authorization::{ApiFallback, Authorization, IndependenceRequir
 use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
 use thala_domain::decision::{decision_for_answer, AnswerRecord, AnswerRequest, DecisionOrigin};
 use thala_domain::forge::{ForgeObjectKey, ForgeRefreshIntent, ForgeRefreshReason};
-use thala_domain::ids::{AcceptanceCriterionId, BudgetId, ClaimId, JobId, Seq, SpecId};
+use thala_domain::ids::{AcceptanceCriterionId, BudgetId, ClaimId, JobId, RepoId, Seq, SpecId};
 use thala_domain::intervention::{
     InterventionKind, InterventionSourceKind, OperatorActionRecord, WitnessVerdict,
 };
@@ -190,10 +190,13 @@ enum Commands {
         output: OutputOptions,
     },
     #[command(
-        about = "以 JSON 讀取待判斷問題佇列（claim 與問題）",
-        long_about = "以 JSON 陣列讀取 monitor decision queue；每項為 [claim, question]。\n\nHost：thala-ctl exec decision-queue"
+        about = "讀取待判斷問題佇列",
+        long_about = "預設輸出 JSON 陣列。舊版設定每項為 [claim, question]，使用 repos 清單時每項含 repo、claim 與 question。可用 --text 顯示問題。\n\nHost：thala-ctl exec decision-queue"
     )]
-    DecisionQueue,
+    DecisionQueue {
+        #[command(flatten)]
+        output: OutputOptions,
+    },
     #[command(
         about = "以 JSON 讀取指定 claim 的下一步 view",
         long_about = "以 JSON 讀取 monitor 下一步 view：claim、facts_seq、rendered、questions、progress、closed、derived_unix。\n\nHost：thala-ctl exec next-step --claim <CLAIM>"
@@ -398,7 +401,11 @@ pub(crate) fn run_with_output(
     if !config.repos.is_empty()
         && !matches!(
             cli.command,
-            Commands::Submit { .. } | Commands::M4(crate::cli_m4::M4Command::Admin(_))
+            Commands::Submit { .. }
+                | Commands::M4(crate::cli_m4::M4Command::Admin(_))
+                | Commands::Status { .. }
+                | Commands::DecisionQueue { .. }
+                | Commands::NextStep { .. }
         )
     {
         let _ = writeln!(stderr, "這個命令尚未支援多 repo");
@@ -493,7 +500,32 @@ fn handle_command(
                 validate_claim_id(claim)?;
             }
             let claim = claim.map(ClaimId::from);
-            let status = status_view(config, claim.as_ref())?;
+            let mut status = status_view(config, claim.as_ref())?;
+            let show_repo = !config.repos.is_empty();
+            if show_repo {
+                if status.claims.iter().any(|claim| claim.repo.is_none()) {
+                    let connection = read_only_store(config)?;
+                    for claim in status
+                        .claims
+                        .iter_mut()
+                        .filter(|claim| claim.repo.is_none())
+                    {
+                        claim.repo = claim_repo(&connection, &claim.claim)?;
+                    }
+                }
+                for repo in &config.repos {
+                    status
+                        .runtime
+                        .active_claims_per_repo
+                        .entry(repo.repo_id.clone())
+                        .or_default();
+                    status
+                        .runtime
+                        .active_jobs_per_repo
+                        .entry(repo.repo_id.clone())
+                        .or_default();
+                }
+            }
             if runtime {
                 let core_path = Path::new(&config.paths.state_dir).join("core-runtime.json");
                 let core = crate::envelope_io::read_limited_nofollow(
@@ -505,7 +537,7 @@ fn handle_command(
                 if output.text {
                     return Ok(format!(
                         "{}\nCore：{}\ngates：{}\nrelease：{}",
-                        render_status_text(&status),
+                        render_status_text(&status, show_repo),
                         core.as_ref().map_or_else(
                             || "未知".to_owned(),
                             |v| serde_json::to_string(v).unwrap_or_else(|_| "未知".to_owned())
@@ -523,12 +555,14 @@ fn handle_command(
                 return json_output(&view);
             }
             if output.text {
-                Ok(render_status_text(&status))
+                Ok(render_status_text(&status, show_repo))
             } else {
                 json_output(&status)
             }
         }
-        Commands::DecisionQueue => monitor_projection(config, MonitorQuery::DecisionQueue),
+        Commands::DecisionQueue { output } => {
+            monitor_projection(config, MonitorQuery::DecisionQueue, output.text)
+        }
         Commands::NextStep { claim } => {
             validate_claim_id(&claim)?;
             monitor_projection(
@@ -536,6 +570,7 @@ fn handle_command(
                 MonitorQuery::NextStep {
                     claim: ClaimId::from(claim),
                 },
+                false,
             )
         }
         Commands::Inspect { claim, job, output } => inspect_job(config, &claim, &job, output.text),
@@ -1152,7 +1187,36 @@ fn cancel(
     }
 }
 
-fn monitor_projection(config: &DaemonConfig, query: MonitorQuery) -> Result<String, CliError> {
+fn read_only_store(config: &DaemonConfig) -> Result<StoreConnectionReceipt, CliError> {
+    thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
+        .map_err(|_| CliError::Store)
+}
+
+// monitor v3 保留原有格式。只有清單模式的 CLI 才從 claim 補回舊投影未記錄的 repo。
+fn claim_repo(connection: &Connection, claim: &ClaimId) -> Result<Option<RepoId>, CliError> {
+    connection
+        .prepare_cached("SELECT repo FROM claims WHERE claim_id = ?1")
+        .and_then(|mut statement| {
+            statement.query_row([claim.as_ref()], |row| row.get::<_, String>(0))
+        })
+        .optional()
+        .map(|repo| repo.map(RepoId::from))
+        .map_err(|_| CliError::Store)
+}
+
+fn repo_prefix(show_repo: bool, repo: Option<&RepoId>) -> String {
+    if show_repo {
+        format!("repo {}，", repo.map_or("未知", AsRef::as_ref))
+    } else {
+        String::new()
+    }
+}
+
+fn monitor_projection(
+    config: &DaemonConfig,
+    query: MonitorQuery,
+    text: bool,
+) -> Result<String, CliError> {
     let request = MonitorRequest {
         protocol: MonitorProtocolVersion(3),
         query: query.clone(),
@@ -1160,9 +1224,7 @@ fn monitor_projection(config: &DaemonConfig, query: MonitorQuery) -> Result<Stri
     let reply = match crate::monitor::client::request(&config.paths.monitor_endpoint, &request) {
         Ok(reply) => reply,
         Err(_) => {
-            let connection =
-                thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
-                    .map_err(|_| CliError::Store)?;
+            let connection = read_only_store(config)?;
             crate::monitor::server::query(
                 &connection,
                 &query,
@@ -1172,8 +1234,42 @@ fn monitor_projection(config: &DaemonConfig, query: MonitorQuery) -> Result<Stri
         }
     };
     match reply {
-        MonitorReply::DecisionQueue(view) => json_output(&view),
-        MonitorReply::NextStep(view) => json_output(&view),
+        MonitorReply::DecisionQueue(view) => {
+            let show_repo = !config.repos.is_empty();
+            if !show_repo && !text {
+                return json_output(&view);
+            }
+            let connection = show_repo.then(|| read_only_store(config)).transpose()?;
+            let mut lines = Vec::new();
+            let mut rows = Vec::new();
+            for (claim, question) in view {
+                let repo = match &connection {
+                    Some(connection) => claim_repo(connection, &claim)?,
+                    None => None,
+                };
+                if text {
+                    let prefix = repo_prefix(show_repo, repo.as_ref());
+                    let label = thala_domain::projection::question_label(&question);
+                    lines.push(format!("{prefix}claim {claim}：{label}"));
+                } else {
+                    rows.push(
+                        serde_json::json!({"repo": repo, "claim": claim, "question": question}),
+                    );
+                }
+            }
+            if text {
+                Ok(lines.join("\n"))
+            } else {
+                json_output(&rows)
+            }
+        }
+        MonitorReply::NextStep(mut view) => {
+            if !config.repos.is_empty() && view.repo.is_none() {
+                let connection = read_only_store(config)?;
+                view.repo = claim_repo(&connection, &view.claim)?;
+            }
+            json_output(&view)
+        }
         MonitorReply::Error(MonitorError::NotFound) => {
             Err(CliError::Rejected("找不到指定 claim 或下一步"))
         }
@@ -1211,9 +1307,7 @@ pub(crate) fn inspect_job(
     let reply = match crate::monitor::client::request(&config.paths.monitor_endpoint, &request) {
         Ok(reply) => reply,
         Err(_) => {
-            let connection =
-                thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
-                    .map_err(|_| CliError::Store)?;
+            let connection = read_only_store(config)?;
             crate::monitor::server::query(
                 &connection,
                 &query,
@@ -1291,8 +1385,7 @@ fn status_fallback(
     requested_claim: Option<&ClaimId>,
 ) -> Result<StatusView, CliError> {
     crate::monitor::m4::api_budget::configure(config);
-    let connection = thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
-        .map_err(|_| CliError::Store)?;
+    let connection = read_only_store(config)?;
     let request = MonitorQuery::Status {
         claim: requested_claim.cloned(),
     };
@@ -1358,9 +1451,7 @@ fn doctor_view(config: &DaemonConfig) -> Result<DoctorView, CliError> {
         Ok(MonitorReply::Doctor(view)) => Ok(view),
         _ => {
             crate::monitor::m4::api_budget::configure(config);
-            let connection =
-                thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
-                    .map_err(|_| CliError::Store)?;
+            let connection = read_only_store(config)?;
             match crate::monitor::server::query(
                 &connection,
                 &MonitorQuery::Doctor,
@@ -2187,14 +2278,15 @@ fn availability_label(decision: &thala_domain::resource::AvailabilityDecision) -
     }
 }
 
-fn render_status_text(status: &StatusView) -> String {
+fn render_status_text(status: &StatusView, show_repo: bool) -> String {
     let mut lines = vec!["工作狀態".to_owned()];
     if status.degraded {
         lines.push("monitor 暫不可用，已降級讀取唯讀快照".to_owned());
     }
     for claim in &status.claims {
+        let prefix = repo_prefix(show_repo, claim.repo.as_ref());
         lines.push(format!(
-            "claim {}：{}，{}",
+            "{prefix}claim {}：{}，{}",
             claim.claim,
             if claim.closed {
                 "已結案"

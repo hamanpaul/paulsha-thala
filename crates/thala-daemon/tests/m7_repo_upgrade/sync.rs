@@ -198,7 +198,6 @@ fn fast_forward_registers_gates_on_open_claim_tick_and_renews_ship_evidence() {
 
 #[test]
 fn beta_merges_during_alpha_fetch_then_alpha_jobs_read_the_new_objects() {
-    use std::os::unix::fs::PermissionsExt;
     use thala_domain::candidate::CandidateIdentity;
 
     let alpha = TestRuntime::new().unwrap();
@@ -224,7 +223,7 @@ fn beta_merges_during_alpha_fetch_then_alpha_jobs_read_the_new_objects() {
         // 只暫停同步 CLI 的 fetch，測試失敗時也會刪除暫存檔並釋放子程序。
         let hold = tempfile::NamedTempFile::new_in(alpha.root.path()).unwrap();
         let wrapper = hold.path().with_extension("sh");
-        fs::write(
+        common::executable::write_script(
             &wrapper,
             r#"#!/bin/sh
 for arg do
@@ -235,9 +234,7 @@ for arg do
 done
 exec git "$@"
 "#,
-        )
-        .unwrap();
-        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let mut cli = config.clone();
         cli.inherited_env
             .insert("THALA_GIT_BIN".into(), wrapper.to_str().unwrap().into());

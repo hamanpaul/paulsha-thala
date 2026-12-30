@@ -1000,9 +1000,25 @@ fn builder_candidate_at_harvest(
     };
     let reports_blocker = matches!(&result.outcome, JobOutcome::Completed { payload }
         if payload.get("blocker").is_some());
+    // HEAD 或 tree 相同仍可能有未提交的修改。baseline 只涵蓋 tracked 檔案，
+    // 另沿用啟動時的檢查找出新增檔案。任一量測缺失都不能採信回報。
+    let blocker_worktree_unchanged = || {
+        launch.checkout_baseline_digest.is_some()
+            && terminal
+                .and_then(|t| t.build_location.as_ref())
+                .is_some_and(|location| location.tracked_matches_baseline)
+            && git
+                .worktree_untracked_or_ignored(worktree_path)
+                .is_ok_and(|paths| paths.is_empty())
+    };
     if head == launch_commit {
         if reports_blocker {
-            validate_builder_blocker(facts, job, &mut result.outcome, true);
+            validate_builder_blocker(
+                facts,
+                job,
+                &mut result.outcome,
+                blocker_worktree_unchanged(),
+            );
         }
         record_candidate_not_retained(connection, job, head)?;
         return Ok((None, None));
@@ -1088,7 +1104,12 @@ fn builder_candidate_at_harvest(
         // 只改 commit 訊息不會產生新的檔案內容或 candidate。
         let unchanged = git.tree_id_of(head).map_err(git_io)?
             == git.tree_id_of(launch_commit).map_err(git_io)?;
-        validate_builder_blocker(facts, job, &mut result.outcome, unchanged);
+        validate_builder_blocker(
+            facts,
+            job,
+            &mut result.outcome,
+            unchanged && blocker_worktree_unchanged(),
+        );
         record_candidate_not_retained(connection, job, head)?;
         return Ok((None, None));
     }
@@ -7492,7 +7513,7 @@ mod tests {
     /// 共同（F-RQ1／F-RQ8）：一座 reviewer + Harness 情境，供 quality 相關單元測試复用。
     /// payload 直接喂給 JobResult 的 Completed 資料；evidence 以「含 findings 的 Fail」
     /// 建模（findings 決定 verdict，quality 不影響）。
-    fn reviewer_scenario(
+    pub(super) fn reviewer_scenario(
         claim_id: &str,
         payload: serde_json::Value,
     ) -> (Job, LaunchRecord, JobResult) {

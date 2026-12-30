@@ -89,3 +89,59 @@ fn m7_pi_keeps_its_last_api_reservation_across_ticks_without_a_policy() {
         load_claim_facts_for_tick(&db, &persisted.claim.id, "pi-runtime", 16, &changed).unwrap();
     assert!(facts.api_reserved_jobs.is_empty(), "新版預算不足");
 }
+
+#[test]
+fn m7_pi_another_profiles_balance_cannot_keep_an_underfunded_job() {
+    let (db, persisted, mut config, pi) = core_api_fixture("pi-two-profiles", 50, 50);
+    config.api_profiles[0].endpoint = thala_domain::agent::ApiEndpointKind::Anthropic;
+    let mut other = config.api_profiles[0].clone();
+    other.profile = "q".into();
+    other.models = vec!["other".into()];
+    config.api_profiles.push(other);
+    config.api_budget_limits.insert("q".into(), Units(100));
+    let load = |config: &crate::config::DaemonConfig, now| {
+        let mut facts =
+            load_claim_facts_for_tick(&db, &persisted.claim.id, "pi-runtime", now, config).unwrap();
+        facts.authorization.api_fallback = ApiFallback::AllowedAfterSubscriptions;
+        facts.authorization.allowed_agent_models = vec![pi.agent_model.clone()];
+        facts
+    };
+    let initial = load(&config, 10);
+    let first = actions(&initial);
+    let [NextAction::ReadyJob(ready)] = first.as_slice() else {
+        panic!("應能派出第一個 pi job，得到 {first:?}");
+    };
+    dispatch_ready(&db, &config, &initial, ready, 10).unwrap();
+    let enough = load(&config, 11);
+    assert_eq!(enough.resources.api_budget_remaining, Units(100));
+    assert!(enough.api_reserved_jobs.contains(&enough.jobs[0].r#ref));
+    assert!(matches!(
+        actions(&enough).as_slice(),
+        [NextAction::ReadyJob(_)]
+    ));
+
+    // q 的餘額不讓 p 的新 job 過關；p 只有原 stage 能用自己的預留。
+    let mut another_stage = enough.clone();
+    another_stage.jobs[0].stage = "other-stage".into();
+    assert!(!actions(&another_stage)
+        .iter()
+        .any(|a| matches!(a, NextAction::ReadyJob(_))));
+    assert!(another_stage
+        .api_budget_models
+        .as_ref()
+        .unwrap()
+        .contains("other"));
+
+    // p 即使拿回自己的 50 也只剩 49。q 的 100 不可用於 p。
+    config.api_profiles[0].budget_version = 2;
+    config.api_budget_limits.insert("p".into(), Units(49));
+    let insufficient = load(&config, 12);
+    assert_eq!(insufficient.resources.api_budget_remaining, Units(100));
+    assert!(
+        !actions(&insufficient)
+            .iter()
+            .any(|a| matches!(a, NextAction::ReadyJob(_))),
+        "不可拿 q 的餘額保留 p 的 job"
+    );
+    assert!(insufficient.api_reserved_jobs.is_empty());
+}

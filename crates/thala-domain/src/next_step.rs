@@ -6062,7 +6062,6 @@ pub(crate) fn apply_authorization(
                     if let Some(policy) = facts.scheduling.as_ref() {
                         if facts.authorization.api_fallback
                             == ApiFallback::AllowedAfterSubscriptions
-                            && facts.resources.api_budget_remaining.0 > 0
                         {
                             for api in
                                 facts
@@ -6071,6 +6070,7 @@ pub(crate) fn apply_authorization(
                                     .iter()
                                     .filter(|model| {
                                         model.harness == "pi"
+                                            && pi_new_job_budget_available(facts, model)
                                             && reassign_from.as_ref() != Some(*model)
                                             && model_independent(
                                                 facts,
@@ -8164,8 +8164,15 @@ fn stage_ready_job<'a>(facts: &'a ClaimFacts, stage: &StageId) -> Option<&'a Job
         })
 }
 
+fn pi_new_job_budget_available(facts: &ClaimFacts, model: &AgentModel) -> bool {
+    facts.api_budget_models.as_ref().map_or_else(
+        || facts.resources.api_budget_remaining.0 > 0,
+        |models| models.contains(&model.model),
+    )
+}
+
 fn pi_budget_available(facts: &ClaimFacts, stage: &StageId, model: &AgentModel) -> bool {
-    facts.resources.api_budget_remaining.0 > 0
+    pi_new_job_budget_available(facts, model)
         || (facts.scheduling.is_none()
             && stage_ready_job(facts, stage).is_some_and(|job| {
                 &job.agent_model == model && facts.api_reserved_jobs.contains(&job.r#ref)
@@ -8221,7 +8228,7 @@ fn m5_reviewer_model_available(facts: &ClaimFacts, stage: &StageId, model: &Agen
     }
     if model.harness == "pi" {
         return facts.authorization.api_fallback == ApiFallback::AllowedAfterSubscriptions
-            && facts.resources.api_budget_remaining.0 > 0;
+            && pi_new_job_budget_available(facts, model);
     }
     match facts
         .resources

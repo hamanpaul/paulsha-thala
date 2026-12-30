@@ -1,0 +1,1 @@
+- 同時設定多個 pi profile 時，Core 依模型所屬 profile 的餘額判斷能否派工。即使其他 profile 仍有餘額，也不會保留預算不足的 job。

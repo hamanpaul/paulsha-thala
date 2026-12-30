@@ -1428,6 +1428,13 @@ fn derive_core_step_for_tick_once(
                 } else {
                     // A harvested Retry-After would make the domain answer
                     // WaitingOnly before it ever tries an alternative model.
+                    // 保留先改選、無替代才等待的判斷。只有本輪合成的排除
+                    // 才記成限流，原本已耗盡的 5 小時額度仍保留真實原因。
+                    if !row.five_hour_exhausted {
+                        if let Some(policy) = &mut overlaid.scheduling {
+                            policy.provider_cooldowns.insert(model.clone());
+                        }
+                    }
                     row.rate_limited_retry_after_secs = None;
                     row.five_hour_exhausted = true;
                     row.five_hour_reset_unix =
@@ -1445,7 +1452,10 @@ fn derive_core_step_for_tick_once(
                     | NextAction::AskMainAgent(_)
             )));
         if needs_wait {
-            // 第二次推導沿用縮小後的授權，只需還原第一次覆寫的訂閱列。
+            // 第二次推導沿用縮小後的授權，還原第一次改選用的訂閱列和冷卻標記。
+            if let Some(policy) = &mut overlaid.scheduling {
+                policy.provider_cooldowns.clear();
+            }
             overlaid
                 .resources
                 .subscriptions

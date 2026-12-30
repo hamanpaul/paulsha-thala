@@ -266,3 +266,18 @@ fn legacy_inserts_still_work_with_multiple_claims_in_one_repo() {
         assert_eq!(loaded.gates, [gate.clone(), next.clone()]);
     }
 }
+
+#[test]
+fn fixture_writer_preserves_the_gate_owner_when_another_repo_is_present() {
+    let db = open_in_memory().unwrap();
+    let other = add_claim(&db, "other", "team/elsewhere");
+    let seed = ClaimFactsBuilder::new("later").build();
+    let restored = write_claim_facts_fixture(&db, &seed).unwrap();
+    let stored = load_claim_facts(&db, &restored.claim.id).unwrap();
+    assert!(!stored.gates.is_empty());
+    assert_eq!(stored.gate_sources, seed.gate_sources);
+    assert!(load_claim_facts(&db, &other.claim.id)
+        .unwrap()
+        .gates
+        .is_empty());
+}

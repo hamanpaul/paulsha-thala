@@ -701,7 +701,7 @@ fn run_daemon() -> io::Result<()> {
             &mut core_lock_observation,
         )?
     };
-    let ready = DaemonReady {
+    let mut ready = DaemonReady {
         monitor_wire: (config.deployment == thala_daemon::config::DeploymentKind::Container)
             .then_some(thala_daemon::release::MONITOR_WIRE),
         runtime_instance_id: runtime_instance.runtime_instance_id.clone(),
@@ -709,10 +709,6 @@ fn run_daemon() -> io::Result<()> {
         daemon_start_unix: unix_now(),
         monitor_endpoint: config.paths.monitor_endpoint.clone(),
         isolation: trust_mode.isolation(),
-    };
-    let mut ready = thala_daemon::repo_reload::RepoReportRecord {
-        status: ready,
-        repo_config: config.applied_repos(),
     };
     let ready_path = write_daemon_ready(&config.paths.state_dir, &ready)?;
     thala_daemon::monitor::client::request(
@@ -725,7 +721,7 @@ fn run_daemon() -> io::Result<()> {
     .and_then(|reply| match reply {
         MonitorReply::RuntimeStatus(status)
             if status.runtime_instance_id.as_deref()
-                == Some(ready.status.runtime_instance_id.as_str()) =>
+                == Some(ready.runtime_instance_id.as_str()) =>
         {
             Ok(())
         }
@@ -740,7 +736,6 @@ fn run_daemon() -> io::Result<()> {
     let mut core_restarts_exhausted = false;
     let mut next_core_restart_at = None;
     let mut owned_connection = Some(connection);
-    let mut repo_report_pending = false;
     loop {
         if shutdown_requested() {
             break;
@@ -755,14 +750,8 @@ fn run_daemon() -> io::Result<()> {
             if let Some(runtime) = &judgment_runtime {
                 runtime.reload_repos(&config, &environment);
             }
-            ready.repo_config = config.applied_repos();
-            repo_report_pending = true;
         }
-        if repo_report_pending {
-            // 更新回報失敗仍須照常收取 job。CLI 會看到「待載入」，下輪重試。
-            repo_report_pending =
-                thala_daemon::envelope_io::write_json_atomic(&ready_path, &ready).is_err();
-        }
+        config.report_repos(thala_daemon::repo_reload::DAEMON_REPOS);
         let mut runtime_doctor_entries = owned_connection
             .as_ref()
             .map(|connection| thala_daemon::schedule::tick_runtime(connection, &config))
@@ -778,7 +767,7 @@ fn run_daemon() -> io::Result<()> {
                 &mut owned_connection,
                 &mut core,
                 trust_mode.argument(),
-                &ready.status.runtime_instance_id,
+                &ready.runtime_instance_id,
             )?;
             let connection = owned_connection
                 .as_ref()
@@ -811,7 +800,7 @@ fn run_daemon() -> io::Result<()> {
                         unix_now(),
                     )
                     .map_err(store_io)?;
-                    ready.status.runtime_instance_id = runtime_instance.runtime_instance_id.clone();
+                    ready.runtime_instance_id = runtime_instance.runtime_instance_id.clone();
                     thala_daemon::envelope_io::write_json_atomic(&ready_path, &ready)?;
                     launch_enabled = isolation_ready;
                 }
@@ -891,7 +880,7 @@ fn run_daemon() -> io::Result<()> {
                     &config,
                     &config_path,
                     trust_mode,
-                    &ready.status.runtime_instance_id,
+                    &ready.runtime_instance_id,
                     &mut core_lock_observation,
                 )?;
                 core_started_at = core.as_ref().map(|_| std::time::Instant::now());
@@ -1106,7 +1095,7 @@ fn ensure_state_directory(path: &Path) -> io::Result<()> {
     fs::create_dir_all(path)
 }
 
-fn write_daemon_ready(state_dir: &str, ready: &impl Serialize) -> io::Result<PathBuf> {
+fn write_daemon_ready(state_dir: &str, ready: &DaemonReady) -> io::Result<PathBuf> {
     let path = Path::new(state_dir).join("daemon-ready.json");
     thala_daemon::envelope_io::write_json_atomic(&path, ready)?;
     Ok(path)

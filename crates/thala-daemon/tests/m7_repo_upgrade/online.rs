@@ -150,6 +150,13 @@ fn add_while_alpha_is_running_collects_once_merges_and_dispatches_beta() {
     wait(&mut daemon, || {
         list(&path).contains("repo=team/beta target_branch=main 可派工=是")
     });
+    // 容量與監控讀者仍以原本的嚴格格式解讀狀態。
+    let state = Path::new(&config.paths.state_dir);
+    let tick = fs::read(state.join("core-tick.json")).unwrap();
+    serde_json::from_slice::<thala_domain::projection::TickStatsView>(&tick).unwrap();
+    let ready: serde_json::Value =
+        serde_json::from_slice(&fs::read(state.join("daemon-ready.json")).unwrap()).unwrap();
+    assert!(ready.get("repo_config").is_none());
     assert_eq!(running, facts::load_jobs(&db, &a).unwrap());
     let updated = load_runtime_config(&path).unwrap();
     assert_eq!(updated.repos[0].repo_id, ALPHA);
@@ -338,6 +345,28 @@ fn submit_file(runtime: &TestRuntime, repo: &str, claim: &str) -> PathBuf {
     record.authorization.same_uid_opt_in = true;
     fs::write(&file, serde_json::to_vec(&record).unwrap()).unwrap();
     file
+}
+
+#[test]
+fn stale_repo_report_cannot_confirm_a_new_process_has_loaded_the_config() {
+    let alpha = TestRuntime::new().unwrap();
+    let beta = TestRuntime::new().unwrap();
+    let (config, _) = setup(&alpha);
+    let (_daemon, path) = start(&alpha, &config);
+    let original = fs::read(&path).unwrap();
+    for name in ["daemon-repos.json", "core-repos.json"] {
+        let file = Path::new(&config.paths.state_dir).join(name);
+        let bytes = fs::read(&file).unwrap();
+        let mut old: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        old["process_start_time"] = serde_json::json!(u64::MAX);
+        fs::write(&file, serde_json::to_vec(&old).unwrap()).unwrap();
+        assert!(list(&path).contains("可派工=否"));
+        rejected(add(&path, &beta), "請先確認 daemon 與 Core 正在執行");
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert!(!alpha.root.path().join("git/team/beta").exists());
+        fs::write(&file, bytes).unwrap();
+        assert!(list(&path).contains("可派工=是"));
+    }
 }
 
 #[test]

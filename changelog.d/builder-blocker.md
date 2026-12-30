@@ -1,0 +1,1 @@
+- builder 可回報與 spec 衝突或無法靠檔案變更滿足的 finding。主 agent 會收到對應的 evidence、finding 和理由，有效回報不耗用重試次數。

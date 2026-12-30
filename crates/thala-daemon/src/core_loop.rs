@@ -209,13 +209,8 @@ pub(crate) fn run_loop(
             tick_unix: unix_now(),
             slow_tick_streak,
         };
-        write_json_atomic(
-            &tick_path,
-            &crate::repo_reload::RepoReportRecord {
-                status: stats,
-                repo_config: config.applied_repos(),
-            },
-        )?;
+        write_json_atomic(&tick_path, &stats)?;
+        config.report_repos(crate::repo_reload::CORE_REPOS);
         if stop_requested(&config.paths.state_dir) {
             break;
         }

@@ -180,6 +180,10 @@ M4 以單一 Docker 容器部署（`tini` → `thala-init` → `thala-daemon` �
 
 `setup`、`drain`、`intake`、`budget`、`retention`、`forge`、`volume`、`restore` 在 clap 定義中標為 `hide = true`，不出現在 `thala --help` 的子命令列表，但仍可直接呼叫（`setup` 除外，仍是 stub）。`thala` 退出碼：2 為輸入錯誤、3 為拒絕、4 為資料庫或本機讀寫失敗、5 為 `drain --wait` 逾時；`health` 另用 1（unhealthy）與 2（degraded）。事件串流不是 CLI 子命令，屬 monitor 協定查詢（`MonitorQuery::Events`）。
 
+builder 在修復時若遇到 spec 衝突（`spec_conflict`）或無法靠檔案變更滿足的 finding（`not_fixable_by_file_changes`），可按修復提示回報 `blocker`。回報須指向這次輸入中待修復的 evidence、finding 並附上理由，不能同時交付檔案變更。只改 commit 訊息不會形成新 candidate。有效回報不計入重試，`status` 會列出要主 agent 決定的問題。
+
+用 `decide` 回答時，`{"disposition":{"disposition":"repair"}}` 會要求繼續修復，`{"disposition":{"disposition":{"dismissed":{"reason":"已確認不需修改"}}}}` 會略過該 finding。全部確認略過後仍須重新審查或重跑原 gate 才能驗收。只有摘要而沒有結構化回報的無變更 job 依原規則處理。
+
 `retry_limit` 限制同一 stage 的重試計數。計數達上限就停止派工，設為 0 時連首次也不派。
 已預留但尚未啟動就被取代的 job 會占用 attempt 編號，不扣重試次數。例如 `retry_limit=1` 時，未啟動的 gate 第 1 次被取代後仍能派第 2 次。
 [Core 回歸測試](crates/thala-daemon/tests/m7_git_retry/core_loop_tests.rs) 同時核對 attempt 編號和重試計數。

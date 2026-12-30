@@ -2842,7 +2842,7 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
     let find_job = jobs_by_reference(&facts.jobs, results.len());
     let mut applied_results = Vec::new();
     let mut history_only = Vec::new();
-    let mut retry_jobs = BTreeMap::new();
+    let mut measurement_failures = BTreeSet::new();
     for result in results {
         let Some(job) = find_job(&result.binding.job) else {
             history_only.push((result.binding.job.clone(), vec![BindingMismatch::JobId]));
@@ -2852,9 +2852,9 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
             crate::job::ResultAcceptance::Applied => applied_results.push(result.clone()),
             crate::job::ResultAcceptance::HistoryOnly(mismatches) => {
                 if crate::job::history_only_failure(result, &mismatches)
-                    == Some(FailureClass::ContractViolation)
+                    == Some(FailureClass::ExecutorConfig)
                 {
-                    retry_jobs.insert(&result.binding.job, (None, true));
+                    measurement_failures.insert(&result.binding.job);
                 }
                 history_only.push((result.binding.job.clone(), mismatches));
             }
@@ -2932,6 +2932,7 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
         .unwrap_or_default();
 
     // 每個 job 與 attempt 只記一次，保留最先出現的 stage 和是否已符合重試條件。
+    let mut retry_jobs = BTreeMap::new();
     for result in &applied_results {
         if let JobOutcome::Failed(class) = result.outcome {
             if matches!(
@@ -2946,10 +2947,17 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
             }
         }
     }
+    for job in &contract_violation_jobs {
+        retry_jobs.insert(job, (None, true));
+    }
     for decision in &facts.decisions {
         if let DecisionKind::CandidateNotRetained { job, .. } = &decision.kind {
             retry_jobs.entry(job).or_default();
         }
+    }
+    // 量測失敗的 builder 仍要靠 CandidateNotRetained 清理 worktree，不能因此扣重試。
+    for job in measurement_failures {
+        retry_jobs.remove(job);
     }
     if !retry_jobs.is_empty() {
         for job in &facts.jobs {

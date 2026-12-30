@@ -10,7 +10,7 @@ use thala_domain::ship_candidate::{
     ConflictHunk, DiffRegion, MergeStrategy, ResolutionDiff, TargetTip,
 };
 
-use crate::cli::GitCli;
+use crate::cli::{GitCli, GitCliError};
 use crate::identity::output_text;
 
 impl GitCli {
@@ -160,24 +160,32 @@ impl GitCli {
         }
         output
     }
-}
 
-impl GitHistoryPort for GitCli {
-    fn tip(&self, _repo: &RepoId, branch: &BranchName) -> CommitId {
+    /// 保留既有的空 tip 語意，另將無法執行查詢的錯誤交給 Core。
+    pub fn branch_tip(&self, branch: &BranchName) -> Result<CommitId, GitCliError> {
         let reference = format!("refs/heads/{}", branch.as_ref());
-        self.run([
+        let output = self.run_raw([
             OsString::from("rev-parse"),
             OsString::from("--verify"),
             OsString::from("--end-of-options"),
             reference.into(),
-        ])
-        .ok()
-        .and_then(|output| output_text(output.stdout, "rev-parse tip").ok())
-        .map(|commit| CommitId::from(commit.trim()))
-        .unwrap_or_else(|| CommitId::from(""))
+        ])?;
+        if !output.status.success() {
+            return Ok(CommitId::from(""));
+        }
+        Ok(CommitId::from(
+            output_text(output.stdout, "rev-parse tip")
+                .unwrap_or_default()
+                .trim(),
+        ))
     }
 
-    fn contains(&self, _repo: &RepoId, branch: &BranchName, commit: &CommitId) -> bool {
+    /// Git 正常結束時沿用既有判定。查詢無法執行時不能據此否定已核准的 gate 來源。
+    pub fn branch_contains(
+        &self,
+        branch: &BranchName,
+        commit: &CommitId,
+    ) -> Result<bool, GitCliError> {
         let reference = format!("refs/heads/{}", branch.as_ref());
         self.run_raw([
             OsString::from("merge-base"),
@@ -185,7 +193,18 @@ impl GitHistoryPort for GitCli {
             commit.as_ref().into(),
             reference.into(),
         ])
-        .is_ok_and(|output| output.status.success())
+        .map(|output| output.status.success())
+    }
+}
+
+impl GitHistoryPort for GitCli {
+    fn tip(&self, _repo: &RepoId, branch: &BranchName) -> CommitId {
+        self.branch_tip(branch)
+            .unwrap_or_else(|_| CommitId::from(""))
+    }
+
+    fn contains(&self, _repo: &RepoId, branch: &BranchName, commit: &CommitId) -> bool {
+        self.branch_contains(branch, commit).unwrap_or(false)
     }
 
     fn tree_of(&self, commit: &CommitId) -> Option<TreeId> {

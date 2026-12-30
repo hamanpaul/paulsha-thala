@@ -1,0 +1,146 @@
+//! 核准 plan 且通過審查的 claim 在 Git 暫時無法啟動時不得重做已完成的 stage。
+
+use super::m5_exit_p9_tests::{p9_ship_fixture, RUNTIME};
+use super::tests::m4_fixture_config;
+use super::*;
+
+#[test]
+fn m7_git_spawn_failure_preserves_approved_plan_and_pending_gate() {
+    let (mut fixture, connection, initial, _) = p9_ship_fixture();
+    let config = m4_fixture_config(&fixture, &initial);
+    let claim = &initial.claim.id;
+    thala_store::write::adopt_plan_with_review(
+        &connection,
+        initial.plan.as_ref().unwrap(),
+        &thala_domain::ids::DecisionId::from("m7-accepted-plan"),
+        None,
+        &|source| source == &initial.merge_queue.current_tip,
+    )
+    .unwrap();
+    let mut watch = TargetTipWatch::default();
+    let mut tick = |git: &mut GitCli| {
+        run_tick(
+            &connection,
+            &config,
+            RUNTIME,
+            JobIsolation::UidSeparated,
+            git,
+            &mut watch,
+        )
+        .unwrap();
+    };
+    let attempts = || {
+        thala_store::facts::load_jobs(&connection, claim)
+            .unwrap()
+            .into_iter()
+            .map(|job| (job.stage, job.r#ref.attempt, job.current, job.state))
+            .collect::<Vec<_>>()
+    };
+    let mut unavailable = fixture.cli.clone();
+    unavailable.git_bin = fixture.dir.path().join("unavailable-git");
+    // 已通過審查、輪到組 ship candidate。Git 無法啟動時，不能派 planner。
+    let reviewed = attempts();
+    for _ in 0..3 {
+        tick(&mut unavailable);
+    }
+    assert_eq!(attempts(), reviewed);
+    // 保留相同的 store，下一輪應完成原訂的 git 操作，再下一輪才派 gate。
+    tick(&mut fixture.cli);
+    assert_eq!(
+        thala_store::facts::load_claim_facts(&connection, claim)
+            .unwrap()
+            .ship_candidates
+            .len(),
+        1
+    );
+    tick(&mut fixture.cli);
+    let before = attempts();
+    assert!(
+        before.iter().any(
+            |(stage, _, current, state)| stage.as_ref() == "integration-gate"
+                && *current
+                && matches!(state, JobState::Ready)
+        ),
+        "{before:#?}"
+    );
+    // 已有 gate 預留時再度失敗，恢復後也要留在同一次 attempt。
+    for _ in 0..3 {
+        tick(&mut unavailable);
+    }
+    assert_eq!(attempts(), before);
+    tick(&mut fixture.cli);
+    assert_eq!(attempts(), before);
+}
+
+/// 未啟動就被取代的 Ready 會占用 attempt 編號，沒有失敗結果可扣重試次數。
+#[test]
+fn m7_superseded_unlaunched_gate_does_not_count_toward_retry_limit() {
+    let (mut fixture, connection, initial, form) =
+        super::m5_exit_p9_tests::p9_ship_fixture_with(|facts| {
+            facts.authorization.retry_limit = 1;
+        });
+    let config = m4_fixture_config(&fixture, &initial);
+    run_git_operation(&connection, &mut fixture.cli, &initial, &form).unwrap();
+    let claim = &initial.claim.id;
+    let mut watch = TargetTipWatch::default();
+    let mut tick = || {
+        run_tick(
+            &connection,
+            &config,
+            RUNTIME,
+            JobIsolation::UidSeparated,
+            &mut fixture.cli,
+            &mut watch,
+        )
+        .unwrap();
+        thala_store::facts::load_jobs(&connection, claim)
+            .unwrap()
+            .into_iter()
+            .find(|job| {
+                job.stage.as_ref() == "integration-gate"
+                    && job.current
+                    && matches!(job.state, JobState::Ready)
+            })
+            .expect("未達重試上限，應可派 integration gate")
+    };
+    let first = tick();
+    assert_eq!(first.r#ref.attempt, 1);
+    assert!(first.last_runtime_envelope.is_none());
+    thala_store::write::supersede_ready_job(&connection, &first.r#ref, unix_now()).unwrap();
+    let second = tick();
+    assert_eq!(second.r#ref.attempt, 2);
+    let facts = thala_store::facts::load_claim_facts(&connection, claim).unwrap();
+    let Derivation::Continue(step) =
+        derive_core_step(&facts, &mut fixture.cli, &config.harness_tables)
+    else {
+        panic!("尚未完成 integration gate");
+    };
+    assert!(!step
+        .trace
+        .reconciled
+        .retry_counts
+        .contains_key(&first.stage));
+}
+
+/// 查詢有正常完成且來源確實不在目標分支上時，照常依 PlanInvalid 重派 planner。
+#[test]
+fn m7_gate_source_outside_target_history_still_requires_planning() {
+    let (mut fixture, connection, mut facts, form) = p9_ship_fixture();
+    let config = m4_fixture_config(&fixture, &facts);
+    let GitOperationIntent::FormShipCandidate { source_commit, .. } = form else {
+        unreachable!();
+    };
+    *facts.gate_sources.values_mut().next().unwrap() = source_commit;
+    let Derivation::Continue(step) =
+        derive_core_step_for_tick(&connection, &facts, &mut fixture.cli, &config, unix_now())
+            .unwrap()
+    else {
+        panic!("來源不在目標分支上時不能結案");
+    };
+    assert!(
+        step.actions().iter().any(|action| {
+            matches!(action, NextAction::ReadyJob(ready) if ready.stage.as_ref() == "planning")
+        }),
+        "{step:#?}"
+    );
+}

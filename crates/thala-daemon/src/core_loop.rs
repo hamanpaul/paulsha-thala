@@ -11028,7 +11028,8 @@ mod cleanup {
                         ('c','candidate','g',NULL), ('d','spec','g',NULL);
                  INSERT INTO ship_candidates(claim_id, ship_candidate_id, source_candidate_id)
                  VALUES ('c','ship','d');",
-            ).unwrap();
+            )
+            .unwrap();
             let due = |now| expired_candidate_ref_claims(&db, now).unwrap();
             assert_eq!(due(1), [thala_domain::ids::ClaimId::from("d")]);
             assert_eq!(due(2).len(), 2, "同張 claim 另有一個 ref 剛到期");

@@ -36,11 +36,18 @@ python3 -I scripts/direct/ctl-env.py check --instance "$instance" \
 ```bash
 alpha="$S/git/repo"
 readlink "$P/current" > "$B/runtime"
-git -C "$alpha" rev-parse HEAD refs/heads/main > "$B/alpha.refs"
-git -C "$alpha" status --porcelain
+git -C "$alpha" rev-parse HEAD refs/heads/main | tee "$B/alpha.before-drain.refs"
+git -C "$alpha" fsck --full --no-dangling
+git -C "$alpha" diff --name-status --
+git -C "$alpha" ls-files --others
+git -C "$alpha" diff --cached --name-status HEAD --
 ```
 
-若 checkout 有未提交變更、正在換版或仍有不明的派工閘門，先釐清。不要重設 HEAD、重種原 repo 或修改資料庫來通過檢查。
+**以受管 repo 的物件和 refs 核對合併結果。** 將上面的 tip 與種入紀錄及後續核准的分支更新比對。Thala 合併時以舊 tip 為條件更新目標 ref（CAS），保留 index 和工作檔。若 HEAD 指向該分支，最後一行可能顯示看似要撤銷合併的差異。這是正常現象，不能只憑 `git status --porcelain` 有輸出就認定有人改檔。要看合併後的內容，請用 `git -C "$alpha" show refs/heads/main:路徑`。
+
+另查有沒有人直接修改受管目錄。`diff` 不加 `--cached` 會列出工作檔與 index 的差異，`ls-files --others` 會列出未追蹤的檔案（含被忽略的檔案）。若 index 與 HEAD 不同，將 `checkout_base` 設為種入或上次實際檢出時已核對的提交，再用 `git -C "$alpha" diff --cached --name-status "$checkout_base" --` 確認 index 是否仍與當時一致。不要假設基準一定是 HEAD 的上一個提交。
+
+若 refs 無法對上紀錄、`fsck` 失敗、檔案或 index 有來歷不明的變更、正在換版或仍有不明的派工閘門，先釐清。不要重設 HEAD、覆寫工作檔、重種原 repo 或修改資料庫來通過檢查。
 
 ## 2. 在來源 repo 準備 gate
 
@@ -126,14 +133,20 @@ git bundle list-heads "$B/beta.bundle" HEAD refs/heads/main
 "$ctl" down
 ```
 
-服務停止後再次記下原 repo 的狀態，避免排空期間完成的合併造成比對錯誤。
+服務停止後再次記下原 repo 的狀態。與步驟 1 的 `alpha.before-drain.refs` 比對，若有差異，先核對排空期間完成的合併。以停機時的 refs 核對備份。
 
 ```bash
-git -C "$alpha" rev-parse HEAD refs/heads/main > "$B/alpha.refs"
+git -C "$alpha" rev-parse HEAD refs/heads/main | tee "$B/alpha.refs"
+```
+
+確認兩次記錄之間的變化都有依據後，複製並檢查備份。
+
+```bash
 cp -a --reflink=auto -- "$C" "$B/config"
 cp -a --reflink=auto -- "$S" "$B/data"
 cp -a --reflink=auto -- "$P" "$B/runtimes"
 git -C "$B/data/git/repo" rev-parse HEAD refs/heads/main | cmp "$B/alpha.refs" -
+git -C "$B/data/git/repo" fsck --full --no-dangling
 ```
 
 保留整份設定、稽核、SQLite 與其附屬檔、Git 物件和 refs、claim、release 與 runtime。若有自訂目錄在上述路徑之外，另做同一時間點的離線備份。備份含憑證，須限制存取，暫存的 user unit run 目錄不需備份。下例依產生器預設 `paths.state_db` 查詢備份，若實際檔名不同請調整。

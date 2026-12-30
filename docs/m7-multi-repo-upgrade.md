@@ -1,0 +1,223 @@
+# 在同 UID 直接部署加入第二個 repo
+
+這份手冊適用於已完成安裝的 Linux 受管直接部署。原有 Rust repo 稱為 `alpha`，新增的 Python repo 稱為 `team/beta`。兩者沿用同一個 Core、SQLite、agent 與全域額度。各自有獨立的 checkout、gate 和依目標分支排序的 merge queue。只想更新程式而維持單 repo 時，保留原設定即可。
+
+**先確認適用範圍。** 這次變更需要停機。容器部署仍維持單 repo。直接部署須為 `deployment=local`、`managed_release=true`、`same_uid_execution_enabled=true`。同帳號的 job 能讀取部署憑證和修改另一個 repo 的檔案，只納入可信任的專案。每張 claim 仍須有 `authorization.same_uid_opt_in=true`，最終核准前依 [M6 Q53](m6-spec.md) 在另一份 checkout 獨立重跑檢查。
+
+## 1. 記下原部署與目標
+
+以該部署的非 root 帳號在對應版本的 Thala 原始碼根目錄操作。以下用 Bash，先依[直接部署布局](m6-design/wp-a0-direct-deploy.md)替換實際 instance 與路徑。`B` 要在這三個目錄之外，空間足夠且僅部署帳號能讀取。使用既有、可信任的 `ctl.env`，`thala-ctl` 會以 shell 載入它。
+
+```bash
+set -euo pipefail
+umask 077
+instance=example
+C="$HOME/.config/thala/$instance"
+S="$HOME/.local/share/thala/$instance/data"
+P="$HOME/.local/share/thala/$instance/runtimes"
+B="$(mktemp -d "$HOME/thala-before-repos.XXXXXXXX")"
+export THALA_HOST_ENV="$C/ctl.env"
+ctl="$PWD/scripts/container/thala-ctl"
+python3 -I scripts/direct/ctl-env.py check --instance "$instance" \
+  --config "$C/daemon.json" --runtimes-dir "$P"
+"$ctl" preflight
+"$ctl" volume-key
+"$ctl" exec status --runtime
+"$ctl" exec admin claims
+"$ctl" exec doctor --strict
+```
+
+每個 `thala-ctl` 命令都要看退出碼與首行 `OK`、`REFUSED` 或 `FAILED`。內層 JSON 在首行之後。先保存 volume key、現役 runtime、原 repo 的 HEAD 與各受管分支 tip。以下示範原 `repo_dir` 為 `$S/git/repo`、目標為 `main`。實際目標不一定等於 HEAD，請按原值逐支確認。
+
+```bash
+alpha="$S/git/repo"
+readlink "$P/current" > "$B/runtime"
+git -C "$alpha" rev-parse HEAD refs/heads/main > "$B/alpha.refs"
+git -C "$alpha" status --porcelain
+```
+
+若 checkout 有未提交變更、正在換版或仍有不明的派工閘門，先釐清。不要重設 HEAD、重種原 repo 或修改資料庫來通過檢查。
+
+## 2. 在來源 repo 準備 gate
+
+Core 從每個 claim 的目標分支 tip 讀取 `.thala/gates/<id>.json`，檔名須與 `id` 相同。定義、入口與測試都要先提交到來源 repo 的目標分支。只修改受管目錄的工作檔不會生效。兩邊可以各有 `integration` 第 1 版。若原 repo 已有 gate，保留既有定義，修改內容時提高該 repo 的 `revision`。plan 要釘選正確版本，並讓出貨必跑的 gate 對應到驗收標準。
+
+### Rust 的 alpha
+
+適用於有 `Cargo.lock`、函式庫和測試的 Rust 專案。`.thala/gates/integration.json` 可寫成以下內容。
+
+```json
+{
+  "id": "integration",
+  "revision": 1,
+  "how_to_execute": "cargo test --locked --lib --tests",
+  "required_environment": "runner=cargo-test",
+  "evidence_surfaces": ["base", "spec", "integration_tree"],
+  "ship_required": true,
+  "implementation_paths": [".thala/gates/integration.json"]
+}
+```
+
+`cargo-test` 需要明列測試目標。先在乾淨 checkout 執行相同命令，確認確實有測試。不要在命令裡串接 shell 指令。
+
+### Python 的 team/beta
+
+假設 repo 根目錄有 `sample_math.py`，`tests/test_math.py` 透過 `import sample_math` 使用它。將 `sample_math` 換成實際測試會載入的模組名稱。`.thala/gates/integration.json` 如下。
+
+```json
+{
+  "id": "integration",
+  "revision": 1,
+  "how_to_execute": ".thala/gates/integration/run.py",
+  "required_environment": "runner=worktree-exec\npackage=sample_math",
+  "evidence_surfaces": ["base", "spec", "integration_tree"],
+  "ship_required": true,
+  "implementation_paths": [".thala/gates/integration.json", ".thala/gates/integration/"]
+}
+```
+
+在 `.thala/gates/integration/run.py` 放入入口。
+
+```python
+from pathlib import Path
+import sys
+import unittest
+
+root = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(root))
+suite = unittest.defaultTestLoader.discover(str(root / "tests"))
+if not suite.countTestCases():
+    raise SystemExit("沒有找到測試")
+result = unittest.TextTestRunner(verbosity=2).run(suite)
+raise SystemExit(0 if result.wasSuccessful() else 1)
+```
+
+先在來源 checkout 執行 `python3 -B .thala/gates/integration/run.py`。確認 `toolchain_executables.python3` 指向可用的 Python 3.8 以上版本。實際的 [worktree-exec runner](../crates/thala-daemon/src/gate_runner.rs) 會啟動 Python，故 `how_to_execute` 第一項直接填相對入口路徑。測試要在同一程序載入每個 `package=` 指定的模組，模組檔必須在此次 worktree 內。另開 Python 子程序、載入系統安裝版或執行後入口內容改變都無法通過驗證。單獨執行入口只能先檢查測試，正式 evidence 仍由 runner 產生。
+
+在 beta 的來源 checkout 確認 HEAD 就是已審核的 `main`，再製作包含 HEAD 與目標分支的完整 bundle。若需要其他分支，另列出對應 ref。
+
+```bash
+src=/srv/projects/beta
+test "$(git -C "$src" symbolic-ref HEAD)" = refs/heads/main
+test -z "$(git -C "$src" status --porcelain)"
+git -C "$src" show HEAD:.thala/gates/integration.json
+git -C "$src" rev-parse HEAD refs/heads/main > "$B/beta.refs"
+git -C "$src" bundle create "$B/beta.bundle" HEAD refs/heads/main
+git -C "$src" bundle verify "$B/beta.bundle"
+```
+
+## 3. 排空並建立可退回的離線備份
+
+先讓送件端停止提交，暫停外部同步與其他維運作業。`drain` 停止新派工，並等待執行中的 job 與未完成 git 操作歸零。若部署已停機，確認 user unit 與其所有程序都已停止，再直接做離線備份，保留原先停機及派工狀態。
+
+```bash
+"$ctl" exec drain --wait --timeout 600
+"$ctl" exec drain status --json
+```
+
+記下這次的 `opened=true` 及 `opened_seq`。若為 `opened=false`，原閘門屬於先前操作，先確認原因，不可自行重開。若逾時，保留閘門並查看剩餘項目。確認 `active_jobs` 與 `pending_git_operations` 都為 0，且沒有其他程式寫入後才繼續。
+
+```bash
+"$ctl" down
+cp -a --reflink=auto -- "$C" "$B/config"
+cp -a --reflink=auto -- "$S" "$B/data"
+cp -a --reflink=auto -- "$P" "$B/runtimes"
+git -C "$B/data/git/repo" rev-parse HEAD refs/heads/main | cmp "$B/alpha.refs" -
+```
+
+保留整份設定、稽核、SQLite 與其附屬檔、Git 物件和 refs、claim、release 與 runtime。若有自訂目錄在上述路徑之外，另做同一時間點的離線備份。備份含憑證，須限制存取，暫存的 user unit run 目錄不需備份。下例依產生器預設 `paths.state_db` 查詢備份，若實際檔名不同請調整。
+
+```bash
+python3 -I - "$B/data/state/state.db" <<'PY'
+from pathlib import Path
+import sqlite3
+import sys
+
+db = sqlite3.connect(Path(sys.argv[1]).resolve().as_uri() + "?mode=ro", uri=True)
+if db.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+    raise SystemExit("備份資料庫檢查失敗")
+for row in db.execute("""
+    SELECT repo, target_branch, closure_kind, count(*) FROM claims
+    GROUP BY repo, target_branch, closure_kind ORDER BY repo, target_branch
+"""):
+    print(row)
+for row in db.execute("SELECT path FROM worktrees WHERE deleted_seq IS NULL"):
+    print("仍有登記的 worktree", row[0])
+PY
+```
+
+核對所有歷史 claim，包含已結案的資料。清單模式使用 `worktree_root/<repo_id>/` 及 `isolation_root/<repo_id>/`。若有舊 worktree 仍須使用，先在舊設定下完成收取和清理，重新排空備份。
+
+- 原 `repo_id` 非空時，沿用其精確大小寫、原 `repo_dir` 及原來的目標分支。歷史資料若與設定不符，先停止轉換。
+- 原 `repo_id` 為空或省略時，只有歷史 claim 唯一指向同一非空 repo，且已與原 checkout 核對，才能沿用這個識別。若沒有歷史 claim，由管理者明確指定原 repo 的識別。若歷史有空值、不同識別或來源不明的舊 gate，保留單 repo 設定，先釐清來源。不要猜測名稱或改寫歷史。
+
+若目前仍使用舊程式，先保留單 repo 設定，用既有的 `"$ctl" up --resume-fresh` 和 `"$ctl" upgrade-runtime "$M7_IMAGE"` 切到經驗收的多 repo 版本。`M7_IMAGE` 是已備妥的本機映像。核對 runtime、release、原派工閘門與 `doctor --strict` 後再次 `"$ctl" down`。已使用多 repo 版本則略過這次換版。
+
+## 4. 轉換設定並且只種入 beta
+
+保留 `daemon.json` 所有其他欄位，將頂層 `repo_id`、`repo_dir` 和可選的 `forge` 移到第一筆。加入非空的 `repos` 清單。以下為變動部分，範例路徑需換成實際的絕對路徑，JSON 不會展開環境變數。
+
+```json
+{
+  "repos": [
+    {"repo_id": "alpha", "repo_dir": "/srv/thala/data/git/repo"},
+    {"repo_id": "team/beta", "repo_dir": "/srv/thala/data/git/team/beta", "target_branch": "main"}
+  ]
+}
+```
+
+原 repo 省略 `target_branch` 可讓 claim 照原本的分支提交。beta 明定只接受 `main`。識別可以是單段或 `owner/name`，各段限 ASCII 英數、底線、連字號與點，不可以點結尾或使用 `.git`。識別和目錄各自都不能重複、僅大小寫不同或互相包含。不可經過符號連結、使用 `..`、共用 Git 物件庫，或與 worktree／隔離目錄重疊。新 repo 使用獨立目錄，首次種入前須不存在或為空。
+
+若原本設定了 `forge`，完整保留在原 repo 下。另一筆有需要時另設其 `repo_slug` 與存取設定。Linux 上的 [實際 forge 呼叫](../crates/thala-daemon/src/github.rs) 仍要求獨立的 `forge_uid`，同 UID 產生器預設不提供。這份流程可驗證本機 Git，不能據此判定已能操作遠端。不要以部署帳號填補獨立 UID。
+
+將完整新設定先存成同目錄下的 `daemon.next.json`，核對差異與原檔擁有者。以下先用新版本的 CLI 檢查暫存檔，看到 `repo=alpha` 與 `repo=team/beta` 且無錯誤才換檔。
+
+```bash
+chmod 0600 "$C/daemon.next.json"
+"$P/current/thala/bin/thala" --config "$C/daemon.next.json" admin check-config
+mv -T -- "$C/daemon.next.json" "$C/daemon.json"
+"$ctl" seed-repo --repo team/beta "$B/beta.bundle"
+beta="$S/git/team/beta"
+git -C "$beta" rev-parse HEAD refs/heads/main | cmp "$B/beta.refs" -
+git -C "$alpha" rev-parse HEAD refs/heads/main | cmp "$B/alpha.refs" -
+git -C "$beta" show refs/heads/main:.thala/gates/integration.json
+"$ctl" exec admin check-config
+"$ctl" preflight
+```
+
+第一次種入應顯示 `CLONED`。必須重試時可加 `--if-same`，僅在目的 HEAD 和來源相同時回報 `SAME`。它不會更新分支或核對所有檔案，仍要比對 refs。缺少識別、識別未登記、來源缺 HEAD 或目的 HEAD 不同時，先停下查明，不可刪除原 checkout。
+
+## 5. 檢查後恢復原有服務狀態
+
+```bash
+"$ctl" up --resume-fresh
+"$ctl" volume-key
+"$ctl" exec drain status --json
+"$ctl" exec status --text
+"$ctl" exec doctor --json
+"$ctl" exec doctor --strict
+"$ctl" exec decision-queue --text
+```
+
+確認 volume key 不變，歷史 claim 仍屬原 repo。`doctor` 的 `repos` 應各有一筆，沒有 `error`。有錯時查看 `entries` 的 repo、claim 和說明。`status --runtime` 的並行數量按 repo 顯示，閒置時可為 0。決策佇列可以是空的。清單模式的預設 JSON 每項含 `repo`、`claim`、`question`，舊單 repo 格式仍為 `[claim, question]`。
+
+只有在原本已開放派工、確認本次持有 Drain 且已獲准恢復時，將 `seq` 設為步驟 3 記錄的 `opened_seq`，執行 `"$ctl" exec drain --reopen --expect-seq "$seq"`，再執行 `"$ctl" health`。保留原本的停工、停止送件或其他閘門。Drain 尚開啟時 health 可能顯示降級。
+
+用兩份已核准的完整 `SubmitRecord` 驗證。兩個 `claim` 必須全域唯一。第一份填原 `repo` 及 `target_branch`，第二份填 `team/beta` 與 `main`，分別附上該 claim 的 spec、授權、budget 和 workflow。多 repo 不使用未指定 repo 的 `--smoke`。
+
+```bash
+"$ctl" exec submit --file "$alpha_submit"
+"$ctl" exec submit --file "$beta_submit"
+"$ctl" exec status --json
+"$ctl" exec decision-queue --json
+"$ctl" exec next-step --claim "$beta_claim"
+```
+
+上例的 `alpha_submit`、`beta_submit` 是完整檔案的絕對路徑，`beta_claim` 是第二份的 claim 識別。核對兩個 plan 各自使用來源 repo 的 gate、佇列問題歸屬正確，且合併只改變對應目標分支。共用 slot 或額度不足時可能依全域順序等待。送件前的設定檢查不會執行 gate，請另核對兩邊實際回收的 evidence。
+
+## 6. 退回或移除
+
+- 設定檢查失敗且尚未換檔時，保留舊設定。已換檔但新程式尚未寫入任何多 repo 狀態時，停機後可將備份的 `daemon.json` 以原權限放回，保留 beta checkout 供排查，再以原單 repo 設定檢查。
+- 已有多 repo 寫入時，若只想移除 beta，保留新版程式和歷史。確認 beta 無未結案 claim、未完成 git 操作及存留 worktree，排空停機後從 `repos` 移除 beta，保留 alpha 的清單形式與目錄，重做設定和啟動檢查。
+- 要退回 0.0.3 時，雖然 schema 沒有變更，舊程式無法解讀按 repo 區分的 gate 儲存鍵。先停止送件、排空停機，另存目前完整部署與操作紀錄，核對換版後發生的提交、合併和外部操作。還原會放棄備份以後的狀態，須取得資料損失的明確同意。將現有目錄移到保留位置，再將同一時間點的 `$B/config`、`$B/data`、`$B/runtimes` 與自訂備份各自還原到原絕對路徑，保留權限、連結和擁有者。只切回程式、只還原 SQLite 或刪除 beta 設定都不足以退版。若備份來自新版，另需有與 0.0.3 對應的完整備份才可退回。
+- 核對 `P/current`、原 HEAD、各目標分支、volume key、歷史 claim 與 `doctor --strict`。依原來服務狀態決定是否使用 `up --resume-fresh`，既有部署不可使用 `up --fresh` 重新初始化。未確認完整性或沒有可用備份時保持停機。

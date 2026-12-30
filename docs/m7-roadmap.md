@@ -225,7 +225,8 @@
 | 營運 #47 | open M；以 CLI request_id 建獨立 op→request 收據，不改 schema，讓重送共同辨識。 |
 | 營運 #67 | open M；決定慢 DNS 策略、統一 preflight 與 daemon 判定，逾時指出步驟。 |
 | 營運 #98 | open M；決定租用 UID 是否設 per-UID RLIMIT_NPROC，目前只是設計風險；與多 repo 一起評估。 |
-| 營運 #106 | open M；SQL 每 harness／訂閱只取最新、排除被引用的到期 ref、只清待處理 worktree 分支；保留期限另議。 |
+| 營運 #106 | 已處理[結案後的收尾](performance.md#結案後的收尾)。Core 篩選待處理的 ref 與分支，daemon 按 repo 盤點。 |
+| 營運 #185 | 寫入後首次重讀 runtime 觀測的成本隨 snapshot 筆數增加，另案追蹤。 |
 | 營運 #119 | open S；容器前置 .thala-bin，或依裁決更新規格／README 並由 check-config 提示。 |
 | 營運 #122 | open M；依 O-10 有條件回寫或提示 sync-creds，補部署指引。 |
 | 營運 #123 | open S；Claude 解析 Bash 讀取與 tool_result，無法解析設 incomplete，補 prompt 與測試。 |
@@ -233,7 +234,7 @@
 | 營運 #137 | open M；提示已安裝 daemon 設定與新版差異，現況仍成立。 |
 | 營運 #138 | open S；daemon 停止時回傳非零狀態，現況仍成立。 |
 | 營運 #140 | open M；處理同 UID 部署的 GitHub 查詢，現況仍成立。 |
-| 營運 Core tick 耗時 | partial L；每個 open claim 每 tick 全量載入推導，缺增量或跳過未變 claim；一起 #106。 |
+| 營運 Core tick 耗時 | partial L。每個未結案 claim 每輪仍完整載入推導，尚未略過未變的 claim。 |
 | 營運 idle 與同 stage 過久 | open M；新增停留門檻、告警及 doctor／view 呈現。 |
 | 營運 子 claim 等待父整合告警 | open S；新增等待起點、門檻及告警。 |
 | 營運 CHANGELOG 並行衝突 | partial S；CLAUDE.md 仍要求同步修改 Unreleased，與片段機制衝突；刪除兩條要求需另行處理。 |
@@ -255,7 +256,7 @@
 | 驗證 image 建置外部來源重試 | partial S；補 build 層級暫時性錯誤重試；一起 CI 外部套件來源。 |
 | M6 移至 M7 實戰表現選模 | 待盤點，暫估 M（須釐清證據與選模範圍）；依實戰證據選模，與 M7 JEV 資格一起做。 |
 | M6 移至 M7 暫時授權到期 | 待盤點，暫估 M（須釐清事件與授權語意）；補額度恢復與指定事件到期。 |
-| M6 移至 M7 claude 週額度守門線 | 待盤點，暫估 S（須釐清設定與測試範圍）；調整為 95%。 |
+| M6 移至 M7 claude 週額度守門線 | [策略檔](scheduling-policy.md)已調整為 95%。既有安裝需另行切換策略。 |
 | M6 移至 M7 啟用排程策略 | 待盤點，暫估 M（須釐清策略與驗證範圍）；先完成 #130、#131 再啟用。 |
 | 後續 #48 | open L；規格 §9.3 列為 M7 之後，未開始；一起待 H 裁決。 |
 | 後續 #49 | open L；規格 §9.3 列為 M7 之後，未開始；一起待 H 裁決。 |

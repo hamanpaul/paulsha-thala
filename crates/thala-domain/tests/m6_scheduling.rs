@@ -150,7 +150,11 @@ fn selection_contract_uses_activation_and_checks_eligibility() {
         .collect();
     let facts = SchedulingSelectionFacts::new(activation, supported, vec![]);
     assert_eq!(facts.active_profile_record(), &policy.profiles.fast);
-    assert_eq!(facts.guard_line("claude"), Some(85));
+    assert_eq!(facts.guard_line("claude"), Some(95));
+    for subscription in ["codex", "copilot", "agy"] {
+        assert_eq!(facts.guard_line(subscription), Some(90));
+    }
+    assert_eq!(facts.guard_line("pi"), None);
     assert_eq!(facts.guard_line("missing"), None);
     assert!(facts.adapter_supported.windows(2).all(|w| w[0] < w[1]));
     let model = |h: &str, m: &str| AgentModel {

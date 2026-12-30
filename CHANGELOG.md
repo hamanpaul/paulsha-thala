@@ -10,6 +10,11 @@
 
 - Linux 同 UID 直接部署的 `upgrade-runtime` 會提示新版新增但尚未設定的欄位，以及仍沿用舊預設的變更。保留自訂值與 repo 登記，不改寫 `daemon.json`。
 
+### Changed
+
+- 已結案的 claim 若只有 evidence 需保留的 candidate ref，且分支清理已完成，Core 不再每輪重讀完整 facts。daemon 按 repo 盤點殘留的分支與 ship ref，仍會重試未完成的清理。
+- 調度策略中的 claude 週額度守門線從 85% 調為 95%，其他訂閱與預留後至少剩 10% 的規則不變。既有安裝需手動切換策略。
+
 ### Fixed
 
 - 修正已完成的 claim 在合併後少算整合 gate 的問題。`next-step` 與 monitor 的驗收進度依結案紀錄顯示，既有紀錄也適用。

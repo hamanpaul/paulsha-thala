@@ -379,6 +379,55 @@ fn m5_r62_expired_unreferenced_candidate_ref_is_recycled_and_exit_gate_passes() 
 }
 
 #[test]
+fn m7_reopened_issue_has_its_own_claim_and_retention_deadline() {
+    let site = site();
+    let mut git = site.repo.cli.clone();
+    let closed = wall_now();
+    let for_issue = |name: &str, end| {
+        add_claim_with(&site, name, end, |facts, _| {
+            facts.claim.issue = Some("42".into());
+        })
+    };
+    let first = for_issue("first", Some(closed));
+    let recycle = |git: &mut GitCli, now| {
+        cleanup::recycle_expired_candidate_refs(&site.connection, git, unix(now));
+    };
+    let deadline = closed + RETENTION_SECS;
+    recycle(&mut git, deadline - 1);
+    assert_kept(&site, &first.free, "第一張尚未到期");
+
+    // V1 保留原結案紀錄。重開同一 issue 後，新 claim 仍須出現在下一輪工作清單。
+    let reopened = for_issue("reopened", None);
+    let open = thala_store::facts::load_open_claims(&site.connection).unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].id, reopened.claim);
+    assert_eq!(open[0].issue.as_deref(), Some("42"));
+    recycle(&mut git, deadline);
+    assert_recycled_by(&site, &first.free, &recycle_operations(&site, &first)[0]);
+    assert_kept(&site, &first.kept, "原 claim 的 evidence");
+    assert_kept(&site, &reopened.free, "新 claim 仍在進行");
+
+    thala_store::write::cancel_claim(
+        &site.connection,
+        &reopened.claim,
+        "重開後撤回",
+        deadline,
+        RETENTION_SECS,
+    )
+    .unwrap();
+    recycle(&mut git, deadline + RETENTION_SECS - 1);
+    assert_kept(&site, &reopened.free, "新 claim 有自己的保留期限");
+    recycle(&mut git, deadline + RETENTION_SECS);
+    assert_recycled_by(
+        &site,
+        &reopened.free,
+        &recycle_operations(&site, &reopened)[0],
+    );
+    assert_kept(&site, &reopened.kept, "新 claim 的 evidence");
+    assert_eq!(recycle_operations(&site, &first).len(), 1);
+}
+
+#[test]
 fn m5_r62_open_claim_candidate_refs_are_not_recycled() {
     let now = wall_now();
     let site = site();
@@ -743,6 +792,134 @@ fn m5_exit_p8b_r62_ref_waits_for_builder_worktree_deletion_across_restart() {
     tick(&site, &new_runtime);
     reconcile(&site);
     assert_eq!(recycle_operations(&site, &claim), operations);
+}
+
+#[test]
+fn m7_unattempted_missing_branch_skips_facts_until_it_appears() {
+    use thala_domain::worktree::{WorktreeEvent, WorktreeIntent, WorktreeRecord};
+
+    let site = site();
+    let branch = "thala/late/build/1";
+    let claim = add_claim_with(&site, "late", Some(wall_now()), |facts, _| {
+        let job = facts.candidates[0]
+            .accepted
+            .as_ref()
+            .unwrap()
+            .by_job
+            .clone()
+            .unwrap();
+        let path = Path::new(&site.config.paths.worktree_root)
+            .join(facts.claim.id.as_ref())
+            .join(job.job.as_ref())
+            .join(job.attempt.to_string());
+        facts.worktrees.push(WorktreeRecord {
+            intent: WorktreeIntent {
+                id: thala_domain::ids::WorktreeId(format!("{}@{}", job.job, job.attempt)),
+                job,
+                claim: facts.claim.id.clone(),
+                path: path.to_string_lossy().into_owned(),
+                branch: Some(branch.into()),
+                temp_ref: None,
+            },
+            events: vec![
+                (Seq(1), WorktreeEvent::Intended),
+                (Seq(2), WorktreeEvent::Created),
+                (Seq(3), WorktreeEvent::Deleted),
+            ],
+        });
+    });
+    let selected = || {
+        let mut git = site.repo.cli.clone();
+        cleanup::pending_branch_claims(&site.connection, &mut TickGit::Single(&mut git, false))
+            .unwrap()
+    };
+    let attempts = || {
+        thala_store::facts::load_git_operations(&site.connection, &claim.claim)
+            .unwrap()
+            .into_iter()
+            .filter(|op| op.kind == GitOperationKind::DeleteBranch)
+            .collect::<Vec<_>>()
+    };
+    let git = &site.repo.cli;
+    let reference = format!("refs/heads/{branch}");
+    let other = format!("{reference}0");
+    assert!(git
+        .update_ref_cas(&other, &claim.free.commit, None)
+        .unwrap());
+    assert!(selected().is_empty(), "同前綴的其他分支不能觸發 facts 載入");
+    tick(&site, "absent");
+    assert!(attempts().is_empty(), "分支不存在時不補造操作");
+
+    assert!(git
+        .update_ref_cas(&reference, &claim.free.commit, None)
+        .unwrap());
+    assert_eq!(selected(), ["late"]);
+    tick(&site, "appeared");
+    assert!(git.resolve_ref(&reference).unwrap().is_none());
+    assert_eq!(git.resolve_ref(&other).unwrap(), Some(claim.free.commit));
+    let ops = attempts();
+    assert_eq!(ops.len(), 1);
+    assert!(matches!(
+        ops[0].result,
+        Some(GitOperationResult::Succeeded { .. })
+    ));
+    assert!(selected().is_empty());
+}
+
+#[test]
+fn m7_closed_ref_cleanup_is_scoped_to_the_repo_and_exact_claim() {
+    use crate::config::RepoRegistrationRecord;
+    use thala_domain::projection::DoctorKind;
+
+    let mut site = site();
+    let other = RepoFixture::init(false);
+    let closed = add_claim(&site, "item", Some(wall_now()));
+    let active = add_claim(&site, "item-next", None);
+    let owner = thala_store::facts::load_claim_facts(&site.connection, &closed.claim)
+        .unwrap()
+        .claim
+        .repo;
+    site.config.same_uid_execution_enabled = true;
+    site.config.repos = vec![
+        RepoRegistrationRecord {
+            repo_id: owner.to_string(),
+            repo_dir: std::mem::take(&mut site.config.repo_dir),
+            forge: None,
+            target_branch: None,
+        },
+        RepoRegistrationRecord {
+            repo_id: "other/repo".into(),
+            repo_dir: other.dir.path().to_string_lossy().into_owned(),
+            forge: None,
+            target_branch: None,
+        },
+    ];
+    site.config.validate().unwrap();
+    let orphan = "refs/thala/ship/item/orphan";
+    let keep = "refs/thala/ship/item-next/current";
+    let branch = "refs/heads/thala/item/build/1";
+    let git = &site.repo.cli;
+    for name in [orphan, keep, branch] {
+        assert!(git.update_ref_cas(name, &closed.free.commit, None).unwrap());
+    }
+    let other_tip = other.cli.resolve_ref("refs/heads/main").unwrap().unwrap();
+    assert!(other.cli.update_ref_cas(orphan, &other_tip, None).unwrap());
+    let entries =
+        crate::worktree::worktree_reconcile(&site.config, &site.connection, unix(wall_now()));
+    assert_eq!(git.resolve_ref(orphan).unwrap(), None);
+    assert_eq!(other.cli.resolve_ref(orphan).unwrap(), Some(other_tip));
+    assert_eq!(
+        git.resolve_ref(keep).unwrap(),
+        Some(closed.free.commit.clone())
+    );
+    assert_kept(&site, &active.free, "同前綴的未結案 claim");
+    // daemon 只報告本機分支，刪除仍交給 Core 的 git 操作。
+    assert!(entries
+        .iter()
+        .any(|entry| entry.kind == DoctorKind::LocalBranchResidual
+            && entry.claim.as_ref() == Some(&closed.claim)
+            && entry.detail.contains(branch)));
+    assert_eq!(git.resolve_ref(branch).unwrap(), Some(closed.free.commit));
 }
 
 #[test]

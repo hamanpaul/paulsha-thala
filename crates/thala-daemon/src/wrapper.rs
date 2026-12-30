@@ -147,7 +147,7 @@ pub fn run_wrapper(
             configure_child(&mut child, &launch, config, runtime_dir)?;
             let (exit, timed_out) = run_child(
                 &mut child,
-                launch.timeout_secs,
+                &launch,
                 runtime_dir,
                 &mut stdout_log,
                 &mut stderr_log,
@@ -214,7 +214,7 @@ pub fn run_wrapper(
             };
             let (exit, timed_out) = run_child(
                 &mut command,
-                launch.timeout_secs,
+                &launch,
                 runtime_dir,
                 &mut stdout_log,
                 &mut stderr_log,
@@ -1270,7 +1270,7 @@ fn prepare_toolchain_bin(launch: &LaunchRecord, config: &DaemonConfig) -> io::Re
 
 fn run_child(
     command: &mut Command,
-    timeout_secs: u64,
+    launch: &LaunchRecord,
     runtime_dir: &Path,
     stdout_log: &mut File,
     stderr_log: &mut File,
@@ -1283,8 +1283,18 @@ fn run_child(
     let mut child = command
         .spawn()
         .map_err(|error| crate::platform::command_spawn_error(command, runtime_dir, error))?;
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
-    let (status, timed_out) = crate::platform::wait_for_child(&mut child, deadline, |_| Ok(()))?;
+    let deadline = Instant::now() + Duration::from_secs(launch.timeout_secs.max(1));
+    // 回收會掃描 /proc，長時間執行的 job 不必每次等待都掃描。
+    #[cfg(target_os = "linux")]
+    let mut next_reap = Instant::now();
+    let (status, timed_out) = crate::platform::wait_for_child(&mut child, deadline, |_pid| {
+        #[cfg(target_os = "linux")]
+        if matches!(launch.kind, LaunchKind::Harness) && Instant::now() >= next_reap {
+            crate::platform::unix::reap_capture_adopted_children(&launch.nonce, _pid)?;
+            next_reap = Instant::now() + Duration::from_millis(100);
+        }
+        Ok(())
+    })?;
     Ok((status.and_then(|status| status.code()), timed_out))
 }
 
@@ -2100,7 +2110,7 @@ os._exit(17)
         let stderr = root.path().join("stderr");
         let result = super::run_child(
             &mut agent,
-            launch.timeout_secs,
+            &launch,
             root.path(),
             &mut log,
             &mut File::create(&stderr).unwrap(),

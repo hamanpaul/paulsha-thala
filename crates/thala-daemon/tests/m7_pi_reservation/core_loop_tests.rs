@@ -114,10 +114,23 @@ fn m7_pi_another_profiles_balance_cannot_keep_an_underfunded_job() {
     dispatch_ready(&db, &config, &initial, ready, 10).unwrap();
     let enough = load(&config, 11);
     assert_eq!(enough.resources.api_budget_remaining, Units(100));
+    assert!(enough.api_reserved_jobs.contains(&enough.jobs[0].r#ref));
     assert!(matches!(
         actions(&enough).as_slice(),
         [NextAction::ReadyJob(_)]
     ));
+
+    // q 的餘額不讓 p 的新 job 過關；p 只有原 stage 能用自己的預留。
+    let mut another_stage = enough.clone();
+    another_stage.jobs[0].stage = "other-stage".into();
+    assert!(!actions(&another_stage)
+        .iter()
+        .any(|a| matches!(a, NextAction::ReadyJob(_))));
+    assert!(another_stage
+        .api_budget_models
+        .as_ref()
+        .unwrap()
+        .contains("other"));
 
     // p 即使拿回自己的 50 也只剩 49。q 的 100 不可用於 p。
     config.api_profiles[0].budget_version = 2;
@@ -130,5 +143,5 @@ fn m7_pi_another_profiles_balance_cannot_keep_an_underfunded_job() {
             .any(|a| matches!(a, NextAction::ReadyJob(_))),
         "不可拿 q 的餘額保留 p 的 job"
     );
-    assert!(enough.api_reserved_jobs.contains(&enough.jobs[0].r#ref));
+    assert!(insufficient.api_reserved_jobs.is_empty());
 }

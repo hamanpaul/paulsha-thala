@@ -11975,6 +11975,7 @@ mod fallback {
         let budgets =
             thala_store::facts::load_api_budget_by_profile(connection).map_err(store_error)?;
         facts.api_reserved_jobs.clear();
+        facts.api_budget_models = None;
         facts.resources.api_budget_remaining = Units(0);
         if !pi_available(connection, config, None)? {
             return Ok(());
@@ -11983,12 +11984,19 @@ mod fallback {
             .iter()
             .map(|(profile, budget)| (profile.clone(), budget.remaining_after_release(Units(0))))
             .collect();
-        let dispatchable = api_budget_remaining_for_profiles(&remaining, &config.api_profiles);
-        facts.resources.api_budget_remaining = Units(dispatchable);
-        if dispatchable > 0 {
-            return Ok(());
-        }
-        // 沒有新 job 的額度時，只讓原 job 在同一個 profile 內扣回自己的未結算預留。
+        facts.resources.api_budget_remaining = Units(api_budget_remaining_for_profiles(
+            &remaining,
+            &config.api_profiles,
+        ));
+        facts.api_budget_models = Some(
+            config
+                .api_profiles
+                .iter()
+                .filter(|profile| dispatchable_for_profile(&remaining, profile).0 > 0)
+                .flat_map(|profile| profile.models.iter().cloned())
+                .collect(),
+        );
+        // 每個 profile 獨立計算。只讓原 job 在同一個 profile 內扣回自己的未結算預留。
         for job in facts.jobs.iter().filter(|job| {
             job.current && job.state == JobState::Ready && job.agent_model.harness == "pi"
         }) {
@@ -12071,16 +12079,20 @@ mod fallback {
         Ok(())
     }
 
+    fn dispatchable_for_profile(
+        remaining: &BTreeMap<String, Units>,
+        profile: &thala_domain::agent::ApiProfileRecord,
+    ) -> Units {
+        let raw = remaining.get(&profile.profile).copied().unwrap_or(Units(0));
+        pi_dispatchable_remaining(raw, profile.reserve_units_per_job)
+    }
+
     pub(super) fn api_budget_remaining_for_profiles(
         remaining: &BTreeMap<String, thala_domain::budget::Units>,
         profiles: &[thala_domain::agent::ApiProfileRecord],
     ) -> u64 {
         profiles.iter().fold(0_u64, |total, profile| {
-            let raw = remaining
-                .get(&profile.profile)
-                .copied()
-                .unwrap_or(thala_domain::budget::Units(0));
-            total.saturating_add(pi_dispatchable_remaining(raw, profile.reserve_units_per_job).0)
+            total.saturating_add(dispatchable_for_profile(remaining, profile).0)
         })
     }
 

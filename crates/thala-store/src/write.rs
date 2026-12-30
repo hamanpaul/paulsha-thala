@@ -58,6 +58,7 @@ use thala_domain::worktree::{
 };
 
 use crate::connection::StoreError;
+use crate::facts::gate_scope;
 use crate::merge_queue;
 
 mod m5;
@@ -2612,6 +2613,23 @@ pub fn insert_gate(
     connection: &rusqlite::Connection,
     record: &GateRecord,
 ) -> Result<(), StoreError> {
+    insert_gate_in_repo(connection, None, record)
+}
+
+/// 在指定 repo 登記 gate。舊版同 repo 已寫入的 revision 仍受原本的不可變檢查。
+pub fn insert_repo_gate(
+    connection: &rusqlite::Connection,
+    repo: &RepoId,
+    record: &GateRecord,
+) -> Result<(), StoreError> {
+    insert_gate_in_repo(connection, Some(repo), record)
+}
+
+fn insert_gate_in_repo(
+    connection: &rusqlite::Connection,
+    repo: Option<&RepoId>,
+    record: &GateRecord,
+) -> Result<(), StoreError> {
     immediate(connection, |tx| {
         record
             .gate
@@ -2621,10 +2639,22 @@ pub fn insert_gate(
         if digest != record.content_digest {
             return Err(StoreError::InvalidData("gate content_digest 不一致".into()));
         }
+        let id = record.gate.id.as_ref();
+        if id.starts_with('/') {
+            return Err(StoreError::InvalidData("gate 識別不可從斜線開始".into()));
+        }
+        let (key, legacy) = match repo {
+            Some(repo) => {
+                let key = gate_scope::prefix(repo) + id;
+                let inherited = gate_scope::legacy_owner(tx)?.as_ref() == Some(repo);
+                (key, inherited.then_some(id))
+            }
+            None => (id.to_owned(), None),
+        };
         let existing: Option<String> = tx
             .query_row(
-                "SELECT content_digest FROM gates WHERE gate_id = ?1 AND revision = ?2",
-                params![record.gate.id.as_ref(), record.gate.revision.0],
+                "SELECT content_digest FROM gates WHERE gate_id IN (?1, ?3) AND revision = ?2",
+                params![key, record.gate.revision.0, legacy],
                 |row| row.get(0),
             )
             .optional()?;
@@ -2637,10 +2667,20 @@ pub fn insert_gate(
                 record.gate.id, record.gate.revision.0
             )));
         }
+        if repo.is_none()
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM gates WHERE gate_id GLOB '/*')
+                 OR EXISTS(SELECT DISTINCT repo FROM claims LIMIT 1 OFFSET 1)",
+                [],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Err(StoreError::InvalidData("登記 gate 需要指定 repo".into()));
+        }
         bump_sequence(tx, record.created_seq)?;
         witness_bump(tx, "gates", tx.execute(
             "INSERT INTO gates(gate_id, revision, how_to_execute, required_environment, evidence_surfaces_json, ship_required, implementation_paths_json, source_commit, content_digest, created_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![record.gate.id.as_ref(), record.gate.revision.0, record.gate.how_to_execute, record.gate.required_environment, json(&record.gate.evidence_surfaces)?, i64::from(record.gate.ship_required), json(&record.gate.implementation_paths)?, record.source_commit.to_string(), record.content_digest.to_string(), sqlite_seq(record.created_seq)?],
+            params![key, record.gate.revision.0, record.gate.how_to_execute, record.gate.required_environment, json(&record.gate.evidence_surfaces)?, i64::from(record.gate.ship_required), json(&record.gate.implementation_paths)?, record.source_commit.to_string(), record.content_digest.to_string(), sqlite_seq(record.created_seq)?],
         )?)?;
         insert_notification_tx(
             tx,
@@ -3112,7 +3152,8 @@ fn validate_plan_for_adoption_tx(
             return Err(StoreError::InvalidData(format!("plan 無效：{errors:?}")))
         }
     }
-    let (gates, sources) = crate::facts::load_plan_gates(tx)?;
+    let repo = gate_scope::claim_repo(tx, &plan.claim)?;
+    let (gates, sources) = crate::facts::load_plan_gates(tx, &repo)?;
     let skill_digest: Option<String> = tx
         .query_row(
             "SELECT s.body_digest FROM snapshots s
@@ -7636,7 +7677,8 @@ fn check_evidence_admission_tx(
         return Ok(Err("evidence origin job 不存在".into()));
     };
     let paired_results = evidence_origin_results_tx(tx, evidence)?;
-    let gate = crate::facts::load_evidence_gate(tx, &evidence.producer)?;
+    let repo = gate_scope::claim_repo(tx, &evidence.claim)?;
+    let gate = crate::facts::load_repo_evidence_gate(tx, &repo, &evidence.producer)?;
     let candidates =
         crate::facts::load_matching_candidates(
             tx,

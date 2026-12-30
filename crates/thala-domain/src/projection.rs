@@ -1138,7 +1138,8 @@ pub(crate) fn blocked_label(reason: &BlockedReason) -> String {
             .iter()
             .find_map(|diagnostic| match diagnostic {
                 next_step::Diagnostic::ResourcePolicy(reason)
-                    if reason == next_step::CONFLICT_BUILDER_UNCHANGED_BLOCK_REASON =>
+                    if reason == next_step::CONFLICT_BUILDER_UNCHANGED_BLOCK_REASON
+                        || reason == crate::job::BUILD_MEASUREMENT_BLOCK_REASON =>
                 {
                     Some(reason.clone())
                 }

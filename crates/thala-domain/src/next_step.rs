@@ -2842,6 +2842,7 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
     let find_job = jobs_by_reference(&facts.jobs, results.len());
     let mut applied_results = Vec::new();
     let mut history_only = Vec::new();
+    let mut retry_jobs = BTreeMap::new();
     for result in results {
         let Some(job) = find_job(&result.binding.job) else {
             history_only.push((result.binding.job.clone(), vec![BindingMismatch::JobId]));
@@ -2850,6 +2851,11 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
         match accept_job_result(job, result) {
             crate::job::ResultAcceptance::Applied => applied_results.push(result.clone()),
             crate::job::ResultAcceptance::HistoryOnly(mismatches) => {
+                if crate::job::history_only_failure(result, &mismatches)
+                    == Some(FailureClass::ContractViolation)
+                {
+                    retry_jobs.insert(&result.binding.job, (None, true));
+                }
                 history_only.push((result.binding.job.clone(), mismatches));
             }
         }
@@ -2926,7 +2932,6 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
         .unwrap_or_default();
 
     // 每個 job 與 attempt 只記一次，保留最先出現的 stage 和是否已符合重試條件。
-    let mut retry_jobs = BTreeMap::new();
     for result in &applied_results {
         if let JobOutcome::Failed(class) = result.outcome {
             if matches!(
@@ -2940,9 +2945,6 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
                 retry_jobs.insert(&result.binding.job, (None, true));
             }
         }
-    }
-    for job in &contract_violation_jobs {
-        retry_jobs.insert(job, (None, true));
     }
     for decision in &facts.decisions {
         if let DecisionKind::CandidateNotRetained { job, .. } = &decision.kind {
@@ -5724,11 +5726,27 @@ pub(crate) fn apply_authorization(
                     ));
                     continue;
                 }
+                let failure = latest_stage_failure(facts, &stage);
+                if let Some((FailureClass::ExecutorConfig, failed)) = &failure {
+                    if reconciled.history_only.iter().any(|(job, mismatches)| {
+                        job == failed && mismatches == &[BindingMismatch::BuildId]
+                    }) {
+                        removed.push((
+                            producer,
+                            BlockedReason::NoLegalPath {
+                                diagnostics: vec![Diagnostic::ResourcePolicy(
+                                    crate::job::BUILD_MEASUREMENT_BLOCK_REASON.into(),
+                                )],
+                            },
+                        ));
+                        continue;
+                    }
+                }
                 if retry_exhausted {
                     removed.push((producer, BlockedReason::RetryExhausted(stage)));
                     continue;
                 }
-                if let Some((class, failed_attempt)) = latest_stage_failure(facts, &stage) {
+                if let Some((class, failed_attempt)) = failure {
                     if stage_failure_recovery(facts, &class, &failed_attempt) == Recovery::Blocked {
                         removed.push((producer, BlockedReason::JobRecoveryBlocked(class)));
                         continue;
@@ -8600,13 +8618,9 @@ fn latest_stage_failure(facts: &ClaimFacts, stage: &StageId) -> Option<(FailureC
                     JobOutcome::Failed(class) => Some(*class),
                     JobOutcome::Completed { .. } => None,
                 },
-                crate::job::ResultAcceptance::HistoryOnly(mismatches)
-                    if mismatches.contains(&BindingMismatch::AgentModel)
-                        || mismatches.contains(&BindingMismatch::BuildId) =>
-                {
-                    Some(FailureClass::ContractViolation)
+                crate::job::ResultAcceptance::HistoryOnly(mismatches) => {
+                    Some(crate::job::history_only_failure(result, &mismatches)?)
                 }
-                crate::job::ResultAcceptance::HistoryOnly(_) => return None,
             };
             Some(((job.r#ref.attempt, result.result_seq, &job.r#ref), failure))
         })

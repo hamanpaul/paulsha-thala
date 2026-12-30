@@ -397,6 +397,29 @@ pub enum BindingMismatch {
     BuildId,
 }
 
+pub const BUILD_MEASUREMENT_BLOCK_REASON: &str =
+    "無法量測 BuildId，請檢查 baseline.json 是否可讀、內容是否與啟動時一致，以及 job 執行設定";
+
+/// 只有量測失敗而無實測值時才停止重試。實際測得別的 build、其他綁定不符，
+/// 或沒有量測失敗事實的缺值，仍走原來的契約違規處理。
+pub fn history_only_failure(
+    result: &JobResult,
+    mismatches: &[BindingMismatch],
+) -> Option<FailureClass> {
+    if mismatches == [BindingMismatch::BuildId]
+        && result.binding.actual_build.is_none()
+        && matches!(
+            result.outcome,
+            JobOutcome::Failed(FailureClass::ExecutorConfig)
+        )
+    {
+        return Some(FailureClass::ExecutorConfig);
+    }
+    (mismatches.contains(&BindingMismatch::AgentModel)
+        || mismatches.contains(&BindingMismatch::BuildId))
+    .then_some(FailureClass::ContractViolation)
+}
+
 /// Compares immutable result bindings; callers turn an AgentModel mismatch into a
 /// `ContractViolation` and refuse evidence acceptance.
 pub fn accept_job_result(job: &Job, result: &JobResult) -> ResultAcceptance {

@@ -4,9 +4,7 @@ use std::io;
 use std::path::Path;
 
 use rusqlite::OptionalExtension;
-use thala_domain::agent::{
-    gate_verdict_from_exit, BuildLocationFacts, DiscoverySignalKind, HarnessKind, LoginState,
-};
+use thala_domain::agent::{gate_verdict_from_exit, DiscoverySignalKind, HarnessKind, LoginState};
 use thala_domain::authorization::AgentModel;
 use thala_domain::budget::{
     LedgerEntry, LedgerKind, SettlementKey, Units, UsageRecord, UsageSourceKind,
@@ -402,8 +400,10 @@ fn harvest_job_with_throttle_fence(
         merge_unregistered_worktrees(terminal.as_mut(), &runtime_dir).err();
     if let Some(terminal) = terminal.as_mut() {
         comparable_workspace_worktrees(terminal);
-        invalidate_unverified_baseline(terminal, &launch, &runtime_dir);
     }
+    // gate runner 讀不到 baseline 時可能尚未寫出 terminal。Core 仍須自己核對，
+    // 不能把相同輸入再送一次，也不能採信 wrapper 單方面聲稱的 BuildId。
+    let baseline_failed = invalidate_unverified_baseline(terminal.as_mut(), &launch, &runtime_dir);
 
     let cancel = load_cancel_intent(connection, &job.r#ref)?;
     let (aliases, skill_usage_declared) = harness_contract(config, &launch);
@@ -466,6 +466,16 @@ fn harvest_job_with_throttle_fence(
             Seq(0),
         )
     };
+    if job.input.expected_build.is_some()
+        && result.binding.actual_build.is_none()
+        && baseline_failed
+        && matches!(
+            result.outcome,
+            JobOutcome::Completed { .. } | JobOutcome::Failed(FailureClass::ProcessCrash)
+        )
+    {
+        result.outcome = JobOutcome::Failed(FailureClass::ExecutorConfig);
+    }
     if matches!(
         result.outcome,
         JobOutcome::Failed(FailureClass::BranchMutation)
@@ -1483,9 +1493,8 @@ fn planner_plan_output(
     Ok(Some(plan))
 }
 
-/// 由同一份 snapshot 重建 planner 診斷。先回報所有 claim 的採納錯誤，
-/// 再按 claim 次序列出最新一次收取的無效輸出。
-pub(crate) fn planner_output_doctor_entries(
+/// 由同一份 snapshot 重建 planner 與 BuildId 量測診斷，不依賴已清理的 job 目錄。
+pub(crate) fn job_output_doctor_entries(
     connection: &Connection,
 ) -> Result<Vec<thala_domain::projection::DoctorEntry>, thala_store::connection::StoreError> {
     use thala_domain::job::JobState;
@@ -1497,10 +1506,15 @@ pub(crate) fn planner_output_doctor_entries(
     let mut diagnostics = Vec::new();
     for claim in facts::load_open_claims(connection)? {
         let mut jobs = Vec::new();
+        let mut measured = BTreeMap::new();
         facts::visit_jobs(connection, &claim.id, &mut |job| {
-            if job.persona == Persona::Planner
-                && matches!(job.state, JobState::Terminal { collected: true })
-            {
+            if !matches!(job.state, JobState::Terminal { collected: true }) {
+                return;
+            }
+            if job.input.expected_build.is_some() {
+                measured.insert(job.r#ref.clone(), job.stage.clone());
+            }
+            if job.persona == Persona::Planner {
                 jobs.push(job);
             }
         })?;
@@ -1512,8 +1526,21 @@ pub(crate) fn planner_output_doctor_entries(
         pending.sort_unstable_by_key(|&(reference, _)| reference);
         let mut errors = Vec::new();
         let mut latest = None;
+        let mut failed_measurements = BTreeMap::new();
         // 每個 job 只採用第一筆結果，後續結果仍須解碼。序號相同時取最後建立的 job。
         facts::visit_job_results(connection, &claim.id, &mut |result| {
+            if let Some(stage) = measured.get(&result.binding.job) {
+                // 同一 stage 後來已有新結果時，不再提示先前的量測失敗。
+                if matches!(
+                    result.outcome,
+                    JobOutcome::Failed(FailureClass::ExecutorConfig)
+                ) && result.binding.actual_build.is_none()
+                {
+                    failed_measurements.insert(stage, result.binding.job.clone());
+                } else {
+                    failed_measurements.remove(stage);
+                }
+            }
             let Ok(at) =
                 pending.binary_search_by(|(reference, _)| (*reference).cmp(&result.binding.job))
             else {
@@ -1531,6 +1558,14 @@ pub(crate) fn planner_output_doctor_entries(
             );
             latest = latest.max(Some((result.result_seq, index, invalid)));
         })?;
+        for job in failed_measurements.into_values() {
+            diagnostics.push(DoctorEntry {
+                kind: DoctorKind::JobUndetermined,
+                claim: Some(claim.id.clone()),
+                job: Some(job),
+                detail: thala_domain::job::BUILD_MEASUREMENT_BLOCK_REASON.into(),
+            });
+        }
         errors.sort_unstable_by_key(|(index, _)| *index);
         for (_, error) in errors {
             entries.push(DoctorEntry {
@@ -2060,24 +2095,22 @@ fn comparable_workspace_worktrees(terminal: &mut TerminalRecord) {
 
 /// A failed or unreadable trusted checkout baseline never counts as an unchanged tracked tree.
 fn invalidate_unverified_baseline(
-    terminal: &mut TerminalRecord,
+    terminal: Option<&mut TerminalRecord>,
     launch: &thala_domain::job::LaunchRecord,
     runtime_dir: &Path,
-) {
+) -> bool {
     if launch.checkout_baseline_digest.is_none() {
-        return;
+        return false;
     }
     let digest = crate::envelope_io::read_baseline_json(runtime_dir)
         .map(|baseline| Digest::of_slice(&baseline));
-    if !baseline_digest_matches(launch.checkout_baseline_digest, digest) {
-        if let Some(BuildLocationFacts {
-            tracked_matches_baseline,
-            ..
-        }) = terminal.build_location.as_mut()
-        {
-            *tracked_matches_baseline = false;
-        }
+    if baseline_digest_matches(launch.checkout_baseline_digest, digest) {
+        return false;
     }
+    if let Some(location) = terminal.and_then(|t| t.build_location.as_mut()) {
+        location.tracked_matches_baseline = false;
+    }
+    true
 }
 
 fn baseline_digest_matches(expected: Option<Digest>, actual: io::Result<Digest>) -> bool {

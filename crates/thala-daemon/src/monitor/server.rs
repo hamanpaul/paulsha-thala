@@ -1331,7 +1331,7 @@ fn augment_runtime_status(view: &mut RuntimeStatusView, state_dir: &Path) {
 fn doctor(connection: &Connection) -> MonitorReply {
     match facts::load_doctor_facts(connection) {
         Ok(mut view) => {
-            match crate::harvest::planner_output_doctor_entries(connection) {
+            match crate::harvest::job_output_doctor_entries(connection) {
                 Ok(entries) => view.entries.extend(entries),
                 Err(_) => return MonitorReply::Error(MonitorError::Malformed),
             }

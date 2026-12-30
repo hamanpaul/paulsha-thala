@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::cli_m5::ops::{audit_ops_receipts_scoped, load_ops_actions};
-use crate::config::{load_config, DaemonConfig};
+use crate::config::{load_runtime_config, DaemonConfig};
 use clap::{Args, Parser, Subcommand};
 use rusqlite::OptionalExtension;
 use thala_domain::authorization::{ApiFallback, Authorization, IndependenceRequirement};
@@ -389,7 +389,7 @@ pub(crate) fn run_with_output(
         let _ = writeln!(stderr, "缺少 --config 或 THALA_CONFIG");
         return 2;
     };
-    let config = match load_config(config_path) {
+    let config = match load_runtime_config(config_path) {
         Ok(config) if config.validate().is_ok() => config,
         _ => {
             let _ = writeln!(stderr, "設定檔無法讀取或內容無效");

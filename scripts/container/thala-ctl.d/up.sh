@@ -199,10 +199,22 @@ try:
         config = json.load(f)
     paths = config['paths']
     state = paths['state_dir']
-    def prepare(path):
+    def prepare(path, *, checkout=False):
         if not isinstance(path, str) or not os.path.isabs(path):
             raise ValueError('目錄必須是絕對路徑')
         os.makedirs(path, mode=0o700, exist_ok=True)
+        if checkout:
+            # 舊版種入把根目錄設為 0755。只收緊已確認由目前帳號擁有的目錄。
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                info = os.fstat(fd)
+                if info.st_uid != os.geteuid():
+                    raise ValueError('repo 目錄擁有者不符')
+                if info.st_mode & 0o077:
+                    os.fchmod(fd, 0o700)
+            finally:
+                os.close(fd)
+            return
         info = os.stat(path, follow_symlinks=False)
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
             raise ValueError('目錄擁有者或權限不符')
@@ -211,8 +223,8 @@ try:
         prepare(path)
     for path in sys.argv[2:]:
         try:
-            prepare(path)
-        except OSError as error:
+            prepare(path, checkout='repos' in config)
+        except (OSError, ValueError) as error:
             if 'repos' not in config:
                 raise
             print(f'repo 目錄無法建立，略過：{error}', file=sys.stderr)

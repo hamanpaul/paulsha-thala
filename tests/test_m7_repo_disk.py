@@ -1,4 +1,5 @@
 """直接部署逐個略過損壞的 checkout，仍檢查可用目錄所在的磁碟。"""
+import json
 import unittest
 
 if __package__:
@@ -46,7 +47,7 @@ class DirectRepoDisk(unittest.TestCase):
     def test_bootstrap_after_first_seed_can_prepare_missing_second_checkout(self):
         site = self.site
         # 舊單 repo 種入的 checkout 為 0755，轉成清單時要保留內容並收緊權限。
-        site.config.write_text(seed.json.dumps({"repo_id": "alpha", "repo_dir": str(site.alpha)}))
+        site.config.write_text(json.dumps({"repo_id": "alpha", "repo_dir": str(site.alpha)}))
         site.seed(site.source("prior"))
         self.assertEqual(site.alpha.stat().st_mode & 0o777, 0o755)
         site.register(paths=self.paths)
@@ -56,6 +57,39 @@ class DirectRepoDisk(unittest.TestCase):
         for repo in (site.alpha, site.beta):
             self.assertIn(str(repo), mounted)
             self.assertEqual(repo.stat().st_mode & 0o777, 0o700)
+
+    def test_foreign_checkout_is_not_changed_and_does_not_block_beta(self):
+        site = self.site
+        site.alpha.mkdir(parents=True, mode=0o755)
+        site.alpha.chmod(0o755)
+        # 暫存目錄沒有其他 UID。只替換 alpha 的擁有者觀測，實際權限仍由核心處理。
+        site.stub("python3", """if [ "${2-}" != - ] || [ "${3-}" != "$THALA_DIRECT_CONFIG" ]; then
+            exec /usr/bin/python3 "$@"
+        fi
+        shift 2
+        exec /usr/bin/python3 -I -c '
+import os, stat, sys
+original = os.fstat
+alpha = os.stat(os.path.join(os.environ["HOME"], "git/repo"))
+def observed(fd):
+    info = original(fd)
+    if not os.path.samestat(info, alpha):
+        return info
+    fields = list(info)
+    fields[stat.ST_UID] += 1
+    return os.stat_result(fields)
+os.fstat = observed
+exec(sys.stdin.read())
+' "$@" """)
+        self.mounts(bootstrap=True)
+        self.assertEqual(site.alpha.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(site.beta.stat().st_mode & 0o777, 0o700)
+
+    def test_shared_directory_permissions_still_block_bootstrap(self):
+        seed.Path(self.paths["state_dir"]).chmod(0o755)
+        self.mounts(bootstrap=True, status=3)
+        self.assertFalse(self.site.alpha.exists())
+        self.assertFalse(self.site.beta.exists())
 
     def test_invalid_checkout_isolated_during_bootstrap_and_seed(self):
         site = self.site

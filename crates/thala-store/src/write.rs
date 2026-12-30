@@ -6454,6 +6454,18 @@ pub fn record_forge_response(
             window_secs,
             response,
         )?;
+        let can_serve = !matches!(
+            response,
+            thala_domain::forge::ForgeResponseKind::Transport
+                | thala_domain::forge::ForgeResponseKind::Forbidden { .. }
+                | thala_domain::forge::ForgeResponseKind::TooManyRequests { .. }
+        ) && (!matches!(
+            response,
+            thala_domain::forge::ForgeResponseKind::NotModified
+        ) || preserve_cached_snapshot);
+        if !can_serve || matches!(response, thala_domain::forge::ForgeResponseKind::Malformed) {
+            crate::forge::preserve_provider_success(tx, key)?;
+        }
         tx.execute(
             "INSERT INTO forge_etags(object_key, etag, last_response, fetched_unix, snapshot_id)
              VALUES (?1, ?2, ?3, ?4, ?5)
@@ -6471,15 +6483,6 @@ pub fn record_forge_response(
                 preserve_cached_snapshot,
             ],
         )?;
-        let can_serve = !matches!(
-            response,
-            thala_domain::forge::ForgeResponseKind::Transport
-                | thala_domain::forge::ForgeResponseKind::Forbidden { .. }
-                | thala_domain::forge::ForgeResponseKind::TooManyRequests { .. }
-        ) && (!matches!(
-            response,
-            thala_domain::forge::ForgeResponseKind::NotModified
-        ) || preserve_cached_snapshot);
         if can_serve {
             tx.execute(
                 "UPDATE forge_refresh_requests SET served_seq = ?1, outcome = ?2

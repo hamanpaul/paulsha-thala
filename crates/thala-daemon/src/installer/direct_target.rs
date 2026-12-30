@@ -8,7 +8,8 @@ use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use thala_domain::release::{InitHealthRecord, InitStateKind};
 
 #[derive(Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -240,6 +241,37 @@ impl DirectTargetRecord {
         }
         Ok(format!("{:x}", Sha256::digest(&bytes)))
     }
+    pub(super) fn seed_repo_with_timeout(&self, timeout: Duration) -> Result<(), InstallerError> {
+        self.ctl.seed_bundle()?;
+        // SIGHUP 會沿用 runtime instance id。等 init 啟動新的 daemon，才查詢 health，
+        // 避免舊 daemon 尚能回應時就繼續驗證 DB。
+        let path = Path::new(&self.record.run_dir).join("init-health.json");
+        let read_init = || super::host::read_json::<InitHealthRecord>(&path);
+        let before =
+            read_init().map_err(|_| InstallerError::Adapter("無法讀取 init 健康檔".into()))?;
+        let deadline = Instant::now() + timeout;
+        self.ctl.command_timeout(&["reload"], timeout)?;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(InstallerError::Adapter(
+                    "匯入 repo 後等待 daemon 就緒逾時".into(),
+                ));
+            }
+            if read_init().is_ok_and(|current| {
+                current.state == InitStateKind::Running
+                    && (current.runtime_instance_id != before.runtime_instance_id
+                        || current.daemon_starts > before.daemon_starts)
+            }) && self.ctl.command_timeout(&["health"], remaining).is_ok()
+            {
+                return Ok(());
+            }
+            std::thread::sleep(
+                super::host::POST_INSTALL_RETRY
+                    .min(deadline.saturating_duration_since(Instant::now())),
+            );
+        }
+    }
     fn submit(
         &self,
         progress: &InstallProgressRecord,
@@ -452,7 +484,7 @@ impl InstallTargetPort for DirectTargetRecord {
         self.ctl.install_mode(p, mode)
     }
     fn seed_repo(&self) -> Result<(), InstallerError> {
-        self.ctl.seed_repo()
+        self.seed_repo_with_timeout(super::host::POST_INSTALL_DEADLINE)
     }
     fn initialize_clean_state(&self) -> Result<(), InstallerError> {
         self.ctl.initialize_clean_state()

@@ -207,6 +207,23 @@ fn m7_installer_waits_for_reloaded_daemon_before_checking_db() {
 }
 
 #[test]
+fn m7_installer_does_not_accept_old_daemon_health_and_stops_at_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut env = fixture(root);
+    fake_ctl(root, &mut env);
+    let target = DirectTarget::from_environment(root, &env).unwrap();
+    fs::write(root.join("keep-old"), "").unwrap();
+    let err = target
+        .seed_repo_with_timeout(std::time::Duration::from_millis(500))
+        .unwrap_err();
+    assert!(err.to_string().contains("等待 daemon 就緒逾時"), "{err}");
+    let calls = fs::read_to_string(root.join("calls")).unwrap();
+    assert_eq!(calls.matches("|reload\n").count(), 1);
+    assert!(!calls.contains("|health") && !calls.contains("|exec"));
+}
+
+#[test]
 fn rejects_insecure_config_and_crlf_before_invoking_ctl() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

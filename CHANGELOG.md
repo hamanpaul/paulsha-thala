@@ -16,6 +16,8 @@
 
 - Linux 同 UID 直接部署可用 `thala-ctl sync-target` 快轉指定 repo 的目標分支。同步期間其他 repo 可繼續派工與合併，物件完整性與權限檢查通過後才恢復該 repo。
 
+- Linux 同 UID 直接部署可為每個 repo 設置送件授權範本。`submit --from-template` 依 repo 補齊簡式送件，`--dry-run` 預覽完整 JSON，核對後可直接用原有的 `submit --file` 送出。
+
 - 直接部署的 `seed-repo --repo` 可指定已登記的 repo。各 repo 在獨立子目錄建立、盤點和移除 worktree。
 
 - 直接部署可在 `daemon.json` 登記 repo 清單，依 repo 與目標分支驗證提交。舊單 repo 設定沿用原目錄與提交規則。

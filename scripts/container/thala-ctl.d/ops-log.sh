@@ -37,7 +37,7 @@ thala_ctl_ops_stdin_required() {
 # 判定是否為不帶值的布林旗標；其餘非 `=` 形式的旗標視為帶值旗標，解析時跳過下一個 token（旗標值）。
 thala_ctl_ops_is_bool_flag() {
   case "$1" in
-    -h|--help|-V|--version|--json|--text|--quiet|--smoke|--runtime|--strict|--exit-gate|--agents|--skills|--forge|--repair|--wait|--reopen|--accept-loss|--restore-backup|--force|--cohort|--evidence-draft|--ops-stdin|--finalize|--bypass-audit|--fresh|--resume-fresh|--intake-closed|--crash|--if-same|--dry-run|--recover|--introduce-break|--rc-subset|--fake)
+    -h|--help|-V|--version|--json|--text|--quiet|--smoke|--from-template|--runtime|--strict|--exit-gate|--agents|--skills|--forge|--repair|--wait|--reopen|--accept-loss|--restore-backup|--force|--cohort|--evidence-draft|--ops-stdin|--finalize|--bypass-audit|--fresh|--resume-fresh|--intake-closed|--crash|--if-same|--dry-run|--recover|--introduce-break|--rc-subset|--fake)
       return 0
       ;;
     *)
@@ -56,7 +56,7 @@ thala_ctl_is_readonly() {
   esac
 
   local -a pos=()
-  local has_finalize=0
+  local has_finalize=0 has_dry_run=0
   while [[ $# -gt 0 ]]; do
     local tok="$1"
     shift
@@ -67,6 +67,8 @@ thala_ctl_is_readonly() {
       local flag_name="${tok%%=*}"
       if [[ "$flag_name" == "--finalize" ]]; then
         has_finalize=1
+      elif [[ "$tok" == "--dry-run" ]]; then
+        has_dry_run=1
       fi
       if [[ "$tok" != *=* ]] && ! thala_ctl_ops_is_bool_flag "$tok"; then
         if [[ $# -gt 0 ]]; then
@@ -82,6 +84,12 @@ thala_ctl_is_readonly() {
     exec)
       local sub="${pos[0]:-}"
       case "$sub" in
+        submit)
+          # 直接部署的預覽不送件。維持容器與正式送件的簽收規則。
+          if [[ "$has_dry_run" -eq 1 ]] && thala_ctl_is_direct; then
+            return 0
+          fi
+          ;;
         status|inspect|events|decision-queue|next-step)
           return 0
           ;;
@@ -359,6 +367,7 @@ BOOLEAN_FLAGS = {
     "--text",
     "--quiet",
     "--smoke",
+    "--from-template",
     "--runtime",
     "--strict",
     "--exit-gate",

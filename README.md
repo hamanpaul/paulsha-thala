@@ -98,6 +98,8 @@ target/debug/thala-daemon --config "$HOME/.config/thala/daemon.json"
 
 Linux 同 UID 直接部署用 `thala-ctl sync-target --repo alpha [來源]` 快轉上游同名分支，省略來源時使用既有的 `origin`。同步只暫停指定 repo 的派工和合併，驗證物件與權限後自動恢復。來源、重試及未結案 claim 的影響見[日常同步上游](docs/m7-multi-repo-upgrade.md#sync-target)。
 
+在 Linux 同 UID 直接部署中，可為每個 repo 準備[送件授權範本](docs/m7-repo-template.md)。用 `thala-ctl exec submit --from-template --file request.json --dry-run` 核對目標分支、授權、gate 和 budget。一般完整送件仍用 `submit --file`。
+
 ### 容器部署（M4）
 
 M4 以單一 Docker 容器部署（`tini` → `thala-init` → `thala-daemon` → `thala-core`），host 端統一透過 `scripts/container/thala-ctl` 操作（見 `docs/m4-spec.md` §1.6、§3.5 與 `docs/m4-exit-report.md`）。

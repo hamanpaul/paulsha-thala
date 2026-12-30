@@ -109,6 +109,8 @@ cat "$reviewed"
 
 檢查 `repo`、`target_branch`、完整的 `authorization`、`budget`、`workflow` 和每條驗收標準的 `verification`。直接呼叫 `thala submit --from-template --file "$work/request.json" --dry-run` 時，設定好 `THALA_CONFIG` 即可在標準輸出取得純 JSON。預覽會檢查登記、送件格式及內建 workflow，不建立 claim、不扣 budget。正式送件時仍須通過當下的受理檢查。
 
+直接部署的 `exec submit --dry-run` 視為唯讀，不追加本次送件的稽核紀錄。和其他 `exec` 一樣，若有先前未完成的簽收，`thala-ctl` 仍會先嘗試補簽。
+
 ## 3. 送出已核對的內容
 
 確認預覽檔正確後，單獨執行下列指令。一般 `submit --file` 只讀完整送件檔。預覽後即使換過範本，也會送出核對過的版本。日後再換範本不影響已送出的 claim。

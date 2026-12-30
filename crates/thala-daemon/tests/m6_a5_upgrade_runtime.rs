@@ -5,7 +5,11 @@ mod direct_ctl;
 
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
+use std::path::Path;
 use std::process::Output;
+
+#[path = "m6_a5_upgrade_runtime/config_diff.rs"]
+mod config_diff;
 
 const OLD: &str = "img-aaaaaaaaaaaaaaaa";
 const NEW: &str = "img-bbbbbbbbbbbbbbbb";
@@ -15,6 +19,14 @@ fn run(case: &str) -> (direct_ctl::Fixture, Output) {
 }
 
 fn run_with_entry(case: &str, entry: bool) -> (direct_ctl::Fixture, Output) {
+    run_configured(case, entry, |_| {})
+}
+
+fn run_configured(
+    case: &str,
+    entry: bool,
+    configure: impl FnOnce(&Path),
+) -> (direct_ctl::Fixture, Output) {
     let f = direct_ctl::Fixture::new();
     let root = f.tmp.path();
     let runtimes = root.join("runtimes");
@@ -105,6 +117,12 @@ thala_ctl_direct_upgrade_runtime image
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/container");
         let dest = root.join("container");
         fs::create_dir_all(dest.join("thala-ctl.d")).unwrap();
+        fs::create_dir_all(root.join("direct")).unwrap();
+        fs::copy(
+            source.join("../direct/config-diff.py"),
+            root.join("direct/config-diff.py"),
+        )
+        .unwrap();
         fs::copy(source.join("thala-ctl"), dest.join("thala-ctl")).unwrap();
         for file in fs::read_dir(source.join("thala-ctl.d")).unwrap() {
             let file = file.unwrap();
@@ -128,6 +146,7 @@ thala_ctl_wait_release_settled() { :; }
     } else {
         command.arg("-c").arg(script);
     }
+    configure(root);
     let output = command
         .env_clear()
         .env("PATH", format!("{}/fakebin:/usr/bin:/bin", root.display()))

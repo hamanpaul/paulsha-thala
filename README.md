@@ -90,6 +90,19 @@ target/debug/thala-daemon --config "$HOME/.config/thala/daemon.json"
 - `persona_uids`、`core_uid`：Linux root 的 UID 分離模式才需要；留空時不進入該模式。
 - 數值：`job_timeout_secs`（planner 900、builder 3600、reviewer 1800）、`gate_timeout_secs`（3600）、`worktree_capacity`（預設 8）與 `tick_interval_ms`（預設 1000）依規格；其餘數值為示例。
 
+### 直接部署換版時核對設定
+
+Linux 同 UID 直接部署換版前，先更新主機端的 `thala-ctl` 及同版的 `scripts/direct/`。單 repo 和多 repo 都用 `thala-ctl upgrade-runtime <image>`。命令會對照兩版出貨預設和目前的 `daemon.json`，列出新版新增但尚未設定的欄位，以及仍沿用舊預設的變更。切換 runtime 後，即使新版未能啟動也看得到提示。例如可能看到以下兩項。
+
+```text
+設定新增 toolchain_executables.rustfmt 未設定 → （已隱藏）
+設定預設值變更 backup_keep 3 → 5
+```
+
+提示不會改寫設定。已自訂的值、已採用的新預設及 repo 登記資料不會列出。出貨表按名稱配對，字串與非空清單的內容會隱藏。需要採用某項變更時，在本機核對新版出貨表及產生器，手動調整該欄位，再用 `thala admin check-config` 檢查。
+
+舊 runtime 若只有 `daemon.default.json`，這次只比較兩版都提供的容器預設。兩版都附同 UID 預設後，才會涵蓋直接部署專用的 gate 工具及已啟用的 Copilot 額度命令。無法讀取比對資料時會提示手動核對，不影響升級結果。
+
 ### 直接部署多個 repo
 
 Linux 同 UID 直接部署可在服務執行中用 `thala-ctl repo add --repo team/beta --target-branch main <來源>` 加入第二個 repo，再用 `thala-ctl repo list` 查看載入狀態與可否派工。首次新增會保存原設定並自動轉成清單，保留原 checkout 與執行中的 job。沒有未結案 claim、未完成 git 操作或存留 worktree 時，可用 `thala-ctl repo remove --repo team/beta` 取消登記，保留 checkout 和歷史。需保留退回舊版的能力時，請先依[操作手冊](docs/m7-multi-repo-upgrade.md)備份整組部署。相容性詳見[多 repo 設計](docs/plans/m7-multi-repo-plan.md)。

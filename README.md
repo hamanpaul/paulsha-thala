@@ -92,7 +92,7 @@ target/debug/thala-daemon --config "$HOME/.config/thala/daemon.json"
 
 ### 直接部署多個 repo
 
-Linux 同 UID 直接部署可在服務執行中用 `thala-ctl repo add --repo team/beta --target-branch main <來源>` 加入第二個 repo，再用 `thala-ctl repo list` 查看載入狀態與可否派工。首次新增會保存原設定並自動轉成清單，保留原 checkout 與執行中的 job。需保留退回舊版的能力時，請先依[操作手冊](docs/m7-multi-repo-upgrade.md)備份整組部署。相容性詳見[多 repo 設計](docs/plans/m7-multi-repo-plan.md)。
+Linux 同 UID 直接部署可在服務執行中用 `thala-ctl repo add --repo team/beta --target-branch main <來源>` 加入第二個 repo，再用 `thala-ctl repo list` 查看載入狀態與可否派工。首次新增會保存原設定並自動轉成清單，保留原 checkout 與執行中的 job。沒有未結案 claim、未完成 git 操作或存留 worktree 時，可用 `thala-ctl repo remove --repo team/beta` 取消登記，保留 checkout 和歷史。需保留退回舊版的能力時，請先依[操作手冊](docs/m7-multi-repo-upgrade.md)備份整組部署。相容性詳見[多 repo 設計](docs/plans/m7-multi-repo-plan.md)。
 
 每個 repo 從自己的目標分支讀取 `.thala/gates/`，各自依序合併。使用 `thala status`、`thala decision-queue` 或 `thala doctor` 查看每張 claim 的 repo 和個別診斷。離線備援仍可用 `thala admin check-config` 與 `thala-ctl seed-repo <url|bundle> --repo <repo_id>`。容器維持原有單 repo 設定。
 

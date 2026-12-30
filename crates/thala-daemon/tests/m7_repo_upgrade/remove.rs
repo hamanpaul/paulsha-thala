@@ -277,3 +277,110 @@ fn removed_closed_claim_survives_restart_and_recovers_its_own_merge_and_refs() {
         ));
     }
 }
+
+#[test]
+fn running_job_and_registered_worktree_block_only_their_repo_and_pending_git_is_reported() {
+    let alpha = TestRuntime::new().unwrap();
+    let beta = TestRuntime::new().unwrap();
+    let (mut config, mut scenario) = setup(&alpha);
+    let release = alpha.root.path().join("release");
+    scenario["wait_for_release_file"] = serde_json::json!(release);
+    scenario["wait_timeout_ms"] = serde_json::json!(90_000);
+    common::cli::configure_fake_discovery(&alpha, &mut config, &scenario).unwrap();
+    let (db, claim, _) = submit_alpha(&alpha, &config, &scenario);
+    let (mut daemon, path) = start(&alpha, &config);
+    wait(&mut daemon, || {
+        facts::load_jobs(&db, &claim)
+            .unwrap()
+            .iter()
+            .any(|j| matches!(j.state, JobState::Launched(_)))
+    });
+    ok(add(&path, &beta));
+    wait(&mut daemon, || {
+        list(&path).matches("可派工=是").count() == 2
+    });
+    let running = facts::load_jobs(&db, &claim).unwrap();
+    let worktree: String = db
+        .query_row(
+            "SELECT path FROM worktrees WHERE claim_id=?1 AND deleted_seq IS NULL LIMIT 1",
+            [claim.as_ref()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let original = fs::read(&path).unwrap();
+    let blocked = remove(&path, ALPHA);
+    let detail = String::from_utf8_lossy(&blocked.stderr);
+    for expected in [
+        "未結案 claim",
+        claim.as_ref(),
+        "執行中 job",
+        "存留 worktree",
+        worktree.as_str(),
+    ] {
+        assert!(detail.contains(expected), "{detail}");
+    }
+    assert!(!blocked.status.success());
+    assert_eq!(fs::read(&path).unwrap(), original);
+    ok(remove(&path, BETA));
+    wait(&mut daemon, || !list(&path).contains(BETA));
+    assert_eq!(facts::load_jobs(&db, &claim).unwrap(), running);
+    fs::write(release, b"").unwrap();
+    finish(
+        &mut daemon,
+        &alpha,
+        &load_runtime_config(&path).unwrap(),
+        &db,
+        &claim,
+    );
+    ok(add(&path, &beta));
+    wait(&mut daemon, || {
+        list(&path).matches("可派工=是").count() == 2
+    });
+    // 這次只有已結案 claim。模擬 git 操作已寫入意圖、尚無結果。
+    db.execute(
+        "INSERT INTO git_operations(operation_id,claim_id,kind,requested_seq) VALUES ('archive-pending',?1,'archive',99999)",
+        [claim.as_ref()],
+    ).unwrap();
+    let registered = fs::read(&path).unwrap();
+    rejected(remove(&path, ALPHA), "未完成 git 操作 archive-pending");
+    assert_eq!(fs::read(&path).unwrap(), registered);
+}
+
+#[test]
+fn missing_retained_checkout_cannot_be_reseeded_even_without_claims() {
+    let alpha = TestRuntime::new().unwrap();
+    let beta = TestRuntime::new().unwrap();
+    let (mut daemon, path, _) = two(&alpha, &beta);
+    ok(remove(&path, BETA));
+    wait(&mut daemon, || !list(&path).contains(BETA));
+    let after = fs::read(&path).unwrap();
+    let location = fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .find(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("repo-checkout-")
+        })
+        .unwrap();
+    assert_eq!(location.metadata().unwrap().mode() & 0o777, 0o600);
+    assert_eq!(
+        serde_json::from_slice::<PathBuf>(&fs::read(location.path()).unwrap()).unwrap(),
+        beta.repo_dir
+    );
+    let moved = beta.root.path().join("retained");
+    fs::rename(&beta.repo_dir, &moved).unwrap();
+    rejected(add_from(&path, &moved), "找不到原 checkout");
+    assert!(!beta.repo_dir.exists());
+    assert_eq!(fs::read(&path).unwrap(), after);
+    fs::rename(moved, &beta.repo_dir).unwrap();
+    ok(add(&path, &beta));
+    assert_eq!(
+        load_runtime_config(&path)
+            .unwrap()
+            .for_repo(BETA)
+            .unwrap()
+            .repo_dir,
+        beta.repo_dir.to_str().unwrap()
+    );
+}

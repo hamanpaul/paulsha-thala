@@ -46,6 +46,39 @@ git -C "$kept" show-ref --heads
 
 若分支已分岔，保留受管提交，依同步章節核對差異，勿刪除或覆寫 checkout。強制結束也可能留下與目的目錄同層的 `.thala-add-*` 私有暫存目錄。確認沒有 `repo add` 正在執行、該目錄確屬中斷的種入且未被登記後，才逐一清除。不要用萬用字元批次刪除。
 
+## 在服務執行中移除或重新加入 repo
+
+先停止向要移除的 repo 送件。其餘 repo 不必排空。以下接續上方的 instance 設定。
+
+```bash
+"$ctl" repo list
+"$ctl" repo remove --repo team/beta
+"$ctl" repo list
+"$ctl" exec admin check-config
+"$ctl" exec doctor --strict
+"$ctl" exec status --json
+```
+
+移除只取消登記，保留原 checkout 和 SQLite 歷史。仍可用 `status --claim` 查詢已結案 claim，重新送件前須先加入該 repo。清單只剩一筆時仍用清單格式，最後一筆不能移除。出現「取消登記待載入」時等下一輪再查。確認該 ID 不再列出後，其他 repo 的派工與合併會照原有閘門繼續。
+
+| 拒絕原因 | 下一步 |
+| --- | --- |
+| 未結案 claim、執行中 job 或未完成的 git 操作 | 依印出的識別查詢進度，待工作正常結束及收取後重試。 |
+| 存留 worktree | 核對列出的路徑、SQLite 登記與 `git worktree list`，先讓原有回收流程完成。勿手刪工作目錄或 Git 管理資料。 |
+| 正在同步或同步驗證中斷 | 等同步結束，或重跑原 `sync-target` 完成驗證後再移除。 |
+| 等鎖逾時、全域變更尚未生效 | 依提示稍後重試，或先還原全域變更、另排重啟。其他 repo 保持原狀。 |
+
+記下移除時印出的 checkout 路徑。指令會在設定目錄以 `0600` 保存 `repo-checkout-*.json`，只記錄保留路徑，供原單 repo 或自訂目錄重加時定位。請與設定一同備份。再次加入時請重新指定目標分支及需要的 `--forge-config`。若受管分支有 Thala 自己的合併提交而上游沒有，直接使用上游會列出差異並拒絕。核對保留的版本後以原 checkout 本身登記。
+
+```bash
+kept="$HOME/.local/share/thala/$instance/data/git/team/beta"  # 依移除時印出的路徑調整
+git -C "$kept" show-ref --heads
+"$ctl" repo add --repo team/beta --target-branch main "$kept"
+"$ctl" repo list
+```
+
+重加會沿用原目錄和歷史。候選 ref 恢復按原保留規則回收，仍有 evidence 引用的 ref 繼續保留。上游是否可快轉另依[日常同步上游](#sync-target)判斷。
+
 ## 1. 記下原部署與目標
 
 以該部署的非 root 帳號在現役版本的 Thala 原始碼根目錄操作。以下用 Bash，先依[直接部署布局](m6-design/wp-a0-direct-deploy.md)替換實際 instance 與路徑。將 `m7_src` 設為與目標映像同一提交的完整原始碼根目錄。若現役版本已是該提交，可用 `m7_src="$PWD"`。`B` 要在這三個部署目錄之外，空間足夠且僅部署帳號能讀取。使用既有、可信任的 `ctl.env`，`thala-ctl` 會以 shell 載入它。
@@ -319,10 +352,10 @@ git -C "$beta" show refs/heads/main:.thala/gates/integration.json
 
 上例的 `alpha_submit`、`beta_submit` 是完整檔案的絕對路徑，`beta_claim` 是第二份的 claim 識別。核對兩個 plan 各自使用來源 repo 的 gate、佇列問題歸屬正確，且合併只改變對應目標分支。共用 slot 或額度不足時可能依全域順序等待。送件前的設定檢查不會執行 gate，請另核對兩邊實際回收的 evidence。
 
-## 6. 退回或移除
+## 6. 備援操作，退回舊版或離線移除
 
 - 設定檢查失敗且尚未換檔時，保留舊設定。已換檔但新程式尚未寫入任何多 repo 狀態時，停機後可將備份的 `daemon.json` 以原權限放回，保留 beta checkout 供排查，再以原單 repo 設定檢查。
-- 已有多 repo 寫入時，若只想移除 beta，保留新版程式和歷史。確認 beta 無未結案 claim、未完成 git 操作及存留 worktree，排空停機後從 `repos` 移除 beta，保留 alpha 的清單形式與目錄，重做設定和啟動檢查。
+- 通常直接使用上方 `repo remove`。若受限於舊版工具而只能離線處理，先備份並記下原路徑。確認 beta 無未結案 claim、未完成 git 操作及存留 worktree，排空停機後從 `repos` 移除 beta，保留原 checkout、歷史與 alpha 的清單形式，重做設定和啟動檢查。手動移除沒有路徑紀錄，若原先使用自訂目錄，應以原登記離線還原。
 - 要退回 0.0.3 時，雖然 schema 沒有變更，舊程式無法解讀按 repo 區分的 gate 儲存鍵。先停止送件、排空停機，另存目前完整部署與操作紀錄，核對換版後發生的提交、合併和外部操作。還原會放棄備份以後的狀態，須取得資料損失的明確同意。將現有目錄移到保留位置，再將同一時間點的 `$B/config`、`$B/data`、`$B/runtimes` 與自訂備份各自還原到原絕對路徑，保留權限、連結和擁有者。只切回程式、只還原 SQLite 或刪除 beta 設定都不足以退版。若備份來自新版，另需有與 0.0.3 對應的完整備份才可退回。
 - 還原步驟 3 的完整備份後，以 `ctl="$ctl_before"` 切回與備份對應的主機端工具。核對 `P/current`、原 HEAD、各目標分支、volume key、歷史 claim 與 `doctor --strict`。依原來服務狀態決定是否使用 `up --resume-fresh`，既有部署不可使用 `up --fresh` 重新初始化。未確認完整性或沒有可用備份時保持停機。
 

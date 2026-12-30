@@ -90,6 +90,12 @@ target/debug/thala-daemon --config "$HOME/.config/thala/daemon.json"
 - `persona_uids`、`core_uid`：Linux root 的 UID 分離模式才需要；留空時不進入該模式。
 - 數值：`job_timeout_secs`（planner 900、builder 3600、reviewer 1800）、`gate_timeout_secs`（3600）、`worktree_capacity`（預設 8）與 `tick_interval_ms`（預設 1000）依規格；其餘數值為示例。
 
+### 直接部署多個 repo
+
+同 UID 直接部署可以把頂層的 `repo_id`、`repo_dir`、`forge` 移入 `repos` 清單。保留原 repo 的識別與 checkout，為新 repo 指定獨立的 Git 目錄和目標分支。離線變更前先備份整組部署，依[多 repo 設計與設定範例](docs/plans/m7-multi-repo-plan.md)核對升級和退回條件。
+
+用 `thala admin check-config` 檢查登記，再以 `thala-ctl seed-repo <url|bundle> --repo <repo_id>` 種入。每個 repo 從自己的目標分支讀取 `.thala/gates/`，各自依序合併。使用 `thala status`、`thala decision-queue` 或 `thala doctor` 查看每張 claim 的 repo 和個別診斷。容器維持原有單 repo 設定。
+
 ### 容器部署（M4）
 
 M4 以單一 Docker 容器部署（`tini` → `thala-init` → `thala-daemon` → `thala-core`），host 端統一透過 `scripts/container/thala-ctl` 操作（見 `docs/m4-spec.md` §1.6、§3.5 與 `docs/m4-exit-report.md`）。

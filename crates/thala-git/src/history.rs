@@ -15,41 +15,24 @@ use crate::identity::output_text;
 
 impl GitCli {
     pub fn is_shallow(&self) -> bool {
-        self.shallow_status() == Some(true)
+        self.shallow_status().unwrap_or(false)
     }
 
-    fn shallow_status(&self) -> Option<bool> {
-        let output = self
-            .run_raw([
-                OsString::from("rev-parse"),
-                OsString::from("--is-shallow-repository"),
-            ])
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        match output_text(output.stdout, "rev-parse shallow status")
-            .ok()?
-            .trim()
-        {
-            "true" => Some(true),
-            "false" => Some(false),
-            _ => None,
+    fn shallow_status(&self) -> Result<bool, GitCliError> {
+        let output = self.run(["rev-parse", "--is-shallow-repository"])?;
+        match output_text(output.stdout, "rev-parse shallow status")?.trim() {
+            "true" => Ok(true),
+            "false" => Ok(false),
+            _ => Err(GitCliError::Parse("invalid shallow status".into())),
         }
     }
 
-    fn is_shallow_boundary(&self, commit: &CommitId) -> Option<bool> {
+    fn is_shallow_boundary(&self, commit: &CommitId) -> Result<bool, GitCliError> {
         if !self.shallow_status()? {
-            return Some(false);
+            return Ok(false);
         }
-        let output = self
-            .run([
-                OsString::from("rev-parse"),
-                OsString::from("--git-path"),
-                OsString::from("shallow"),
-            ])
-            .ok()?;
-        let path = output_text(output.stdout, "rev-parse shallow path").ok()?;
+        let output = self.run(["rev-parse", "--git-path", "shallow"])?;
+        let path = output_text(output.stdout, "rev-parse shallow path")?;
         let path = path.trim();
         let path = PathBuf::from(path);
         let path = if path.is_absolute() {
@@ -57,8 +40,9 @@ impl GitCli {
         } else {
             self.repo_dir.join(path)
         };
-        let contents = fs::read_to_string(path).ok()?;
-        Some(contents.lines().any(|line| line.trim() == commit.as_ref()))
+        let contents = fs::read_to_string(path)
+            .map_err(|error| GitCliError::Unavailable(error.to_string()))?;
+        Ok(contents.lines().any(|line| line.trim() == commit.as_ref()))
     }
 
     fn conflict_hunks(
@@ -68,32 +52,19 @@ impl GitCli {
         source: &CommitId,
         result_tree: &TreeId,
         conflict_paths: &[String],
-    ) -> Vec<ConflictHunk> {
-        let fallback = || {
-            conflict_paths
-                .iter()
-                .map(|file| ConflictHunk {
-                    file: file.clone(),
-                    start: 0,
-                    end: 0,
-                })
-                .collect::<Vec<_>>()
-        };
-        let Ok(directory) = tempfile::tempdir() else {
-            return fallback();
-        };
+    ) -> Result<Vec<ConflictHunk>, GitCliError> {
+        let temp_error = |error: std::io::Error| GitCliError::Unavailable(error.to_string());
+        let directory = tempfile::tempdir().map_err(temp_error)?;
         let merge_index = directory.path().join("merge.index");
         let result_index = directory.path().join("result.index");
         let work_tree = directory.path().join("work-tree");
-        if fs::create_dir(&work_tree).is_err() {
-            return fallback();
-        }
+        fs::create_dir(&work_tree).map_err(temp_error)?;
         let merge_env = [("GIT_INDEX_FILE", merge_index.into_os_string())];
         let result_env = [
             ("GIT_INDEX_FILE", result_index.into_os_string()),
             ("GIT_WORK_TREE", work_tree.as_os_str().to_os_string()),
         ];
-        let read_merge = self.run_raw_with_env(
+        self.run_with_env(
             [
                 OsString::from("read-tree"),
                 OsString::from("-m"),
@@ -102,33 +73,24 @@ impl GitCli {
                 source.as_ref().into(),
             ],
             &merge_env,
-        );
-        if !read_merge.is_ok_and(|output| output.status.success()) {
-            return fallback();
-        }
-        let read_result = self.run_raw_with_env(
+        )?;
+        self.run_with_env(
             [OsString::from("read-tree"), result_tree.as_ref().into()],
             &result_env,
-        );
-        if !read_result.is_ok_and(|output| output.status.success()) {
-            return fallback();
-        }
-        let checkout = self.run_raw_with_env(
+        )?;
+        self.run_with_env(
             [
                 OsString::from("checkout-index"),
                 OsString::from("-a"),
                 OsString::from("--force"),
             ],
             &result_env,
-        );
-        if !checkout.is_ok_and(|output| output.status.success()) {
-            return fallback();
-        }
+        )?;
         let diff_env = [
             ("GIT_INDEX_FILE", merge_env[0].1.clone()),
             ("GIT_WORK_TREE", work_tree.into_os_string()),
         ];
-        let Ok(diff) = self.run_raw_with_env(
+        let diff = self.run_with_env(
             [
                 OsString::from("-c"),
                 OsString::from("core.quotePath=false"),
@@ -138,17 +100,8 @@ impl GitCli {
                 OsString::from("--unified=0"),
             ],
             &diff_env,
-        ) else {
-            return fallback();
-        };
-        if !diff.status.success() {
-            return fallback();
-        }
-        let parsed = parse_conflict_hunks(&diff.stdout);
-        if parsed.is_empty() {
-            return fallback();
-        }
-        let mut output = parsed;
+        )?;
+        let mut output = parse_conflict_hunks(&diff.stdout);
         for file in conflict_paths {
             if !output.iter().any(|hunk| &hunk.file == file) {
                 output.push(ConflictHunk {
@@ -158,42 +111,233 @@ impl GitCli {
                 });
             }
         }
-        output
+        Ok(output)
     }
 
-    /// 保留既有的空 tip 語意，另將無法執行查詢的錯誤交給 Core。
-    pub fn branch_tip(&self, branch: &BranchName) -> Result<CommitId, GitCliError> {
-        let reference = format!("refs/heads/{}", branch.as_ref());
-        let output = self.run_raw([
+    /// --quiet 讓不存在的 revision 以 1 且無診斷結束，其他失敗不能解讀為不存在。
+    fn verified_revision(&self, revision: String) -> Result<Option<CommitId>, GitCliError> {
+        let args = [
             OsString::from("rev-parse"),
             OsString::from("--verify"),
+            OsString::from("--quiet"),
             OsString::from("--end-of-options"),
-            reference.into(),
-        ])?;
-        if !output.status.success() {
-            return Ok(CommitId::from(""));
+            revision.into(),
+        ];
+        let output = self.run_raw(&args)?;
+        match output.status.code() {
+            Some(0) => {
+                let oid = output_text(output.stdout, "rev-parse --verify")?;
+                if oid.trim().is_empty() {
+                    return Err(GitCliError::Parse("rev-parse returned no object".into()));
+                }
+                Ok(Some(CommitId::from(oid.trim())))
+            }
+            Some(1) if output.stderr.is_empty() => Ok(None),
+            _ => Err(self.status_error(args, &output)),
         }
-        Ok(CommitId::from(
-            output_text(output.stdout, "rev-parse tip")
-                .unwrap_or_default()
-                .trim(),
-        ))
     }
 
-    /// Git 正常結束時沿用既有判定。查詢無法執行時不能據此否定已核准的 gate 來源。
+    pub fn branch_tip(&self, branch: &BranchName) -> Result<CommitId, GitCliError> {
+        Ok(self
+            .verified_revision(format!("refs/heads/{}", branch.as_ref()))?
+            .unwrap_or_else(|| CommitId::from("")))
+    }
+
     pub fn branch_contains(
         &self,
         branch: &BranchName,
         commit: &CommitId,
     ) -> Result<bool, GitCliError> {
-        let reference = format!("refs/heads/{}", branch.as_ref());
-        self.run_raw([
+        let args = [
             OsString::from("merge-base"),
             OsString::from("--is-ancestor"),
             commit.as_ref().into(),
+            format!("refs/heads/{}", branch.as_ref()).into(),
+        ];
+        let output = self.run_raw(&args)?;
+        match output.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Err(self.status_error(args, &output)),
+        }
+    }
+
+    pub fn parents_checked(&self, commit: &CommitId) -> Result<Option<Vec<CommitId>>, GitCliError> {
+        if self.is_shallow_boundary(commit)? {
+            return Ok(None);
+        }
+        let output = self.run([
+            "rev-list",
+            "--parents",
+            "-n1",
+            "--end-of-options",
+            commit.as_ref(),
+        ])?;
+        let line = output_text(output.stdout, "rev-list --parents")?;
+        let mut tokens = line.split_whitespace();
+        tokens
+            .next()
+            .ok_or_else(|| GitCliError::Parse("rev-list returned no commit".into()))?;
+        Ok(Some(tokens.map(CommitId::from).collect()))
+    }
+
+    pub fn merge_preview_checked(
+        &self,
+        target: &TargetTip,
+        source: &CommitId,
+        _strategy: MergeStrategy,
+    ) -> Result<MergePreview, GitCliError> {
+        let args = [
+            OsString::from("-c"),
+            OsString::from("core.quotePath=false"),
+            OsString::from("merge-tree"),
+            OsString::from("--write-tree"),
+            OsString::from("--name-only"),
+            OsString::from("--messages"),
+            target.commit.as_ref().into(),
+            source.as_ref().into(),
+        ];
+        let output = self.run_raw(&args)?;
+        if !matches!(output.status.code(), Some(0 | 1)) {
+            return Err(self.status_error(args, &output));
+        }
+        let text = output_text(output.stdout, "merge-tree")?;
+        let mut lines = text.lines();
+        let result_tree = lines
+            .next()
+            .map(str::trim)
+            .filter(|tree| !tree.is_empty())
+            .ok_or_else(|| GitCliError::Parse("merge-tree returned no tree".into()))?;
+        let result_tree = TreeId::from(result_tree);
+        let conflicts = if output.status.success() {
+            Vec::new()
+        } else {
+            let paths = lines
+                .take_while(|line| !line.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            let base = self.run(["merge-base", target.commit.as_ref(), source.as_ref()])?;
+            let base = CommitId::from(output_text(base.stdout, "merge-base")?.trim());
+            self.conflict_hunks(&base, &target.commit, source, &result_tree, &paths)?
+        };
+        Ok(MergePreview {
+            result_tree,
+            conflicts,
+        })
+    }
+
+    pub fn find_by_expected_result_checked(
+        &self,
+        branch: &BranchName,
+        expected_target: &CommitId,
+        expected_source: Option<&CommitId>,
+        strategy: MergeStrategy,
+        expected: &ExpectedResult,
+    ) -> Result<Option<CommitId>, GitCliError> {
+        let reference = format!("refs/heads/{}", branch.as_ref());
+        let output = self.run([
+            OsString::from("rev-list"),
+            OsString::from("--end-of-options"),
             reference.into(),
-        ])
-        .map(|output| output.status.success())
+        ])?;
+        let commits = output_text(output.stdout, "rev-list target history")?;
+        for line in commits.lines() {
+            let candidate = CommitId::from(line.trim());
+            let Some(parents) = self.parents_checked(&candidate)? else {
+                continue;
+            };
+            let target_is_parent = parents.contains(expected_target);
+            let source_is_parent = expected_source.is_some_and(|source| parents.contains(source));
+            let topology_matches = match strategy {
+                MergeStrategy::MergeCommit => target_is_parent && source_is_parent,
+                MergeStrategy::Squash => parents.as_slice() == [expected_target.clone()],
+                MergeStrategy::Rebase => target_is_parent,
+            };
+            if !topology_matches {
+                continue;
+            }
+            let matches_result = match expected {
+                ExpectedResult::MergeCommit(expected_commit) => &candidate == expected_commit,
+                ExpectedResult::ResultTree(expected_tree) => {
+                    &self.tree_id_of(&candidate)? == expected_tree
+                }
+            };
+            if matches_result {
+                return Ok(Some(candidate));
+            }
+        }
+        Ok(None)
+    }
+
+    /// R102-F20: `Ok(None)` only after the whole history was scanned without a match and without
+    /// a failed per-commit query. A failed git subprocess is an `Err`, never a silent "not found".
+    /// A per-commit failure does not stop the scan: a fully verified match later in the history
+    /// is still returned (`Ok(Some)`); if nothing matches, the first failure and the number of
+    /// failed commits are reported as `Err`.
+    pub fn candidate_commit_query(
+        &self,
+        candidate: &CandidateIdentity,
+    ) -> Result<Option<CommitId>, GitCliError> {
+        let CandidateIdentity::Git {
+            tree,
+            base,
+            work_diff,
+        } = candidate
+        else {
+            return Ok(None);
+        };
+        // 錯誤訊息保留「rev-list --all」：這是同一個歷史掃描（只略過 tip 物件不存在的 ref），失敗的實際命令與
+        // 退出碼接在後面。
+        let commits = self
+            .commits_reachable_from_existing_refs()
+            .map_err(|error| match error {
+                GitCliError::Start { .. } => error,
+                _ => GitCliError::History(format!("rev-list --all（略過缺物件的 ref）：{error}")),
+            })?;
+        let mut first_error: Option<String> = None;
+        let mut failed = 0usize;
+        for line in commits.lines() {
+            let commit = CommitId::from(line.trim());
+            let commit_tree = match self.tree_id_of(&commit) {
+                Ok(commit_tree) => commit_tree,
+                Err(error @ GitCliError::Start { .. }) => return Err(error),
+                Err(error) => {
+                    failed += 1;
+                    first_error.get_or_insert_with(|| error.to_string());
+                    continue;
+                }
+            };
+            if &commit_tree != tree {
+                continue;
+            }
+            match self.work_diff_id_of(base, &commit) {
+                Ok(found) if &found == work_diff => return Ok(Some(commit)),
+                Ok(_) => {}
+                Err(error @ GitCliError::Start { .. }) => return Err(error),
+                Err(error) => {
+                    failed += 1;
+                    first_error.get_or_insert_with(|| error.to_string());
+                }
+            }
+        }
+        match first_error {
+            Some(error) => Err(GitCliError::History(format!(
+                "{error} (per-commit query failed for {failed} commit(s); no verified match)"
+            ))),
+            None => Ok(None),
+        }
+    }
+
+    pub fn reachable_checked(&self, commit: &CommitId) -> Result<bool, GitCliError> {
+        if self
+            .verified_revision(format!("{}^{{commit}}", commit.as_ref()))?
+            .is_none()
+        {
+            return Ok(false);
+        }
+        let argument = format!("--contains={}", commit.as_ref());
+        let output = self.run(["for-each-ref", &argument, "--format=%(refname)"])?;
+        Ok(!output.stdout.is_empty())
     }
 }
 
@@ -212,25 +356,7 @@ impl GitHistoryPort for GitCli {
     }
 
     fn parents(&self, commit: &CommitId) -> Option<Vec<CommitId>> {
-        if self.is_shallow_boundary(commit)? {
-            return None;
-        }
-        let output = self
-            .run([
-                OsString::from("rev-list"),
-                OsString::from("--parents"),
-                OsString::from("-n1"),
-                OsString::from("--end-of-options"),
-                commit.as_ref().into(),
-            ])
-            .ok()?;
-        let line = output_text(output.stdout, "rev-list --parents").ok()?;
-        let mut tokens = line.split_whitespace();
-        let actual_commit = tokens.next()?;
-        if actual_commit.is_empty() {
-            return None;
-        }
-        Some(tokens.map(CommitId::from).collect())
+        self.parents_checked(commit).ok().flatten()
     }
 
     fn relation_to_tip(&self, repo: &RepoId, branch: &BranchName, commit: &CommitId) -> Relation {
@@ -247,82 +373,13 @@ impl GitHistoryPort for GitCli {
         &self,
         target: &TargetTip,
         source: &CommitId,
-        _strategy: MergeStrategy,
+        strategy: MergeStrategy,
     ) -> MergePreview {
-        let output = self.run_raw([
-            OsString::from("-c"),
-            OsString::from("core.quotePath=false"),
-            OsString::from("merge-tree"),
-            OsString::from("--write-tree"),
-            OsString::from("--name-only"),
-            OsString::from("--messages"),
-            target.commit.as_ref().into(),
-            source.as_ref().into(),
-        ]);
-        let Ok(output) = output else {
-            return MergePreview {
+        self.merge_preview_checked(target, source, strategy)
+            .unwrap_or_else(|_| MergePreview {
                 result_tree: TreeId::from(""),
                 conflicts: Vec::new(),
-            };
-        };
-        let text = String::from_utf8_lossy(&output.stdout);
-        let mut lines = text.lines();
-        let result_tree = lines.next().unwrap_or_default().trim().to_owned();
-        if result_tree.is_empty() {
-            return MergePreview {
-                result_tree: TreeId::from(""),
-                conflicts: Vec::new(),
-            };
-        }
-        let mut conflict_paths = Vec::new();
-        let mut in_conflicted_path_list = true;
-        for line in lines {
-            if line.is_empty() {
-                in_conflicted_path_list = false;
-                continue;
-            }
-            if in_conflicted_path_list {
-                conflict_paths.push(line.to_owned());
-            }
-        }
-        let conflicts = if output.status.success() {
-            Vec::new()
-        } else if output.status.code() == Some(1) {
-            let base = self
-                .run([
-                    OsString::from("merge-base"),
-                    target.commit.as_ref().into(),
-                    source.as_ref().into(),
-                ])
-                .ok()
-                .and_then(|output| output_text(output.stdout, "merge-base").ok())
-                .map(|base| CommitId::from(base.trim()));
-            base.map(|base| {
-                self.conflict_hunks(
-                    &base,
-                    &target.commit,
-                    source,
-                    &TreeId::from(result_tree.clone()),
-                    &conflict_paths,
-                )
             })
-            .unwrap_or_else(|| {
-                conflict_paths
-                    .iter()
-                    .map(|file| ConflictHunk {
-                        file: file.clone(),
-                        start: 0,
-                        end: 0,
-                    })
-                    .collect()
-            })
-        } else {
-            Vec::new()
-        };
-        MergePreview {
-            result_tree: TreeId::from(result_tree),
-            conflicts,
-        }
     }
 
     fn find_by_expected_result(
@@ -334,41 +391,15 @@ impl GitHistoryPort for GitCli {
         strategy: MergeStrategy,
         expected: &ExpectedResult,
     ) -> Option<CommitId> {
-        let reference = format!("refs/heads/{}", branch.as_ref());
-        let output = self
-            .run([
-                OsString::from("rev-list"),
-                OsString::from("--end-of-options"),
-                reference.into(),
-            ])
-            .ok()?;
-        let commits = output_text(output.stdout, "rev-list target history").ok()?;
-        for line in commits.lines() {
-            let candidate = CommitId::from(line.trim());
-            let Some(parents) = self.parents(&candidate) else {
-                continue;
-            };
-            let target_is_parent = parents.contains(expected_target);
-            let source_is_parent = expected_source.is_some_and(|source| parents.contains(source));
-            let topology_matches = match strategy {
-                MergeStrategy::MergeCommit => target_is_parent && source_is_parent,
-                MergeStrategy::Squash => parents.as_slice() == [expected_target.clone()],
-                MergeStrategy::Rebase => target_is_parent,
-            };
-            if !topology_matches {
-                continue;
-            }
-            let matches_result = match expected {
-                ExpectedResult::MergeCommit(expected_commit) => &candidate == expected_commit,
-                ExpectedResult::ResultTree(expected_tree) => {
-                    self.tree_of(&candidate).as_ref() == Some(expected_tree)
-                }
-            };
-            if matches_result {
-                return Some(candidate);
-            }
-        }
-        None
+        self.find_by_expected_result_checked(
+            branch,
+            expected_target,
+            expected_source,
+            strategy,
+            expected,
+        )
+        .ok()
+        .flatten()
     }
 
     fn commit_of_candidate(&self, candidate: &CandidateIdentity) -> Option<CommitId> {
@@ -377,58 +408,12 @@ impl GitHistoryPort for GitCli {
         self.commit_of_candidate_checked(candidate).ok().flatten()
     }
 
-    /// R102-F20: `Ok(None)` only after the whole history was scanned without a match and without
-    /// a failed per-commit query. A failed git subprocess is an `Err`, never a silent "not found".
-    /// A per-commit failure does not stop the scan: a fully verified match later in the history
-    /// is still returned (`Ok(Some)`); if nothing matches, the first failure and the number of
-    /// failed commits are reported as `Err`.
     fn commit_of_candidate_checked(
         &self,
         candidate: &CandidateIdentity,
     ) -> Result<Option<CommitId>, String> {
-        let CandidateIdentity::Git {
-            tree,
-            base,
-            work_diff,
-        } = candidate
-        else {
-            return Ok(None);
-        };
-        // 錯誤訊息保留「rev-list --all」：這是同一個歷史掃描（只略過 tip 物件不存在的 ref），失敗的實際命令與
-        // 退出碼接在後面。
-        let commits = self
-            .commits_reachable_from_existing_refs()
-            .map_err(|error| format!("rev-list --all（略過缺物件的 ref）：{error}"))?;
-        let mut first_error: Option<String> = None;
-        let mut failed = 0usize;
-        for line in commits.lines() {
-            let commit = CommitId::from(line.trim());
-            let commit_tree = match self.tree_id_of(&commit) {
-                Ok(commit_tree) => commit_tree,
-                Err(error) => {
-                    failed += 1;
-                    first_error.get_or_insert_with(|| error.to_string());
-                    continue;
-                }
-            };
-            if &commit_tree != tree {
-                continue;
-            }
-            match self.work_diff_id_of(base, &commit) {
-                Ok(found) if &found == work_diff => return Ok(Some(commit)),
-                Ok(_) => {}
-                Err(error) => {
-                    failed += 1;
-                    first_error.get_or_insert_with(|| error.to_string());
-                }
-            }
-        }
-        match first_error {
-            Some(error) => Err(format!(
-                "{error} (per-commit query failed for {failed} commit(s); no verified match)"
-            )),
-            None => Ok(None),
-        }
+        self.candidate_commit_query(candidate)
+            .map_err(|error| error.to_string())
     }
 
     fn resolution_diff(&self, auto_merge: &TreeId, resolved: &TreeId) -> ResolutionDiff {
@@ -474,29 +459,7 @@ impl GitHistoryPort for GitCli {
     }
 
     fn reachable(&self, commit: &CommitId) -> Option<bool> {
-        let commit_expression = format!("{}^{{commit}}", commit.as_ref());
-        let object = self
-            .run_raw([
-                OsString::from("cat-file"),
-                OsString::from("-e"),
-                commit_expression.into(),
-            ])
-            .ok()?;
-        if !object.status.success() {
-            return Some(false);
-        }
-        let argument = format!("--contains={}", commit.as_ref());
-        let output = self
-            .run_raw([
-                OsString::from("for-each-ref"),
-                argument.into(),
-                OsString::from("--format=%(refname)"),
-            ])
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        Some(!output.stdout.is_empty())
+        self.reachable_checked(commit).ok()
     }
 }
 

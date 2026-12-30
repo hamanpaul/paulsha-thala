@@ -8,6 +8,8 @@
 
 ### Added
 
+- 同 UID 直接部署的單一 Core 能依 claim 讀取各 repo 的目標分支、gate 與 forge，在各自的 Git checkout 派工、收取、合併及清理。狀態、決策佇列和診斷會標示 repo。
+
 - 直接部署的 `seed-repo --repo` 可指定已登記的 repo。各 repo 在獨立子目錄建立、盤點和移除 worktree。
 
 - 直接部署可在 `daemon.json` 登記 repo 清單，依 repo 與目標分支驗證提交。舊單 repo 設定沿用原目錄與提交規則。

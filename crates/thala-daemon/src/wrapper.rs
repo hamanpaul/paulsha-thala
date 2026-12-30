@@ -147,7 +147,7 @@ pub fn run_wrapper(
             configure_child(&mut child, &launch, config, runtime_dir)?;
             let (exit, timed_out) = run_child(
                 &mut child,
-                launch.timeout_secs,
+                &launch,
                 runtime_dir,
                 &mut stdout_log,
                 &mut stderr_log,
@@ -214,7 +214,7 @@ pub fn run_wrapper(
             };
             let (exit, timed_out) = run_child(
                 &mut command,
-                launch.timeout_secs,
+                &launch,
                 runtime_dir,
                 &mut stdout_log,
                 &mut stderr_log,
@@ -1270,7 +1270,7 @@ fn prepare_toolchain_bin(launch: &LaunchRecord, config: &DaemonConfig) -> io::Re
 
 fn run_child(
     command: &mut Command,
-    timeout_secs: u64,
+    launch: &LaunchRecord,
     runtime_dir: &Path,
     stdout_log: &mut File,
     stderr_log: &mut File,
@@ -1283,8 +1283,29 @@ fn run_child(
     let mut child = command
         .spawn()
         .map_err(|error| crate::platform::command_spawn_error(command, runtime_dir, error))?;
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
-    let (status, timed_out) = crate::platform::wait_for_child(&mut child, deadline, |_| Ok(()))?;
+    let deadline = Instant::now() + Duration::from_secs(launch.timeout_secs.max(1));
+    // 回收會掃描 /proc，長時間執行的 job 不必每次等待都掃描。
+    #[cfg(target_os = "linux")]
+    let (mut next_reap, mut reap_error_logged) = (Instant::now(), false);
+    let (status, timed_out) = crate::platform::wait_for_child(&mut child, deadline, |_pid| {
+        #[cfg(target_os = "linux")]
+        if matches!(launch.kind, LaunchKind::Harness) && Instant::now() >= next_reap {
+            if let Err(error) =
+                crate::platform::unix::reap_capture_adopted_children(&launch.nonce, _pid)
+            {
+                // 回收失敗仍須等待 agent，診斷只寫一次，並保留後續重試。
+                if !reap_error_logged {
+                    let _ = writeln!(
+                        io::stderr().lock(),
+                        "thala wrapper 回收孤兒程序失敗：{error}"
+                    );
+                    reap_error_logged = true;
+                }
+            }
+            next_reap = Instant::now() + Duration::from_secs(1);
+        }
+        Ok(())
+    })?;
     Ok((status.and_then(|status| status.code()), timed_out))
 }
 
@@ -1928,6 +1949,10 @@ fn invalid_data(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../tests/m7_job_orphans/wrapper.rs"]
+mod job_orphan_tests;
+
 #[cfg(test)]
 mod launch_validation_tests {
     #[test]
@@ -2019,7 +2044,7 @@ mod launch_validation_tests {
     use thala_domain::agent::HarnessKind;
     use thala_domain::digest::Digest;
 
-    fn g20_launch(home: &Path) -> thala_domain::job::LaunchRecord {
+    pub(super) fn g20_launch(home: &Path) -> thala_domain::job::LaunchRecord {
         let digest = Digest::of(&"g20");
         serde_json::from_value(serde_json::json!({
             "format_version":1,"job":{"job":"g20","attempt":1},"claim":"g20","stage":"builder",

@@ -6,13 +6,24 @@ pub(super) fn run_isolated(test: &str) -> bool {
 }
 
 pub(super) fn run_in_child(test: &str, marker: &str, clear_env: bool) -> bool {
+    run_in_child_with(test, marker, |command| {
+        if clear_env {
+            command.env_clear();
+        }
+    })
+    .is_some()
+}
+
+pub(super) fn run_in_child_with(
+    test: &str,
+    marker: &str,
+    configure: impl FnOnce(&mut std::process::Command),
+) -> Option<std::process::Output> {
     if std::env::var_os(marker).is_some() {
-        return false;
+        return None;
     }
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-    if clear_env {
-        command.env_clear();
-    }
+    configure(&mut command);
     let output = command
         .env(marker, "1")
         .args(["--exact", test, "--nocapture"])
@@ -26,5 +37,5 @@ pub(super) fn run_in_child(test: &str, marker: &str, clear_env: bool) -> bool {
         stdout,
         String::from_utf8_lossy(&output.stderr)
     );
-    true
+    Some(output)
 }

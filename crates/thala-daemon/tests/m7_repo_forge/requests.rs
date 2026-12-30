@@ -318,3 +318,7 @@ fn m7_repo_forge_periodic_refresh_only_uses_own_active_dependencies() {
         ]
     );
 }
+
+#[cfg(unix)]
+#[path = "health.rs"]
+mod health;

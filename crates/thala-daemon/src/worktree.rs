@@ -506,7 +506,7 @@ fn canonical_managed_target(root: &Path, requested: &str) -> io::Result<(PathBuf
     Ok((canonical_root, target))
 }
 
-fn canonicalize_allow_missing(path: &Path) -> io::Result<PathBuf> {
+pub(crate) fn canonicalize_allow_missing(path: &Path) -> io::Result<PathBuf> {
     let mut current = path;
     let mut missing = Vec::new();
     loop {

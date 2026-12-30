@@ -129,6 +129,10 @@ class SeedRepo(unittest.TestCase):
             self.register(paths={"state_dir": str(path)})
             self.seed(src, "--repo", "team/beta", status=3)
             self.assertFalse(self.alpha.parent.exists())
+        self.register(managed_release=True, paths={"credential_source_dir": str(self.beta.parent),
+                                                  "credential_source_home": str(self.beta.parent)})
+        self.command("python3", "-I", SCRIPTS / "seed-repo.py", "--direct-paths", self.config, status=7)
+        self.assertFalse(self.alpha.parent.exists())
         self.register(paths={"state_dir": str(self.beta.with_name("beta-data")),
                              "credential_source_home": str(self.root)})
         self.assertIn("CLONED", self.seed(src, "--repo", "team/beta"))

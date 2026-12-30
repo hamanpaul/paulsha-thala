@@ -183,7 +183,59 @@ fn check_directory(path: &Path, allow_missing: bool) -> io::Result<()> {
     }
 }
 
+// 尚未種入或啟動時，只有部分上層目錄存在。先解析連結，再依登記規則忽略大小寫。
+fn resolved_repo_path(path: &Path) -> io::Result<PathBuf> {
+    let resolved = crate::worktree::canonicalize_allow_missing(&std::path::absolute(path)?)?;
+    #[cfg(windows)]
+    let resolved = PathBuf::from(strip_verbatim_prefix(&resolved.to_string_lossy()));
+    Ok(PathBuf::from(resolved.to_string_lossy().to_lowercase()))
+}
+
 impl DaemonConfig {
+    // 與 seed-repo.py 同步。清單裡任何一筆 checkout 都不得占用全域可寫資料。
+    fn managed_paths(&self) -> io::Result<BTreeSet<PathBuf>> {
+        let paths = &self.paths;
+        let mut roots = vec![
+            &paths.state_dir,
+            &paths.state_db,
+            &paths.runtime_root,
+            &paths.worktree_root,
+            &paths.isolation_root,
+            &paths.job_home_root,
+            &paths.skill_mount_root,
+            &paths.skill_cache_root,
+            &paths.release_root,
+            &paths.credential_cache_dir,
+            &paths.candidate_test_root,
+            &paths.job_tmp_root,
+            &paths.attempt_objects_root,
+            &paths.release_probe_root,
+            &paths.import_quarantine_root,
+        ];
+        // 受管部署會建立憑證來源目錄。舊 Local 設定可直接讀取 home，不能保留整個 home。
+        if self.seeds_builtin_release()
+            || paths.credential_source_dir != paths.credential_source_home
+        {
+            roots.push(&paths.credential_source_dir);
+        }
+        #[cfg(unix)]
+        {
+            roots.push(&paths.monitor_endpoint);
+            if let Some(consumer) = &self.monitor_consumer {
+                roots.push(&consumer.endpoint);
+            }
+        }
+        let mut reserved = BTreeSet::new();
+        for root in roots {
+            if root.trim().is_empty() {
+                return Err(invalid_config("受管路徑不得為空"));
+            }
+            reserved.insert(PathBuf::from(root.to_lowercase()));
+            reserved.insert(resolved_repo_path(Path::new(root))?);
+        }
+        Ok(reserved)
+    }
+
     fn validate_repos(&self) -> io::Result<()> {
         if self.repos.is_empty() {
             if self.repo_dir.trim().is_empty() {
@@ -196,6 +248,7 @@ impl DaemonConfig {
                 "repos 不可與頂層 repo_id、repo_dir 或 forge 混用",
             ));
         }
+        let reserved = self.managed_paths()?;
         let mut seen: Vec<(PathBuf, PathBuf)> = Vec::new();
         for repo in &self.repos {
             let id = repo.repo_id.to_ascii_lowercase();
@@ -217,13 +270,17 @@ impl DaemonConfig {
                     "repos 的 repo_id、repo_dir 或 target_branch 無效",
                 ));
             }
+            // 讀不到的 checkout 由 scoped_repo 單獨拒絕，不能中斷其他 repo。
+            let resolved = resolved_repo_path(dir).ok();
             let id = PathBuf::from(id);
             let dir = PathBuf::from(repo.repo_dir.to_lowercase());
-            if [&self.paths.worktree_root, &self.paths.isolation_root]
-                .iter()
-                .any(|root| overlap(&dir, Path::new(&root.to_lowercase())))
-            {
-                return Err(invalid_config("repo 目錄不得與 worktree 或隔離目錄重疊"));
+            if reserved.iter().any(|root| {
+                overlap(&dir, root) || resolved.as_ref().is_some_and(|path| overlap(path, root))
+            }) {
+                return Err(invalid_config(format!(
+                    "repo={} 的目錄不得與受管路徑重疊",
+                    repo.repo_id
+                )));
             }
             if seen
                 .iter()
@@ -1440,6 +1497,7 @@ mod tests {
             "attempt_objects_root",
             "release_probe_root",
             "import_quarantine_root",
+            #[cfg(unix)]
             "monitor_endpoint",
         ] {
             let mut data = raw.clone();
@@ -1455,6 +1513,15 @@ mod tests {
             data["paths"][key] = json!(checkout.with_file_name("beta-data"));
             load(&data).unwrap();
         }
+        // 受管直接部署的兩個憑證來源欄位都指向獨立目錄，不能當作舊版 home 略過。
+        let mut managed = raw.clone();
+        managed["managed_release"] = json!(true);
+        for key in ["credential_source_dir", "credential_source_home"] {
+            managed["paths"][key] = json!(root.join("credential-source"));
+        }
+        load(&managed).unwrap();
+        managed["repos"][1]["repo_dir"] = json!(root.join("credential-source/beta"));
+        assert!(load(&managed).is_err());
         assert!(!root.join("git").exists());
         // 舊單 repo 不套用清單的登記隔離規則。
         raw.as_object_mut().unwrap().remove("repos");

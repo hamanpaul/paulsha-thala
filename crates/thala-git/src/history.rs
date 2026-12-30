@@ -161,39 +161,52 @@ impl GitCli {
         output
     }
 
-    /// 保留既有的空 tip 語意，另將無法執行查詢的錯誤交給 Core。
-    pub fn branch_tip(&self, branch: &BranchName) -> Result<CommitId, GitCliError> {
-        let reference = format!("refs/heads/{}", branch.as_ref());
-        let output = self.run_raw([
+    /// --quiet 讓不存在的 revision 以 1 且無診斷結束，其他失敗不能解讀為不存在。
+    fn verified_revision(&self, revision: String) -> Result<Option<CommitId>, GitCliError> {
+        let args = [
             OsString::from("rev-parse"),
             OsString::from("--verify"),
+            OsString::from("--quiet"),
             OsString::from("--end-of-options"),
-            reference.into(),
-        ])?;
-        if !output.status.success() {
-            return Ok(CommitId::from(""));
+            revision.into(),
+        ];
+        let output = self.run_raw(&args)?;
+        match output.status.code() {
+            Some(0) => {
+                let oid = output_text(output.stdout, "rev-parse --verify")?;
+                if oid.trim().is_empty() {
+                    return Err(GitCliError::Parse("rev-parse returned no object".into()));
+                }
+                Ok(Some(CommitId::from(oid.trim())))
+            }
+            Some(1) if output.stderr.is_empty() => Ok(None),
+            _ => Err(self.status_error(args, &output)),
         }
-        Ok(CommitId::from(
-            output_text(output.stdout, "rev-parse tip")
-                .unwrap_or_default()
-                .trim(),
-        ))
     }
 
-    /// Git 正常結束時沿用既有判定。查詢無法執行時不能據此否定已核准的 gate 來源。
+    pub fn branch_tip(&self, branch: &BranchName) -> Result<CommitId, GitCliError> {
+        Ok(self
+            .verified_revision(format!("refs/heads/{}", branch.as_ref()))?
+            .unwrap_or_else(|| CommitId::from("")))
+    }
+
     pub fn branch_contains(
         &self,
         branch: &BranchName,
         commit: &CommitId,
     ) -> Result<bool, GitCliError> {
-        let reference = format!("refs/heads/{}", branch.as_ref());
-        self.run_raw([
+        let args = [
             OsString::from("merge-base"),
             OsString::from("--is-ancestor"),
             commit.as_ref().into(),
-            reference.into(),
-        ])
-        .map(|output| output.status.success())
+            format!("refs/heads/{}", branch.as_ref()).into(),
+        ];
+        let output = self.run_raw(&args)?;
+        match output.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Err(self.status_error(args, &output)),
+        }
     }
 }
 

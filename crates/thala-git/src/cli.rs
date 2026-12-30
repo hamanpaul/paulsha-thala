@@ -85,7 +85,7 @@ impl GitCli {
     }
 
     /// R102-F20: a failed command keeps its exit status in the message (a signal death has no code).
-    fn status_error<I, S>(&self, args: I, output: &Output) -> GitCliError
+    pub(crate) fn status_error<I, S>(&self, args: I, output: &Output) -> GitCliError
     where
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,

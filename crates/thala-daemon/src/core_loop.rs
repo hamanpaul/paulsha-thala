@@ -3010,7 +3010,8 @@ fn execute_core_git_operation(
 ) -> io::Result<Option<thala_domain::git_operation::GitOperationResult>> {
     ensure_git_io_outside_store_transaction(connection)?;
     if !crate::gates::git_effects_open(connection)?
-        || pauses::is_paused(connection, &operation.claim).map_err(store_error)?
+        || (operation.kind.advances_claim()
+            && pauses::is_paused(connection, &operation.claim).map_err(store_error)?)
     {
         return Ok(None);
     }

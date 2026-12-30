@@ -7945,7 +7945,7 @@ pub fn insert_git_operation(
     operation: &GitOperation,
 ) -> Result<(), StoreError> {
     immediate(connection, |tx| {
-        if operation.result.is_none() {
+        if operation.result.is_none() && operation.kind.advances_claim() {
             pauses::require_running(tx, &operation.claim)?;
         }
         insert_git_operation_tx(tx, operation)?;

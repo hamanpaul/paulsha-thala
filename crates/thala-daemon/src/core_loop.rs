@@ -12492,6 +12492,10 @@ mod m5_r102_f20_tests;
 mod m7_git_retry_tests;
 
 #[cfg(test)]
+#[path = "../tests/m7_pi_reservation/core_loop_tests.rs"]
+mod m7_pi_reservation_tests;
+
+#[cfg(test)]
 #[path = "../tests/m5_v8_merge_queue/core_loop_tests.rs"]
 mod m5_v8_merge_queue_tests;
 

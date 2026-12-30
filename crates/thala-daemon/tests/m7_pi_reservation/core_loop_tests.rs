@@ -1,0 +1,58 @@
+use super::{dispatch_ready, load_claim_facts_for_tick, tests::core_api_fixture};
+use thala_domain::authorization::ApiFallback;
+use thala_domain::budget::Units;
+use thala_domain::facts::ClaimFacts;
+use thala_domain::job::{capacity_neutral_facts, reconcile_pending_ready, JobState};
+use thala_domain::next_step::{derive_next_step, Derivation, NextAction};
+use thala_domain::ports::DeterministicFallback;
+use thala_testkit::builders::facts_git_for_test;
+
+fn actions(facts: &ClaimFacts) -> Vec<NextAction> {
+    let Derivation::Continue(step) =
+        derive_next_step(facts, &facts_git_for_test(facts), &DeterministicFallback)
+    else {
+        panic!("claim 應仍在進行");
+    };
+    step.actions().to_vec()
+}
+
+#[test]
+fn m7_pi_keeps_its_last_api_reservation_across_ticks_without_a_policy() {
+    let (db, persisted, config, pi) = core_api_fixture("pi-one-job", 50, 50);
+    let load = |now| {
+        let mut facts =
+            load_claim_facts_for_tick(&db, &persisted.claim.id, "pi-runtime", now, &config)
+                .unwrap();
+        assert!(facts.scheduling.is_none());
+        facts.authorization.api_fallback = ApiFallback::AllowedAfterSubscriptions;
+        facts.authorization.allowed_agent_models = vec![pi.agent_model.clone()];
+        facts
+    };
+    let initial = load(10);
+    let first = actions(&initial);
+    let [NextAction::ReadyJob(ready)] = first.as_slice() else {
+        panic!("應能派出第一個 pi job，得到 {first:?}");
+    };
+    dispatch_ready(&db, &config, &initial, ready, 10).unwrap();
+    for now in 11..=13 {
+        let facts = load(now);
+        assert_eq!(facts.resources.api_budget_remaining, Units(0));
+        let [job] = facts.jobs.as_slice() else {
+            panic!("只能有一個 attempt")
+        };
+        assert_eq!(job.r#ref.attempt, 1);
+        assert!(job.current && job.state == JobState::Ready);
+        let current = actions(&facts);
+        let neutral = actions(&capacity_neutral_facts(&facts));
+        let outcome = reconcile_pending_ready(&facts, &current, &neutral);
+        assert_eq!(
+            outcome.keep_pending,
+            [job.r#ref.clone()],
+            "{current:?} {outcome:?}"
+        );
+        assert!(outcome.supersede.is_empty() && outcome.dispatch.is_empty());
+        assert!(matches!(outcome.effective_actions.as_slice(),
+            [NextAction::ReadyJob(kept)] if kept.attempt == 1 && kept.agent_model == pi.agent_model
+        ));
+    }
+}

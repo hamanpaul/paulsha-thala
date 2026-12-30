@@ -111,7 +111,7 @@ Linux 同 UID 直接部署可在服務執行中用 `thala-ctl repo add --repo te
 
 Linux 同 UID 受管直接部署若無法連線到 monitor，`thala status` 和 `thala doctor` 仍會讀取唯讀快照，並在標準錯誤輸出提示離線讀取。CLI 沿用 `repo list` 的程序檢查，核對 daemon 的 PID、啟動時間與檔案鎖。自動檢查服務狀態請用 `thala doctor --strict`，離線時會以 3 退出。未受管的 Local 若從未收到 daemon 回報，仍可單獨用 CLI 查閱資料庫。
 
-Linux 同 UID 直接部署用 `thala-ctl sync-target --repo alpha [來源]` 快轉上游同名分支，省略來源時使用既有的 `origin`。同步只暫停指定 repo 的派工和合併。抓取前會檢查物件庫，若權限不符就列出路徑與建議權限，不推進分支。同步後再次驗證物件與權限，通過即恢復。來源、重試及未結案 claim 的影響見[日常同步上游](docs/m7-multi-repo-upgrade.md#sync-target)。
+Linux 同 UID 直接部署用 `thala-ctl sync-target --repo alpha [來源]` 快轉上游同名分支，省略來源時使用既有的 `origin`。同步只暫停指定 repo 的派工和合併。抓取前會檢查物件庫，若權限不符就列出異常總數與前 20 項的路徑及建議權限，不推進分支。同步後再次驗證物件與權限，通過即恢復。來源、重試及未結案 claim 的影響見[日常同步上游](docs/m7-multi-repo-upgrade.md#sync-target)。
 
 在 Linux 同 UID 直接部署中，可為每個 repo 準備[送件授權範本](docs/m7-repo-template.md)。用 `thala-ctl exec submit --from-template --file request.json --dry-run` 核對目標分支、授權、gate 和 budget。一般完整送件仍用 `submit --file`。
 

@@ -209,6 +209,10 @@ fn unsafe_object_directories_are_listed_before_fetch_or_pending() {
     assert!(!fetched && !pending.exists());
     assert_eq!(output.status.code(), Some(3), "{output:?}");
     let text = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
+    assert!(
+        text.contains("共 3 項") && !text.contains("只列前"),
+        "{text}"
+    );
     assert_eq!(
         fs::metadata(&info).unwrap().permissions().mode() & 0o7777,
         0o2750
@@ -232,6 +236,55 @@ fn unsafe_object_directories_are_listed_before_fetch_or_pending() {
         help.contains("0 表示只試一次") && help.contains("共享鎖"),
         "{help}"
     );
+}
+
+#[test]
+fn sync_reports_the_full_count_and_only_the_first_twenty_violations() {
+    let site = TestRuntime::new().unwrap();
+    let config = common::daemon_config(&site).unwrap();
+    let objects = site.repo_dir.join(".git/objects");
+    let old = checkout(&site);
+    let (source, new) = upstream(&site);
+    // 逆序建立，避免依賴檔案系統走訪順序。
+    for index in (0..=20).rev() {
+        let dir = objects.join(format!("bad-{index:02}"));
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o775)).unwrap();
+    }
+    let text = invoke(&site, &config, &[&source], 3);
+    let entries: Vec<_> = text
+        .lines()
+        .filter(|line| line.contains(".git/objects/"))
+        .collect();
+    assert_eq!(entries.len(), 20, "{text}");
+    assert!(
+        text.contains("共 21 項，") && text.contains("只列前 20 項"),
+        "{text}"
+    );
+    for (index, entry) in entries.iter().enumerate() {
+        assert!(entry.contains(&format!("bad-{index:02}")), "{text}");
+    }
+    // 修正一項後，原本沒列出的項目應出現在重試結果。
+    fs::set_permissions(objects.join("bad-00"), fs::Permissions::from_mode(0o755)).unwrap();
+    let text = invoke(&site, &config, &[&source], 3);
+    assert!(
+        text.contains("共 20 項") && !text.contains("只列前"),
+        "{text}"
+    );
+    assert_eq!(text.matches(".git/objects/bad-").count(), 20, "{text}");
+    assert!(
+        text.contains("bad-20") && !text.contains("bad-00"),
+        "{text}"
+    );
+    assert_eq!(checkout(&site), old);
+    assert!(!GitCli::open(&site.repo_dir)
+        .unwrap()
+        .commit_object_exists(&new)
+        .unwrap());
+    assert!(!site
+        .repo_dir
+        .join(".git/thala-sync-target.pending")
+        .exists());
 }
 
 #[test]

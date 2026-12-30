@@ -108,11 +108,18 @@ mod linux {
         let filter = (!config.repos.is_empty()).then_some(id);
         drain(&db, filter, timeout.saturating_sub(start.elapsed()))?;
         // 在建立同步標記或呼叫 Git 之前只讀取權限。上次中斷留下的標記也要保留。
-        let violations = crate::layout::sync_object_violations(&dir, owner)
+        let mut violations = crate::layout::sync_object_violations(&dir, owner)
             .map_err(io_at("同步前核對物件庫權限"))?;
         if !violations.is_empty() {
+            let total = violations.len();
+            violations.truncate(20);
+            let limit = if violations.len() < total {
+                format!("，只列前 {} 項", violations.len())
+            } else {
+                String::new()
+            };
             return Err(CliError::ConfigRejected(format!(
-                "同步前物件庫檢查未通過，尚未抓取物件或變更分支。請先核對並修正下列項目。\n{}",
+                "同步前物件庫檢查未通過，共 {total} 項{limit}。尚未抓取物件或變更分支，請先核對並修正。\n{}",
                 violations.join("\n")
             )));
         }

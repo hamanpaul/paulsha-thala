@@ -98,6 +98,22 @@ fn m7_cli_stopped_daemon_keeps_status_readable_but_fails_strict_doctor() {
 }
 
 #[test]
+fn m7_cli_strict_doctor_requires_a_monitor_reply_after_daemon_start() {
+    let alpha = TestRuntime::new().unwrap();
+    let (mut config, _) = setup(&alpha);
+    let (_daemon, _) = start(&alpha, &config);
+    config.paths.monitor_endpoint = alpha
+        .root
+        .path()
+        .join("missing.sock")
+        .to_string_lossy()
+        .into_owned();
+    let offline = common::cli::run(&alpha, &config, &["doctor", "--strict"]).unwrap();
+    assert_eq!(offline.status.code(), Some(3), "{offline:?}");
+    assert!(String::from_utf8_lossy(&offline.stderr).contains("monitor"));
+}
+
+#[test]
 fn m7_config_repo_add_forge_error_hides_invalid_values() {
     let alpha = TestRuntime::new().unwrap();
     let (config, _) = setup(&alpha);

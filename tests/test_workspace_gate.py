@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import time
 from unittest.mock import patch
 
 from scripts import run_workspace_tests as gate
@@ -324,6 +325,30 @@ def test_release_can_run_independent_databases_together(monkeypatch):
                        for call in execute.call_args_list if "--test" in call.args[0]]
         assert sorted(batches) == [(["--test", "other"], explicit or "3"),
                                    (["--test", "release"], expected)]
+
+
+def test_github_monitor_timing_runs_after_every_other_batch(monkeypatch):
+    monkeypatch.delenv("RUST_TEST_THREADS", raising=False)
+    monkeypatch.setattr(gate, "slow_tests", lambda: ["github_refresh"])
+    monkeypatch.setattr(gate, "worker_count", lambda: 4)
+    artifacts = "\n".join(json.dumps(artifact(name)) for name in ["other", "github_refresh"])
+    build = subprocess.CompletedProcess([], 0, artifacts.encode())
+    events = []
+
+    def execute(args, **_):
+        batch = args[2:]
+        events.append(("start", batch))
+        time.sleep(0.05)
+        events.append(("end", batch))
+        return 101 if "github_refresh" in batch else 0
+
+    with patch.object(subprocess, "run", return_value=build), patch.object(subprocess, "call", execute):
+        assert gate.main(["cargo", "test"]) == 101
+    alone = ["--test", "github_refresh"]
+    assert events[-2:] == [("start", alone), ("end", alone)]
+    assert sorted(batch for kind, batch in events if kind == "end") == sorted(
+        [["--lib"], ["--bins"], ["--test", "other"], ["--doc"], alone]
+    )
 
 
 def test_github_monitor_timing_limits_only_its_own_batch(monkeypatch):

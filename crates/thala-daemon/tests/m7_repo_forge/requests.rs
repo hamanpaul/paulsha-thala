@@ -173,6 +173,41 @@ fn serve(
     .unwrap();
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn m7_repo_reload_observes_new_github_pr_without_restarting() {
+    let site = Site::new();
+    let db = site.connect();
+    let path = site._root.path().join("daemon.json");
+    let mut running = site.config.clone();
+    running.repos.truncate(1);
+    let publish =
+        |config: &DaemonConfig| crate::envelope_io::write_json_atomic(&path, config).unwrap();
+    publish(&running);
+    running.watch_repos(&path).unwrap();
+    assert!(!running.reload_repos());
+    let mut changed = site.config.clone();
+    changed.worktree_capacity += 1;
+    publish(&changed);
+    assert!(!running.reload_repos());
+    assert_eq!(running.repos.len(), 1);
+    assert_eq!(running.worktree_capacity, site.config.worktree_capacity);
+    publish(&site.config);
+    assert!(running.reload_repos());
+    assert!(!running.reload_repos());
+    claim(&db, "beta", 42);
+    request(
+        &db,
+        ForgeObjectKey("pr:example/beta#42".into()).for_repo("beta"),
+    );
+    let calls = RefCell::new(Vec::new());
+    serve(&db, &running, 10, None, &calls);
+    assert_eq!(*calls.borrow(), ["access-beta repos/example/beta/pulls/42"]);
+    let facts = facts::load_claim_facts(&db, &"beta".into()).unwrap();
+    assert!(matches!(&facts.snapshots[&SnapshotKind::PullRequest].body,
+        SnapshotBody::PullRequest { number: 42, head, .. } if head.as_ref() == "access-beta"));
+}
+
 #[test]
 fn m7_repo_forge_same_number_separates_cache_and_shares_budget_after_restart() {
     let site = Site::new();

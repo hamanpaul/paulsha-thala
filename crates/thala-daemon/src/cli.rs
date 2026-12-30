@@ -36,6 +36,7 @@ use thala_store::facts::{
     load_intervention_follow_ups, load_intervention_retractions, visit_interventions, witness_check,
 };
 
+mod repo;
 mod sync_target;
 
 const WORKFLOW_FIXTURES: [(&str, &str); 8] = [
@@ -138,6 +139,8 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    #[command(subcommand, about = "直接部署線上管理 repo 登記")]
+    Repo(repo::RepoCommand),
     #[command(about = "直接部署的受管 repo 只按上游同名分支快轉")]
     SyncTarget(sync_target::SyncTargetArgs),
     #[command(about = "提交 claim 或修訂 spec／授權")]
@@ -393,7 +396,7 @@ pub(crate) fn run_with_output(
         let _ = writeln!(stderr, "缺少 --config 或 THALA_CONFIG");
         return 2;
     };
-    let config = match load_runtime_config(config_path) {
+    let config = match load_runtime_config(&config_path) {
         Ok(config) => config,
         Err(_) => {
             let _ = writeln!(stderr, "設定檔無法讀取或內容無效");
@@ -407,6 +410,7 @@ pub(crate) fn run_with_output(
         && !matches!(
             cli.command,
             Commands::Submit { .. }
+                | Commands::Repo(_)
                 | Commands::SyncTarget(_)
                 | Commands::M4(
                     M4Command::Admin(_)
@@ -438,7 +442,7 @@ pub(crate) fn run_with_output(
         let _ = writeln!(stderr, "這個命令尚未支援多 repo");
         return 3;
     }
-    match handle_command(&config, cli.command, &environment) {
+    match handle_command(&config, &config_path, cli.command, &environment) {
         Ok(output) => {
             let _ = writeln!(stdout, "{output}");
             0
@@ -494,11 +498,29 @@ pub fn built_in_workflow_identities() -> Vec<String> {
 
 fn handle_command(
     config: &DaemonConfig,
+    config_path: &Path,
     command: Commands,
     environment: &BTreeMap<String, String>,
 ) -> Result<String, CliError> {
+    // 送件在設定目錄共享鎖內重讀，持有至 SQLite 提交。從不反向取得 repo 鎖。
+    #[cfg(target_os = "linux")]
+    let (_guard, current) = if matches!(command, Commands::Submit { .. })
+        && crate::gates::supports_sync(config)
+        && !config_path.as_os_str().is_empty()
+    {
+        let guard = repo::config_lock(config_path, true)?;
+        (
+            Some(guard),
+            Some(load_runtime_config(config_path).map_err(io_at("重讀 repo 登記"))?),
+        )
+    } else {
+        (None, None)
+    };
+    #[cfg(target_os = "linux")]
+    let config = current.as_ref().unwrap_or(config);
     match command {
-        Commands::SyncTarget(args) => sync_target::run(config, &args),
+        Commands::Repo(args) => repo::run(config, config_path, args),
+        Commands::SyncTarget(args) => sync_target::run(config, config_path, &args),
         Commands::Submit {
             file,
             revise_spec,
@@ -2970,6 +2992,7 @@ mod cc1d_claim_id_tests {
             args.extend(["--file", file.to_str().unwrap()]);
             handle_command(
                 &config,
+                Path::new(""),
                 Cli::try_parse_from(args).unwrap().command,
                 &BTreeMap::new(),
             )
@@ -3017,7 +3040,12 @@ mod cc1d_claim_id_tests {
     fn status_result(root: &Path, claim: &str) -> Result<String, CliError> {
         let parsed = Cli::try_parse_from(["thala", "status", "--claim", claim])
             .expect("status CLI arguments parse");
-        handle_command(&empty_state_config(root), parsed.command, &BTreeMap::new())
+        handle_command(
+            &empty_state_config(root),
+            Path::new(""),
+            parsed.command,
+            &BTreeMap::new(),
+        )
     }
 
     #[test]

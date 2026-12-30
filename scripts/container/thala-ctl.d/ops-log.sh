@@ -50,6 +50,7 @@ thala_ctl_is_readonly() {
   local cmd="${1:-help}"
   shift || true
   case "$cmd" in
+    repo) [[ "${1:-}" == list || "${1:-}" == --help || "${1:-}" == -h ]] && return 0 ;;
     help|-h|--help|health|logs|doctor|disk-guard)
       return 0
       ;;
@@ -450,6 +451,8 @@ elif pos[0] == "exec":
             command = f"exec {sub}"
     else:
         command = "exec"
+elif pos[0] == "repo" and len(pos) > 1 and pos[1] in ("add", "remove"):
+    command = f"repo {pos[1]}"
 elif pos[0] == "exec-root":
     if len(pos) >= 3 and pos[1] == "m5":
         command = f"exec-root m5 {pos[2]}"

@@ -6,6 +6,7 @@
 !.cargo/config.toml
 !crates/
 !crates/**
+!scripts/container/thala-ctl.d/seed-repo.py
 !docker/
 !docker/Dockerfile
 !docker/Dockerfile.dockerignore

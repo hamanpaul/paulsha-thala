@@ -174,7 +174,10 @@ fn worker_env(now_unix_ms: u64) -> WorkerEnv {
             per_request_micros: None,
         }],
         priced_models: BTreeSet::new(),
-        scan_ctx: SecretScanContext::from_dirs::<&str, &str>(&[], &[]),
+        scan_ctx: std::sync::Arc::new(std::sync::Mutex::new(SecretScanContext::from_dirs::<
+            &str,
+            &str,
+        >(&[], &[]))),
         credential_ok: Arc::new(|| true),
         proxy_ok: Arc::new(|| true),
     }

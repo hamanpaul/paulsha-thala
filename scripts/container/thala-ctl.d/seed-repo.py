@@ -7,6 +7,11 @@ def disable_maintenance(dest):
     git("-C", dest, "config", "gc.auto", "0")
     git("-C", dest, "config", "maintenance.auto", "false")
 
+def source_heads(remote, bundle):
+    refs = git("bundle", "list-heads", remote) if bundle else git("ls-remote", "--", remote)
+    return {name: oid for oid, name in map(str.split, refs.splitlines())
+            if name == "HEAD" or name.startswith("refs/heads/")}
+
 def overlaps(a, b):
     return a == b or a in b.parents or b in a.parents
 
@@ -153,7 +158,8 @@ direct = len(sys.argv) > 4 and bool(sys.argv[4])
 config_path = pathlib.Path(sys.argv[4] if direct else "/etc/thala/daemon.json")
 if not direct and not config_path.is_file():
     config_path = pathlib.Path("/opt/thala/daemon.default.json")
-config = json.loads(config_path.read_text(encoding="utf-8"))
+online = sys.argv[1] in ("--prepare", "--source-heads")
+config = json.load(sys.stdin) if online else json.loads(config_path.read_text(encoding="utf-8"))
 repos = repo_dirs(config, direct)
 selected = sys.argv[5] if len(sys.argv) > 5 else ""
 if not selected and len(repos) == 1:
@@ -171,8 +177,15 @@ if not direct:
     uid, gid = config["core_uid"]
 remote = "/bundle" if not direct and sys.argv[2] == "1" else sys.argv[3]
 # bundle 的第一個 ref 不一定是 HEAD；不可猜測。
-refs = git("bundle", "list-heads", remote, "HEAD") if sys.argv[2] == "1" else git("ls-remote", remote, "HEAD")
-wanted = [line.split()[0] for line in refs.splitlines() if line.split()[1:] == ["HEAD"]]
+if online:
+    expected = source_heads(remote, sys.argv[2] == "1")
+    if sys.argv[1] == "--source-heads":
+        print(json.dumps(expected))
+        raise SystemExit(0)
+    wanted = [expected["HEAD"]] if "HEAD" in expected else []
+else:
+    refs = git("bundle", "list-heads", remote, "HEAD") if sys.argv[2] == "1" else git("ls-remote", remote, "HEAD")
+    wanted = [line.split()[0] for line in refs.splitlines() if line.split()[1:] == ["HEAD"]]
 if len(wanted) != 1:
     raise SystemExit(3)
 if dest.exists() and any(dest.iterdir()):
@@ -219,4 +232,4 @@ for directory, directories, files in os.walk(dest, followlinks=False):
             path.chmod(0o444)
         elif path.is_file() and (dest / ".git") in path.parents:
             path.chmod(0o644)
-print(f"repo={dest} CLONED")
+print(json.dumps(expected) if online else f"repo={dest} CLONED")

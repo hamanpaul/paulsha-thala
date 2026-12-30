@@ -5,7 +5,7 @@ use thala_domain::gate::Gate;
 use thala_domain::merge_queue::MergeQueueEvent;
 use thala_store::merge_queue;
 
-fn wait_for_claim(
+pub(super) fn wait_for_claim(
     daemon: &mut common::daemon::DaemonProcess,
     db: &Connection,
     id: &ClaimId,
@@ -30,7 +30,7 @@ fn wait_for_claim(
     }
 }
 
-fn awaiting_approval(view: &thala_domain::projection::DerivedViewRecord) -> bool {
+pub(super) fn awaiting_approval(view: &thala_domain::projection::DerivedViewRecord) -> bool {
     view.questions
         .iter()
         .any(|q| matches!(q, Question::FinalApproval(_)))
@@ -47,7 +47,11 @@ fn upstream(alpha: &TestRuntime) -> TestRuntime {
     source
 }
 
-fn advance_gate(alpha: &TestRuntime, config: &DaemonConfig, ship_required: bool) -> Gate {
+pub(super) fn advance_gate(
+    alpha: &TestRuntime,
+    config: &DaemonConfig,
+    ship_required: bool,
+) -> Gate {
     let source = upstream(alpha);
     let path = source.repo_dir.join(".thala/gates/integration.json");
     let mut gate: Gate = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();

@@ -207,6 +207,66 @@ fn assert_repair((path, prompt): &(&str, String), present: &[&str], absent: &[&s
     }
 }
 
+#[test]
+fn m7_review_prompt_only_carries_current_confirmed_dismissals() {
+    let (mut facts, candidate) = fixture("confirm-review");
+    seed_fixture_seq(&mut facts);
+    let dismissed = |reason| FindingDisposition::Dismissed {
+        reason: NonEmptyString::new(reason).unwrap(),
+    };
+    let evidence = push_evidence(
+        &mut facts,
+        false,
+        "review-to-confirm",
+        2,
+        EvidenceVerdict::Fail {
+            findings: vec![Finding {
+                id: REVIEW.into(),
+                disposition: dismissed("原審查"),
+            }],
+        },
+        20,
+    );
+    let prompt = |facts: &ClaimFacts, id: &CandidateId| {
+        let mut text = String::new();
+        super::append_confirmed_dismissals(&mut text, facts, id);
+        text
+    };
+    assert!(prompt(&facts, &candidate).is_empty());
+    for (seq, reason) in [(22, "主 agent 已確認\n`範圍`"), (21, "較舊處置")] {
+        facts.decisions.push(Decision {
+            id: DecisionId::from(format!("confirmed-{seq}")),
+            claim: Some(facts.claim.id.clone()),
+            kind: DecisionKind::FindingDispositionOverride {
+                evidence: evidence.clone(),
+                finding: REVIEW.into(),
+                disposition: dismissed(reason),
+            },
+            seq: Seq(seq),
+        });
+    }
+    let text = prompt(&facts, &candidate);
+    assert!(
+        text.contains(REVIEW) && text.contains("review-to-confirm"),
+        "{text}"
+    );
+    assert!(
+        text.contains(r"主 agent 已確認\n\u0060範圍\u0060"),
+        "{text}"
+    );
+    assert!(!text.contains("原審查") && !text.contains("較舊處置"));
+    assert!(prompt(&facts, &CandidateId::from("other")).is_empty());
+    push_evidence(
+        &mut facts,
+        false,
+        "review-pass",
+        3,
+        EvidenceVerdict::Pass,
+        23,
+    );
+    assert!(prompt(&facts, &candidate).is_empty());
+}
+
 /// (a) gate Fail → builder 無變更 → P1 的 gate 重跑仍 Fail：帶最新那次 gate 的 findings。
 #[test]
 fn m5_exit_p7_gate_refail_after_unchanged_builder_carries_latest_gate_findings() {
@@ -296,6 +356,48 @@ fn m5_exit_p7_failure_without_spec_criterion_survives_and_is_superseded_by_pass(
         assert!(
             !prompt.contains(UNMAPPED),
             "{path}: superseded unmapped Fail leaked:\n{prompt}"
+        );
+    }
+}
+
+#[test]
+fn m7_builder_blocker_contract_only_accompanies_repair_feedback() {
+    let (mut facts, _) = fixture("repair-blocker");
+    for (_, prompt) in builder_prompts(&facts) {
+        assert!(!prompt.contains("not_fixable_by_file_changes"));
+    }
+    seed_fixture_seq(&mut facts);
+    let mut review = fail(REVIEW);
+    if let EvidenceVerdict::Fail { findings } = &mut review {
+        findings.push(Finding {
+            id: "已由主 agent 排除".into(),
+            disposition: FindingDisposition::Repair,
+        });
+    }
+    let evidence = push_evidence(&mut facts, false, "review-blocker", 2, review, 100);
+    facts.decisions.push(Decision {
+        id: DecisionId::from("dismiss-one"),
+        claim: Some(facts.claim.id.clone()),
+        kind: DecisionKind::FindingDispositionOverride {
+            evidence,
+            finding: "已由主 agent 排除".into(),
+            disposition: FindingDisposition::Dismissed {
+                reason: NonEmptyString::new("超出範圍").unwrap(),
+            },
+        },
+        seq: Seq(200),
+    });
+    for prompt in builder_prompts(&facts) {
+        assert_repair(
+            &prompt,
+            &[
+                REVIEW,
+                "review-blocker",
+                "spec_conflict",
+                "not_fixable_by_file_changes",
+                "\"blocker\"",
+            ],
+            &["已由主 agent 排除"],
         );
     }
 }

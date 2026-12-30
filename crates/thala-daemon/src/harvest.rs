@@ -922,6 +922,27 @@ fn planner_invalid_path(value: &serde_json::Value) -> Option<String> {
     Some(safe)
 }
 
+/// builder 回報阻塞時不得同時交付檔案變更。仍由 Core 核對既有 evidence 及 finding，
+/// 只保留可交主 agent 決定的理由，無效回報走原本的輸出錯誤處理。
+fn validate_builder_blocker(
+    facts: &thala_domain::facts::ClaimFacts,
+    job: &Job,
+    outcome: &mut JobOutcome,
+    tree_unchanged: bool,
+) {
+    let Some(blocker) = outcome.builder_blocker().filter(|blocker| {
+        tree_unchanged
+            && thala_domain::next_step::builder_blocker_is_applicable(facts, job, blocker)
+    }) else {
+        *outcome = JobOutcome::Failed(FailureClass::OutputInvalid);
+        return;
+    };
+    if let JobOutcome::Completed { payload } = outcome {
+        let reason = crate::feedback::scrub(blocker.reason.as_str(), &BTreeMap::new());
+        payload["blocker"]["reason"] = serde_json::Value::String(reason);
+    }
+}
+
 /// Validate the builder's detached HEAD again at collection time, then persist its commit through
 /// a Core-owned branch ref and an accepted job-output candidate. A builder that left no new commit
 /// records `CandidateNotRetained` instead.
@@ -977,7 +998,12 @@ fn builder_candidate_at_harvest(
         record_unretained_builder_output(connection, job, launch, terminal)?;
         return Ok((None, None));
     };
+    let reports_blocker = matches!(&result.outcome, JobOutcome::Completed { payload }
+        if payload.get("blocker").is_some());
     if head == launch_commit {
+        if reports_blocker {
+            validate_builder_blocker(facts, job, &mut result.outcome, true);
+        }
         record_candidate_not_retained(connection, job, head)?;
         return Ok((None, None));
     }
@@ -1055,6 +1081,15 @@ fn builder_candidate_at_harvest(
     if !current_is_consistent {
         result.outcome = JobOutcome::Failed(FailureClass::BranchMutation);
         record_unretained_builder_output(connection, job, launch, terminal)?;
+        return Ok((None, None));
+    }
+
+    if reports_blocker {
+        // 只改 commit 訊息不會產生新的檔案內容或 candidate。
+        let unchanged = git.tree_id_of(head).map_err(git_io)?
+            == git.tree_id_of(launch_commit).map_err(git_io)?;
+        validate_builder_blocker(facts, job, &mut result.outcome, unchanged);
+        record_candidate_not_retained(connection, job, head)?;
         return Ok((None, None));
     }
 
@@ -9582,6 +9617,10 @@ pub(crate) use throttle::tests::{harvest_fixture, run_and_harvest_job, throttle_
 #[cfg(test)]
 #[path = "../tests/m5_r103_fix_lineage/harvest_lineage_tests.rs"]
 mod r103_lineage_tests;
+
+#[cfg(test)]
+#[path = "../tests/m7_builder_blocker/harvest.rs"]
+mod builder_blocker_tests;
 
 #[cfg(test)]
 #[path = "planner_skeleton_tests.rs"]

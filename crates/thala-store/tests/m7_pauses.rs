@@ -178,7 +178,7 @@ fn launch_committed_first_remains_reserved_until_confirmed_not_started() {
     assert!(write::begin_launch(&db, reference, JobIsolation::UidSeparated).unwrap());
     let scope = PauseKey::Claim(f.claim.id.clone());
     let receipt = pause(&db, &scope, "cli", "等待").unwrap();
-    assert_eq!(receipt.pending.jobs, [reference.clone()]);
+    assert_eq!(receipt.pending.jobs, std::slice::from_ref(reference));
     assert!(!write::begin_launch(&db, reference, JobIsolation::UidSeparated).unwrap());
     let running = facts::load_claim_facts(&db, &f.claim.id).unwrap();
     assert_eq!(running.resources.subscription_reservations.len(), 1);

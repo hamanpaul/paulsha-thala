@@ -90,7 +90,7 @@ impl Repo {
         assert!(view(first).is_head);
         let tail = view(second);
         assert_eq!(tail.position, Some(1));
-        assert_eq!(tail.ahead, [first.claim.clone()]);
+        assert_eq!(tail.ahead.as_slice(), std::slice::from_ref(&first.claim));
         assert_eq!(tail.current_tip, self.tip().commit);
         let skipped = MergeQueueEvent::HeadMerged {
             claim: second.claim.clone(),

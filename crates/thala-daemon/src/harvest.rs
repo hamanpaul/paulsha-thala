@@ -56,6 +56,26 @@ fn core_reads_worktree(
     Ok(crate::uid_lease::active_lease_identity(connection, job)?.is_none())
 }
 
+/// 讓離線整合測試在真實 wrapper 結束後只執行同一輪 Core 收取。
+#[cfg(feature = "test-support")]
+pub fn harvest_ready_jobs_for_test(
+    connection: &Connection,
+    config: &DaemonConfig,
+    runtime_instance_id: &str,
+    git: &thala_git::cli::GitCli,
+    process_tree: &dyn ProcessTreePort,
+    now: u64,
+) -> io::Result<()> {
+    harvest_ready_jobs(
+        connection,
+        config,
+        runtime_instance_id,
+        git,
+        process_tree,
+        now,
+    )
+}
+
 pub(crate) fn harvest_ready_jobs(
     connection: &Connection,
     config: &DaemonConfig,

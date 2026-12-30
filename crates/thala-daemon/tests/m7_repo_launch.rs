@@ -220,3 +220,59 @@ fn m7_repo_launch_bad_target_and_missing_checkout_only_block_one_job() {
     site.launch(1);
     assert!(matches!(site.state(0), JobState::Launched(_)));
 }
+
+#[test]
+fn m7_repo_launch_harvest_uses_own_git_and_retries_after_checkout_recovers() {
+    let mut site = Deployment::new();
+    site.launch(2);
+    let first = GitCli::open(&site.config.repos[0].repo_dir).unwrap();
+    let second = GitCli::open(&site.config.repos[1].repo_dir).unwrap();
+    let harvest = |site: &Deployment| {
+        thala_daemon::harvest::harvest_ready_jobs_for_test(
+            &site.db,
+            &site.config,
+            &site.instance,
+            &first,
+            &RealBinaryWrapperTree::new(&site.config),
+            now(),
+        )
+        .unwrap();
+    };
+    let verify = |index: usize, own: &GitCli, foreign: &GitCli, site: &Deployment| {
+        let job = &site.jobs[index];
+        let facts = facts::load_claim_facts(&site.db, &job.claim).unwrap();
+        assert_eq!(site.state(index), JobState::Terminal { collected: true });
+        assert_eq!(facts.candidates.len(), 1, "{:?}", facts.pending_results);
+        let accepted = facts.candidates[0].accepted.as_ref().unwrap();
+        assert_eq!(accepted.by_job.as_ref(), Some(&job.r#ref));
+        let branch = format!(
+            "refs/heads/thala/{}/{}/{}",
+            job.claim, job.stage, job.r#ref.attempt
+        );
+        let launch: LaunchRecord =
+            serde_json::from_slice(&fs::read(site.runtime_dir(index).join("launch.json")).unwrap())
+                .unwrap();
+        let head = own
+            .head_commit(Path::new(launch.worktree_path.as_deref().unwrap()))
+            .unwrap()
+            .unwrap();
+        assert!(foreign.for_each_ref(&branch).unwrap().is_empty());
+        assert_eq!(own.for_each_ref(&branch).unwrap(), vec![(branch, head)]);
+    };
+    site.config.repos[0].target_branch = Some("other".into());
+    harvest(&site);
+    assert!(matches!(site.state(0), JobState::Launched(_)));
+    verify(1, &second, &first, &site);
+    site.config.repos[0].target_branch = Some("main".into());
+    let original = site.config.repos[0].repo_dir.clone();
+    site.config.repos[0].repo_dir = Path::new(&original)
+        .join("missing")
+        .to_string_lossy()
+        .into_owned();
+    harvest(&site);
+    assert!(matches!(site.state(0), JobState::Launched(_)));
+    site.config.repos[0].repo_dir = original;
+    harvest(&site);
+    verify(0, &first, &second, &site);
+    verify(1, &second, &first, &site);
+}

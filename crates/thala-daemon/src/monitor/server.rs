@@ -948,9 +948,10 @@ fn read_query(
                     {
                         v.rendered = Default::default();
                     }
-                    let view_stale = view
-                        .as_ref()
-                        .is_none_or(|v| !v.closed && v.facts_seq.0 < seq);
+                    let view_stale = match &view {
+                        None => true,
+                        Some(v) => !v.closed && v.facts_seq.0 < seq,
+                    };
                     return MonitorReply::PausedNextStep {
                         claim: claim.clone(),
                         repo,

@@ -388,7 +388,7 @@ THALA_TESTPILOT_REPORTS="$results" "$tp" --root "$summary" run thala --case repo
 
 ### 核對同版實等與快速測試
 
-用 `measure-github-backoff` 重跑 403 快速版並取得分段時間。結果中的 `phase_ns` 保留 14 段耗時，`monitor_p95_ns` 依次列出基準及三次 403 後的 p95，單位都是奈秒。四組各以 100 條新連線取樣。若漏掉一段、先後順序改變或任一組超過基準兩倍，案例失敗。
+用 `measure-github-backoff` 重跑 403 快速版並取得分段時間。結果中的 `phase_ns` 保留 14 段耗時，`monitor_p95_ns` 依次列出基準及三次 403 後的 p95，單位都是奈秒。四組各以 100 條新連線取樣。各段 p95 不超過基準的 2 倍，或低於 40 毫秒才通過。漏掉一段或先後順序改變也會失敗。
 
 `report-test-clocks` 讀取同一個 commit、來源樹及外掛產生的測試結果。每組都須同時提供系統時間與快速版。Rust 另核對目標、每個通過的測試名稱及重複次數，Python RC 核對回歸數量。可只比較一組，也可合併 403、SQLite 爭鎖、替換安裝、關機與 RC 五組。任何來源失敗、缺少對照或內容不同都無法通過。
 

@@ -27,11 +27,11 @@ from thala_testpilot.workloads import forge_phases, forge_suite
 
 class ForgeTimingTests(unittest.TestCase):
     def test_complete_forge_timings_require_correct_case_and_order_within_each(self):
-        def section(name, count):
-            rows = [["setup", 4, None], ["baseline", 30, 10]]
+        def section(name, count, measured=14_000_000):
+            rows = [["setup", 4, None], ["baseline", 30_000_000, 4_000_000]]
             rows += [
                 ["response", 8, None],
-                ["monitor", 32, 19],
+                ["monitor", 50_000_000, measured],
                 ["claims", 13, None],
                 ["deadline", 5, None],
             ] * count
@@ -45,7 +45,7 @@ class ForgeTimingTests(unittest.TestCase):
             a + b,
             a + a + b + c,
             a + c + c,
-            a + b + c.replace("19", "21"),
+            a + b + section("malformed_pr_observation_isolated", 1, 40_000_000),
             a + b + c + "forge_timings_ns=[]",
         ):
             with self.assertRaises(CheckFailed):
@@ -57,22 +57,22 @@ class ForgeTimingTests(unittest.TestCase):
 
         one = [
             ["response", 12, None],
-            ["monitor", 31, 20],
+            ["monitor", 110_000_000, 100_000_000],
             ["claims", 11, None],
             ["deadline", 3, None],
         ]
-        rows = [["setup", 4, None], ["baseline", 30, 10]] + one * 3
+        rows = [["setup", 4, None], ["baseline", 60_000_000, 50_000_000]] + one * 3
         text = capture(rows)
         metrics = forge_phases(text)
         self.assertEqual(metrics["phase_ns"]["deadline"], [3] * 3)
-        self.assertEqual(metrics["monitor_p95_ns"], [10, 20, 20, 20])
+        self.assertEqual(metrics["monitor_p95_ns"], [50_000_000] + [100_000_000] * 3)
         for bad in (
             "",
             text * 2,
             "forge_timings_ns=[",
             capture([[]]),
             capture(rows[:-1]),
-            capture(rows[:1] + [["baseline", 30, 9]] + rows[2:]),
+            capture(rows[:1] + [["baseline", 60_000_000, 49_000_000]] + rows[2:]),
             capture(rows[:-1] + [["deadline", -1, None]]),
         ):
             with self.assertRaises(CheckFailed):

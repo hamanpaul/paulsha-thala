@@ -20,7 +20,7 @@ use crate::workflow::{ComparisonSchedule, KindParams, Workflow, WorkflowIdentity
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NextStepView {
     pub actions: Vec<String>,

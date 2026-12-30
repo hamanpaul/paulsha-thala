@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{self, Write};
+#[cfg(unix)]
 use std::path::Path;
 use std::process::Output;
 use std::time::Duration;

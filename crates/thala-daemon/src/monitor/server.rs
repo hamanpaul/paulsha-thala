@@ -1044,7 +1044,7 @@ fn status_after_watermark(
 
 fn claim_status(
     connection: &Connection,
-    view: thala_domain::projection::DerivedViewRecord,
+    mut view: thala_domain::projection::DerivedViewRecord,
     current_seq: u64,
 ) -> Result<ClaimStatusView, thala_store::connection::StoreError> {
     let mut running_jobs = Vec::new();
@@ -1080,6 +1080,11 @@ fn claim_status(
             ))
         }
     };
+    // 取消與退回可直接在 store 結案，這份 snapshot 的結案紀錄優先於舊投影。
+    if matches!(closure, Some(thala_domain::closure::Closure::Reject { .. })) {
+        view.closed = true;
+        view.rendered = Default::default();
+    }
     let closure_unix = closure.as_ref().and(closure_unix);
     Ok(ClaimStatusView {
         claim: view.claim,
@@ -1969,9 +1974,76 @@ mod tests {
     }
 
     #[test]
+    fn status_shows_cancelled_claim_without_the_old_next_step() {
+        let (_root, db, claim, view) = fixture();
+        let cancelled_at = 1_800_000_001;
+        thala_store::write::cancel_claim(&db, &claim, "取消測試", cancelled_at, 0).unwrap();
+
+        for requested in [None, Some(&claim)] {
+            let MonitorReply::Status(status) = super::status(&db, requested) else {
+                panic!("status 查詢失敗")
+            };
+            let [item] = status.claims.as_slice() else {
+                panic!("應只列出這筆 claim")
+            };
+            assert_eq!(item.claim, claim);
+            assert!(matches!(
+                item.closure,
+                Some(thala_domain::closure::Closure::Reject { .. })
+            ));
+            assert_eq!(item.closure_unix, Some(cancelled_at as u64));
+            assert!(item.closed);
+            assert!(!item.view_stale);
+            assert!(item.rendered.actions.is_empty());
+            assert!(item.rendered.action_attempts.is_empty());
+            assert!(item.rendered.selection_traces.is_empty());
+            assert!(item.rendered.blocked_reasons.is_none());
+            assert!(item.rendered.waiting_conditions.is_none());
+            assert!(item.rendered.projection_errors.is_none());
+        }
+        // status 只讀取結案紀錄，不回寫既有投影。
+        assert_eq!(super::load_view(&db, &claim).unwrap(), Some(view));
+    }
+
+    #[test]
+    fn status_preserves_done_closure_and_terminal_view() {
+        let (_root, db, claim, mut view) = fixture();
+        let done = thala_domain::closure::Closure::Done(thala_domain::closure::DoneRecord {
+            ship_candidate: ShipCandidateId::from("ship"),
+            merge_operation: thala_domain::ids::OperationId::from("merge"),
+            merge_commit: thala_domain::ids::CommitId::from("commit"),
+            closing_operations: Vec::new(),
+        });
+        db.execute(
+            "UPDATE claims SET closure_kind = 'done', closure_json = ?1,
+             closure_seq = 1, closure_unix = 1800000001 WHERE claim_id = ?2",
+            rusqlite::params![serde_json::to_string(&done).unwrap(), claim.as_ref()],
+        )
+        .unwrap();
+        view.closed = true;
+        view.rendered = NextStepView::default();
+        persist_derived_view(&db, &view).unwrap();
+        let MonitorReply::Status(status) = super::status(&db, Some(&claim)) else {
+            panic!("status 查詢失敗")
+        };
+        let item = &status.claims[0];
+        assert!(item.closed && !item.view_stale);
+        assert_eq!(item.closure.as_ref(), Some(&done));
+        assert_eq!(item.closure_unix, Some(1_800_000_001));
+        assert_eq!(item.rendered, view.rendered);
+        assert_eq!(item.facts_seq, view.facts_seq);
+        assert_eq!(item.derived_unix, view.derived_unix);
+    }
+
+    #[test]
     fn closed_view_remains_fresh_after_global_sequence_advances() {
         let (root, database, claim, mut view) = fixture();
-        thala_store::write::cancel_claim(&database, &claim, "測試序號前進", 1_800_000_001, 0)
+        // 只推進全域序號，避免同時改變這筆 claim 的結案狀態。
+        database
+            .execute(
+                "UPDATE sequence SET next = next + 1 WHERE name = 'facts'",
+                [],
+            )
             .unwrap();
         let request = MonitorQuery::Status { claim: Some(claim) };
         let query_status = || super::query(&database, &request, root.path(), root.path());
@@ -2148,8 +2220,8 @@ mod tests {
             ),
             MonitorReply::Status(status)
                 if status.claims.len() == 1
-                    && status.claims[0].view_stale
-                    && !status.claims[0].closed
+                    && !status.claims[0].view_stale
+                    && status.claims[0].closed
         ));
     }
 

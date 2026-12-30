@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 #[cfg(unix)]
 use std::fs;
+#[cfg(any(unix, test))]
 use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;

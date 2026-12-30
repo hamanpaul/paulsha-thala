@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- 主 agent 拒絕最終核准時，Core 記錄理由、以 reject 結案並釋放 merge queue，下一張 claim 可接續處理。
+
 ## [0.0.3] - 2026-12-30
 
 效能版。PATCH 版號對應一個功能批次完成；資料庫版本與通訊協定都沒有變更。量測方法與適用範圍見 `docs/performance.md`。

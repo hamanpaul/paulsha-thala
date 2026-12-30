@@ -12198,6 +12198,10 @@ mod m5_r102_f20_tests;
 #[path = "../tests/m5_v8_merge_queue/core_loop_tests.rs"]
 mod m5_v8_merge_queue_tests;
 
+#[cfg(test)]
+#[path = "../tests/m7_final_reject/core_loop_tests.rs"]
+mod m7_final_reject_tests;
+
 /// #111：任何 persona 的 stage 在 current job 結果尚未收集時都只等待，不建立新 attempt。
 #[cfg(test)]
 #[path = "../tests/m5_await_collect/core_loop_tests.rs"]

@@ -148,7 +148,7 @@ fn registered_repos<'de, D: serde::Deserializer<'de>>(
     Ok(repos)
 }
 
-fn valid_repo_id(id: &str) -> bool {
+pub(crate) fn valid_repo_id(id: &str) -> bool {
     id.split('/').count() <= 2
         && id.split('/').all(|part| {
             !matches!(part, "" | "." | ".." | ".git")

@@ -36,6 +36,9 @@ use thala_store::facts::{
     load_intervention_follow_ups, load_intervention_retractions, visit_interventions, witness_check,
 };
 
+#[cfg(target_os = "linux")]
+mod submit_template;
+
 const WORKFLOW_FIXTURES: [(&str, &str); 8] = [
     (
         include_str!("../../thala-domain/tests/fixtures/workflow/classify_children.json"),
@@ -140,6 +143,10 @@ enum Commands {
     Submit {
         #[arg(long, value_name = "PATH", help = "SubmitRecord JSON 檔案")]
         file: Option<PathBuf>,
+        #[arg(long, requires_all = ["file", "dry_run"], conflicts_with_all = ["smoke", "revise_spec", "revise_authorization"], help = "使用已登記 repo 的授權範本展開簡式送件")]
+        from_template: bool,
+        #[arg(long, requires = "file", conflicts_with_all = ["text", "smoke", "revise_spec", "revise_authorization"], help = "只輸出完整 SubmitRecord JSON，不寫入資料庫")]
+        dry_run: bool,
         #[arg(long, value_name = "CLAIM", help = "修訂指定 claim 的 spec")]
         revise_spec: Option<String>,
         #[arg(long, value_name = "CLAIM", help = "修訂指定 claim 的授權")]
@@ -389,7 +396,7 @@ pub(crate) fn run_with_output(
         let _ = writeln!(stderr, "缺少 --config 或 THALA_CONFIG");
         return 2;
     };
-    let config = match load_runtime_config(config_path) {
+    let config = match load_runtime_config(&config_path) {
         Ok(config) => config,
         Err(_) => {
             let _ = writeln!(stderr, "設定檔無法讀取或內容無效");
@@ -433,7 +440,7 @@ pub(crate) fn run_with_output(
         let _ = writeln!(stderr, "這個命令尚未支援多 repo");
         return 3;
     }
-    match handle_command(&config, cli.command, &environment) {
+    match handle_command(&config, &config_path, cli.command, &environment) {
         Ok(output) => {
             let _ = writeln!(stdout, "{output}");
             0
@@ -489,12 +496,15 @@ pub fn built_in_workflow_identities() -> Vec<String> {
 
 fn handle_command(
     config: &DaemonConfig,
+    config_path: &Path,
     command: Commands,
     environment: &BTreeMap<String, String>,
 ) -> Result<String, CliError> {
     match command {
         Commands::Submit {
             file,
+            from_template,
+            dry_run,
             revise_spec,
             revise_authorization,
             smoke,
@@ -505,6 +515,8 @@ fn handle_command(
         } => submit(
             config,
             file,
+            from_template.then_some(config_path),
+            dry_run,
             revise_spec,
             revise_authorization,
             smoke,
@@ -866,6 +878,8 @@ pub(crate) fn smoke_submit_record(
 fn submit(
     config: &DaemonConfig,
     file: Option<PathBuf>,
+    template: Option<&Path>,
+    dry_run: bool,
     revise_spec_claim: Option<String>,
     revise_authorization_claim: Option<String>,
     smoke: bool,
@@ -892,8 +906,15 @@ fn submit(
         (None, None) => {}
     }
     let input = read_json_file(&file)?;
-    let record: SubmitRecord =
-        serde_json::from_value(input).map_err(|_| CliError::Input("SubmitRecord 格式錯誤"))?;
+    let record: SubmitRecord = match template {
+        #[cfg(target_os = "linux")]
+        Some(path) => submit_template::expand(config, path, input)?,
+        #[cfg(not(target_os = "linux"))]
+        Some(_) => return Err(CliError::Rejected("授權範本只支援 Linux 同 UID 直接部署")),
+        None => {
+            serde_json::from_value(input).map_err(|_| CliError::Input("SubmitRecord 格式錯誤"))?
+        }
+    };
     if !config.accepts_target(&record.repo, &record.target_branch) {
         if !config.repos.is_empty() {
             return Err(CliError::Input("claim 的 repo 或目標分支未登記"));
@@ -906,6 +927,32 @@ fn submit(
     }
     validate_submit_record(&record)?;
     let workflow = built_in_workflow(&record.workflow)?;
+    if template.is_some() || dry_run {
+        if record.authorization.version == 0 {
+            return Err(CliError::Input("authorization.version 必須從 1 開始"));
+        }
+        for id in workflow
+            .bindings
+            .iter()
+            .flat_map(|binding| &binding.satisfies)
+        {
+            if !record
+                .spec
+                .acceptance_criteria
+                .iter()
+                .any(|ac| ac.id == *id)
+            {
+                return Err(CliError::ConfigRejected(format!(
+                    "workflow 需要驗收標準 {id}"
+                )));
+            }
+        }
+    }
+    if dry_run {
+        let mut value = serde_json::json!(record);
+        value["authorization"]["same_uid_opt_in"] = record.authorization.same_uid_opt_in.into();
+        return json_output(&value);
+    }
     let connection = open_checked_state(config)?;
     if smoke {
         thala_store::write::submit_smoke_claim(&connection, &record, &workflow)
@@ -2964,6 +3011,7 @@ mod cc1d_claim_id_tests {
             args.extend(["--file", file.to_str().unwrap()]);
             handle_command(
                 &config,
+                &root.path().join("daemon.json"),
                 Cli::try_parse_from(args).unwrap().command,
                 &BTreeMap::new(),
             )
@@ -3011,7 +3059,12 @@ mod cc1d_claim_id_tests {
     fn status_result(root: &Path, claim: &str) -> Result<String, CliError> {
         let parsed = Cli::try_parse_from(["thala", "status", "--claim", claim])
             .expect("status CLI arguments parse");
-        handle_command(&empty_state_config(root), parsed.command, &BTreeMap::new())
+        handle_command(
+            &empty_state_config(root),
+            &root.join("daemon.json"),
+            parsed.command,
+            &BTreeMap::new(),
+        )
     }
 
     #[test]

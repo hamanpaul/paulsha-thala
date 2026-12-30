@@ -1,0 +1,191 @@
+//! 送件前只讀指定 repo 的範本。展開結果沿用 SubmitRecord 的驗證和儲存格式。
+
+use super::{CliError, DaemonConfig};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::Path;
+use thala_domain::authorization::Authorization;
+use thala_domain::budget::Units;
+use thala_domain::digest::Digest;
+use thala_domain::projection::SubmitRecord;
+use thala_domain::spec::VerificationKind;
+use thala_domain::workflow::{TaskClass, WorkflowKind};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Template {
+    repo: String,
+    target_branch: Option<String>,
+    authorization: Authorization,
+    workflow: WorkflowKind,
+    budget_limit: Units,
+    spec: SpecDefaults,
+    verification_by_id: BTreeMap<String, VerificationKind>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SpecDefaults {
+    scope: String,
+    #[serde(default)]
+    non_goals: Vec<String>,
+    #[serde(default)]
+    constraints: Vec<String>,
+    task_class: TaskClass,
+    touched_areas: Vec<String>,
+    uncertainty: String,
+    candidate_context: String,
+}
+
+fn read_template(path: &Path, repo: &str) -> Result<Template, CliError> {
+    let reject = |detail: &str| {
+        CliError::ConfigRejected(format!(
+            "repo {repo} 的授權範本 {} 無法使用，{detail}",
+            path.display()
+        ))
+    };
+    let uid = crate::platform::unix::current_uid_gid().0;
+    let parent = path.parent().unwrap();
+    crate::config::check_directory_chain(parent, false)
+        .map_err(|_| reject("請確認範本目錄存在且未經連結"))?;
+    for dir in parent.ancestors().take(repo.split('/').count()) {
+        let info = fs::symlink_metadata(dir).map_err(|_| reject("讀不到範本目錄"))?;
+        if !info.is_dir() || info.uid() != uid || info.mode() & 0o7777 != 0o700 {
+            return Err(reject("目錄須由部署帳號擁有並設為 0700"));
+        }
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| reject("請確認範本檔存在、可讀且未經連結"))?;
+    let info = file.metadata().map_err(|_| reject("讀不到檔案屬性"))?;
+    if !info.is_file() || info.nlink() != 1 || info.uid() != uid || info.mode() & 0o7777 != 0o600 {
+        return Err(reject("須為部署帳號擁有且無連結的 0600 一般檔案"));
+    }
+    let template: Template = serde_json::from_reader(file).map_err(|e| reject(&e.to_string()))?;
+    if template.repo != repo {
+        return Err(reject("repo 與送件不符"));
+    }
+    let auth = &template.authorization;
+    if auth.version != 1
+        || auth.measurement_freeze.is_some()
+        || auth.expiry.is_some()
+        || auth.validate().is_err()
+    {
+        return Err(reject(
+            "authorization 須為有效的第 1 版授權，不能預設量測凍結或到期還原",
+        ));
+    }
+    Ok(template)
+}
+
+pub(super) fn expand(
+    config: &DaemonConfig,
+    config_path: &Path,
+    input: Value,
+) -> Result<SubmitRecord, CliError> {
+    if config.deployment != crate::config::DeploymentKind::Local
+        || !config.same_uid_execution_enabled
+    {
+        return Err(CliError::Rejected("授權範本只支援同 UID 直接部署"));
+    }
+    let id = input["repo"]
+        .as_str()
+        .ok_or(CliError::Input("請指定 repo"))?;
+    let entry = config.repos.iter().find(|r| r.repo_id == id);
+    if !crate::config::valid_repo_id(id)
+        || (entry.is_none() && (!config.repos.is_empty() || config.repo_id != id))
+    {
+        return Err(CliError::Input("授權範本須指定已登記的 repo"));
+    }
+    let path = config_path
+        .with_file_name("submit-templates")
+        .join(format!("{id}.json"));
+    let template = read_template(&path, id)?;
+    template.fill(input, entry.and_then(|r| r.target_branch.as_deref()))
+}
+
+impl Template {
+    // 只補不存在的欄位。null、false、0 和空集合都交由既有型別照原值解析。
+    fn fill(self, mut input: Value, branch: Option<&str>) -> Result<SubmitRecord, CliError> {
+        let generated = format!("claim-{}", Digest::of(&input));
+        let fields = input
+            .as_object_mut()
+            .ok_or(CliError::Input("送件須為 JSON 物件"))?;
+        let claim = fields
+            .entry("claim")
+            .or_insert(json!(generated))
+            .as_str()
+            .ok_or(CliError::Input("claim 格式錯誤"))?
+            .to_owned();
+        fields
+            .entry("target_branch")
+            .or_insert(json!(self.target_branch.as_deref().or(branch)));
+        fields.entry("workflow").or_insert(json!(self.workflow));
+        fields.entry("budget").or_insert(json!({
+            "id":format!("budget-{claim}"), "scope":"claim", "owner":{"claim":claim}, "limit":self.budget_limit
+        }));
+        // 授權只可整段替換，不能因為少寫一項而繼承額外權限。
+        let auth = fields
+            .entry("authorization")
+            .or_insert_with(|| json!(self.authorization));
+        let models = auth["allowed_agent_models"].clone();
+        let spec = fields
+            .get_mut("spec")
+            .and_then(Value::as_object_mut)
+            .ok_or(CliError::Input("請提供 spec.goal 和驗收標準"))?;
+        let criteria = spec
+            .get_mut("acceptance_criteria")
+            .and_then(Value::as_array_mut)
+            .ok_or(CliError::Input("請提供 spec.acceptance_criteria"))?;
+        let count = criteria.len();
+        for criterion in criteria {
+            let ac = criterion
+                .as_object_mut()
+                .ok_or(CliError::Input("驗收標準格式錯誤"))?;
+            if !ac.contains_key("verification") {
+                let id = ac
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or(CliError::Input("驗收標準缺少 id"))?;
+                let verification = self.verification_by_id.get(id).ok_or_else(|| {
+                    CliError::ConfigRejected(format!(
+                        "驗收標準 {id} 缺少 verification，範本也沒有對應項目"
+                    ))
+                })?;
+                ac.insert("verification".into(), json!(verification));
+            }
+            ac.entry("gherkin").or_insert(json!([]));
+        }
+        spec.entry("id").or_insert(json!(format!("spec-{claim}")));
+        spec.entry("version").or_insert(json!(1));
+        spec.entry("scope").or_insert(json!(self.spec.scope));
+        spec.entry("non_goals")
+            .or_insert(json!(self.spec.non_goals));
+        spec.entry("constraints")
+            .or_insert(json!(self.spec.constraints));
+        spec.entry("jev_fields").or_insert(json!({
+            "task_class":self.spec.task_class,
+            "sizing_inputs":{"criteria_count":count,"touched_areas":self.spec.touched_areas},
+            "uncertainty":self.spec.uncertainty, "candidate_context":self.spec.candidate_context,
+            "agent_model_context":models
+        }));
+        let record: SubmitRecord = serde_json::from_value(input)
+            .map_err(|e| CliError::ConfigRejected(format!("展開後的送件格式錯誤，{e}")))?;
+        if record.target_branch.trim().is_empty()
+            || record.spec.goal.trim().is_empty()
+            || record
+                .spec
+                .acceptance_criteria
+                .iter()
+                .any(|ac| ac.statement.trim().is_empty())
+        {
+            return Err(CliError::Input("目標分支、目標和驗收標準內容不可空白"));
+        }
+        Ok(record)
+    }
+}

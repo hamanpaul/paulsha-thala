@@ -103,6 +103,62 @@ fn m7_repo_health_observes_only_enabled_periodic_forge_refreshes() {
     run(&fixture, &config, &["health"], 0);
 }
 
+#[cfg(unix)]
+#[test]
+fn m7_repo_health_and_runtime_skip_only_inapplicable_forge_refreshes() {
+    use thala_domain::job::JobIsolation::{SameUidOptIn, UidSeparated};
+
+    let (fixture, mut config) = site();
+    config.managed_release = true;
+    config.docker_probe_secs = 60;
+    let single = config.for_repo("team/beta").unwrap();
+    let db = fixture.open_database();
+    let stale = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        - 600;
+    // 單 repo 用共用紀錄，清單模式則依各 repo 的 provider 判定。
+    thala_store::write::record_refresh_freshness(&db, RefreshKind::ForgeRefresh, stale, None)
+        .unwrap();
+    thala_store::write::record_forge_etag(
+        &db,
+        &ForgeEtagRecord {
+            key: ForgeObjectKey("provider:github".into()).for_repo("team/beta"),
+            etag: None,
+            last_response: ForgeResponseKind::Fresh,
+            fetched_unix: stale,
+        },
+        None,
+    )
+    .unwrap();
+    let _server = fixture.start_server();
+    let check = |isolation, exit, stale_probe| {
+        fs::write(
+            std::path::Path::new(&config.paths.state_dir).join("daemon-ready.json"),
+            serde_json::json!({"runtime_instance_id":"health", "isolation": isolation}).to_string(),
+        )
+        .unwrap();
+        for config in [single.as_ref(), &config] {
+            let health = run(&fixture, config, &["health"], exit);
+            if exit == 2 {
+                assert!(String::from_utf8_lossy(&health.stderr).contains("刷新逾期"));
+            }
+            let output = run(&fixture, config, &["status", "--runtime"], 0);
+            let runtime: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            let refresh = runtime["refresh"].as_array().unwrap();
+            let has = |kind: &str| refresh.iter().any(|entry| entry["kind"] == kind);
+            assert_eq!(has("forge_refresh"), isolation == UidSeparated, "{runtime}");
+            assert_eq!(has("docker_api_probe"), stale_probe, "{runtime}");
+        }
+    };
+    check(SameUidOptIn, 0, false);
+    check(UidSeparated, 2, false);
+    thala_store::write::record_refresh_freshness(&db, RefreshKind::DockerApiProbe, stale, None)
+        .unwrap();
+    check(SameUidOptIn, 2, true);
+}
+
 #[test]
 fn m7_repo_health_manual_requests_keep_separate_keys_and_one_api_window() {
     let (fixture, mut config) = site();

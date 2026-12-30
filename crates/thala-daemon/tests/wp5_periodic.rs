@@ -222,9 +222,29 @@ fn s11_12_discovery_hang_does_not_block_periodic_other_harness() {
     config.discovery_interval_secs = 1;
     config.discovery_concurrency = 3;
     config.tick_interval_ms = 10;
-    let scenario = common::cli::configure_fake_discovery(&runtime, &mut config,
-        &serde_json::json!({"codex_login_status":"Logged in using ChatGPT", "claude_login_status":"{\"loggedIn\":true}"})).unwrap();
+    let mut scenario = serde_json::json!({
+        "codex_login_status": "Logged in using ChatGPT",
+        "claude_login_status": "{\"loggedIn\":true}",
+    });
+    let scenario_path =
+        common::cli::configure_fake_discovery(&runtime, &mut config, &scenario).unwrap();
     let connection = common::launch::open_test_store(&runtime).unwrap();
+    // 下一輪可能立即覆寫 last_error。保留這個測試資料庫中實際提交的版本錯誤。
+    connection
+        .execute_batch(
+            "CREATE TABLE version_errors (error TEXT NOT NULL);
+             CREATE TRIGGER record_version_error AFTER UPDATE OF last_error ON refresh_freshness
+             WHEN NEW.kind = 'agent_discovery' AND instr(NEW.last_error, 'version') > 0
+             BEGIN INSERT INTO version_errors VALUES (NEW.last_error); END;",
+        )
+        .unwrap();
+    let version_error = || {
+        connection
+            .query_row("SELECT EXISTS(SELECT 1 FROM version_errors)", [], |row| {
+                row.get::<_, bool>(0)
+            })
+            .unwrap()
+    };
     let mut daemon = common::daemon::spawn_daemon(&runtime, &config).unwrap();
     wait_ready(&mut daemon, &config);
     assert!(common::poll_until(Duration::from_secs(5), || last_ok(
@@ -235,11 +255,42 @@ fn s11_12_discovery_hang_does_not_block_periodic_other_harness() {
         .into_iter()
         .find(|record| record.harness == HarnessKind::Codex)
         .unwrap();
+    let markers = runtime.root.path().join("hang-markers");
+    scenario["codex_version_sleep_ms"] = serde_json::json!(11000);
+    scenario["discovery_marker_dir"] = serde_json::json!(markers);
+    replace_scenario(&scenario_path, &scenario);
+    assert!(common::poll_until(Duration::from_secs(30), || {
+        fs::read_dir(&markers).is_ok_and(|entries| {
+            entries.filter_map(Result::ok).any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("codex-__version-")
+            })
+        })
+    }));
+
+    // 中途重新排入的 Codex 可能屬於下一輪。其他 harness 第一次回報仍可能
+    // 完成舊輪，等它們各自再次排入並回報，才確定舊輪已寫完 last_ok。
+    for version in ["after codex started", "after previous pass"] {
+        scenario["version"] = serde_json::json!(version);
+        replace_scenario(&scenario_path, &scenario);
+        assert!(
+            common::poll_until(Duration::from_secs(5), || {
+                let observed = records(&connection);
+                observed.len() == config.harness_tables.len()
+                    && observed.iter().all(|record| {
+                        record.harness == HarnessKind::Codex
+                            || record.version.as_deref() == Some(version)
+                    })
+            }),
+            "其他 harness 未全部回報 {version}，目前觀測為 {:#?}",
+            records(&connection)
+        );
+    }
     let ok = last_ok(&connection);
-    fs::write(scenario, serde_json::to_vec(&serde_json::json!({
-        "codex_version_sleep_ms": 11000, "codex_login_status":"Logged in using ChatGPT",
-        "claude_version":"claude changed while codex hung", "claude_login_status":"{\"loggedIn\":true}"
-    })).unwrap()).unwrap();
+    scenario["claude_version"] = serde_json::json!("claude changed while codex hung");
+    replace_scenario(&scenario_path, &scenario);
     assert!(common::poll_until(Duration::from_secs(5), || records(
         &connection
     )
@@ -249,23 +300,16 @@ fn s11_12_discovery_hang_does_not_block_periodic_other_harness() {
             == Some("claude changed while codex hung"))));
     let status = common::cli::run(&runtime, &config, &["status", "--json"]).unwrap();
     assert!(status.status.success());
+    assert!(
+        !version_error(),
+        "Claude 更新與 status 必須在 Codex 逾時前完成"
+    );
     assert_eq!(
         last_ok(&connection),
         ok,
         "one completed harness made a pending batch fresh"
     );
-    assert!(common::poll_until(Duration::from_secs(15), || {
-        thala_store::facts::load_refresh_freshness(&connection)
-            .unwrap()
-            .iter()
-            .any(|record| {
-                record.kind == RefreshKind::AgentDiscovery
-                    && record
-                        .last_error
-                        .as_deref()
-                        .is_some_and(|error| error.contains("version"))
-            })
-    }));
+    assert!(common::poll_until(Duration::from_secs(15), version_error));
     let codex = records(&connection)
         .into_iter()
         .find(|record| record.harness == HarnessKind::Codex)

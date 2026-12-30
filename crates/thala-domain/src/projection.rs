@@ -534,11 +534,17 @@ pub enum MonitorQuery {
     Status {
         claim: Option<ClaimId>,
     },
+    StatusWithPauses {
+        claim: Option<ClaimId>,
+    },
     Inspect {
         claim: ClaimId,
         target: InspectTarget,
     },
     NextStep {
+        claim: ClaimId,
+    },
+    NextStepWithPauses {
         claim: ClaimId,
     },
     DecisionQueue,
@@ -677,6 +683,8 @@ pub struct PerformanceSummaryView {
 #[serde(deny_unknown_fields)]
 pub struct ClaimStatusView {
     pub claim: ClaimId,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pauses: Vec<PauseRecord>,
     pub closed: bool,
     pub rendered: NextStepView,
     pub facts_seq: Seq,
@@ -1057,6 +1065,13 @@ pub enum MonitorReply {
     Status(StatusView),
     Inspect(InspectView),
     NextStep(DerivedViewRecord),
+    PausedNextStep {
+        claim: ClaimId,
+        repo: RepoId,
+        view: Option<DerivedViewRecord>,
+        view_stale: bool,
+        pauses: Vec<PauseRecord>,
+    },
     DecisionQueue(Vec<(ClaimId, Question)>),
     WorkflowProgress(WorkflowProgress),
     Events {

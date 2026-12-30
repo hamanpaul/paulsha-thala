@@ -80,19 +80,46 @@ pub fn active(db: &Connection, scope: Option<&PauseKey>) -> Result<Vec<PauseReco
         OR p.claim_id IN (SELECT claim_id FROM claims WHERE repo=?2))
         ORDER BY p.opened_seq",
     )?;
-    let rows = stmt.query_map(scope.map_or([None, None], ids), |r| {
-        Ok(PauseRecord {
-            scope: match r.get::<_, Option<String>>(0)? {
-                Some(id) => PauseKey::Claim(id.into()),
-                None => PauseKey::Repo(r.get::<_, String>(1)?.into()),
-            },
-            opened_seq: Seq(r.get(2)?),
-            opened_unix: r.get(3)?,
-            opened_by: r.get(4)?,
-            reason: r.get(5)?,
-        })
-    })?;
+    let rows = stmt.query_map(scope.map_or([None, None], ids), read)?;
     Ok(rows.collect::<Result<_, _>>()?)
+}
+
+fn read(r: &rusqlite::Row<'_>) -> rusqlite::Result<PauseRecord> {
+    Ok(PauseRecord {
+        scope: match r.get::<_, Option<String>>(0)? {
+            Some(id) => PauseKey::Claim(id.into()),
+            None => PauseKey::Repo(r.get::<_, String>(1)?.into()),
+        },
+        opened_seq: Seq(r.get(2)?),
+        opened_unix: r.get(3)?,
+        opened_by: r.get(4)?,
+        reason: r.get(5)?,
+    })
+}
+
+/// 同一個 snapshot 一次列出受影響的未結案 claim，包含尚未產生第一份投影的收件。
+pub fn open_claims(
+    db: &Connection,
+    claim: Option<&ClaimId>,
+) -> Result<BTreeMap<ClaimId, (RepoId, Vec<PauseRecord>)>, StoreError> {
+    let mut grouped = BTreeMap::new();
+    if schema(db)? < 8 {
+        return Ok(grouped);
+    }
+    let mut stmt = db.prepare_cached(
+        "SELECT p.claim_id,p.repo,p.opened_seq,p.opened_unix,p.opened_by,p.reason,c.claim_id,c.repo
+         FROM pauses p JOIN claims c ON p.claim_id=c.claim_id OR p.repo=c.repo
+         WHERE p.closed_seq IS NULL AND c.closure_kind IS NULL AND (?1 IS NULL OR c.claim_id=?1)
+         ORDER BY p.opened_seq",
+    )?;
+    let mut rows = stmt.query([claim.map(ClaimId::as_ref)])?;
+    while let Some(r) = rows.next()? {
+        let entry = grouped
+            .entry(r.get::<_, String>(6)?.into())
+            .or_insert((r.get::<_, String>(7)?.into(), Vec::new()));
+        entry.1.push(read(r)?);
+    }
+    Ok(grouped)
 }
 
 pub fn pending(db: &Connection, scope: &PauseKey) -> Result<PausePendingRecord, StoreError> {

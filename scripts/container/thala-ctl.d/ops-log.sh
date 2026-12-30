@@ -51,6 +51,7 @@ thala_ctl_is_readonly() {
   shift || true
   case "$cmd" in
     repo) [[ "${1:-}" == list || "${1:-}" == --help || "${1:-}" == -h ]] && return 0 ;;
+    pause|resume) [[ "${1:-}" == --help || "${1:-}" == -h ]] && return 0 ;;
     help|-h|--help|health|logs|doctor|disk-guard)
       return 0
       ;;

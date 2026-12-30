@@ -8,6 +8,8 @@ use std::process::{Command, Output};
 use thala_daemon::config::load_runtime_config;
 use thala_git::cli::GitCli;
 
+#[path = "pause_cli.rs"]
+mod pause_cli;
 #[path = "remove.rs"]
 mod remove;
 

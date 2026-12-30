@@ -8,12 +8,12 @@ use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OptionalExtension};
 use thala_domain::closure::Closure;
-use thala_domain::ids::ClaimId;
+use thala_domain::ids::{ClaimId, RepoId, Seq};
 use thala_domain::job::{JobIsolation, JobRef, JobState, RuntimeRecord};
 use thala_domain::projection::{
     ClaimStatusView, DerivedViewRecord, DoctorEntry, DoctorKind, InspectTarget, InspectView,
     MonitorCursor, MonitorError, MonitorProtocolVersion, MonitorQuery, MonitorReply,
-    MonitorRequest, RuntimeStatusView, StatusView, TickStatsView, WorkflowProgress,
+    MonitorRequest, PauseRecord, RuntimeStatusView, StatusView, TickStatsView, WorkflowProgress,
 };
 use thala_store::facts;
 
@@ -918,15 +918,51 @@ fn read_query(
     limit: &mut ReplyLimit,
 ) -> MonitorReply {
     match request {
-        MonitorQuery::Status { claim } => {
-            status_after_watermark(connection, claim.as_ref(), after_watermark, limit)
+        MonitorQuery::Status { claim } | MonitorQuery::StatusWithPauses { claim } => {
+            status_after_watermark(
+                connection,
+                claim.as_ref(),
+                after_watermark,
+                limit,
+                matches!(request, MonitorQuery::StatusWithPauses { .. }),
+            )
         }
         MonitorQuery::Inspect { claim, target } => inspect(connection, claim, target),
-        MonitorQuery::NextStep { claim } => match load_progress_view(connection, claim) {
-            Ok(Some(view)) => MonitorReply::NextStep(view),
-            Ok(None) => MonitorReply::Error(MonitorError::NotFound),
-            Err(error) => view_error(claim, error),
-        },
+        MonitorQuery::NextStep { claim } | MonitorQuery::NextStepWithPauses { claim } => {
+            let mut view = match load_progress_view(connection, claim) {
+                Ok(view) => view,
+                Err(error) => return view_error(claim, error),
+            };
+            if matches!(request, MonitorQuery::NextStepWithPauses { .. }) {
+                let Ok(mut paused) =
+                    thala_store::write::pauses::open_claims(connection, Some(claim))
+                else {
+                    return MonitorReply::Error(MonitorError::Malformed);
+                };
+                if let Some((repo, pauses)) = paused.remove(claim) {
+                    let Ok(seq) = watermark(connection) else {
+                        return MonitorReply::Error(MonitorError::Malformed);
+                    };
+                    if let Some(v) = &mut view {
+                        v.rendered = Default::default();
+                    }
+                    let view_stale = view
+                        .as_ref()
+                        .is_none_or(|v| !v.closed && v.facts_seq.0 < seq);
+                    return MonitorReply::PausedNextStep {
+                        claim: claim.clone(),
+                        repo,
+                        view,
+                        view_stale,
+                        pauses,
+                    };
+                }
+            }
+            view.map_or(
+                MonitorReply::Error(MonitorError::NotFound),
+                MonitorReply::NextStep,
+            )
+        }
         MonitorQuery::DecisionQueue => {
             let mut questions = Vec::new();
             let claims = match open_view_claims(connection) {
@@ -984,6 +1020,15 @@ fn status(connection: &Connection, requested_claim: Option<&ClaimId>) -> Monitor
         requested_claim,
         || {},
         &mut ReplyLimit::new(usize::MAX),
+        false,
+    )
+}
+
+fn watermark(connection: &Connection) -> rusqlite::Result<u64> {
+    connection.query_row(
+        "SELECT next - 1 FROM sequence WHERE name = 'facts'",
+        [],
+        |row| row.get(0),
     )
 }
 
@@ -992,17 +1037,21 @@ fn status_after_watermark(
     requested_claim: Option<&ClaimId>,
     after_watermark: impl FnOnce(),
     limit: &mut ReplyLimit,
+    with_pauses: bool,
 ) -> MonitorReply {
-    let current_seq = match connection.query_row(
-        "SELECT next - 1 FROM sequence WHERE name = 'facts'",
-        [],
-        |row| row.get::<_, i64>(0),
-    ) {
-        Ok(value) if value >= 0 => value as u64,
-        _ => return MonitorReply::Error(MonitorError::Malformed),
+    let Ok(current_seq) = watermark(connection) else {
+        return MonitorReply::Error(MonitorError::Malformed);
     };
     after_watermark();
-    let all;
+    let mut paused = if with_pauses {
+        match thala_store::write::pauses::open_claims(connection, requested_claim) {
+            Ok(rows) => rows,
+            Err(_) => return MonitorReply::Error(MonitorError::Malformed),
+        }
+    } else {
+        Default::default()
+    };
+    let mut all;
     let claims = match requested_claim {
         Some(claim) => std::slice::from_ref(claim),
         None => {
@@ -1010,20 +1059,27 @@ fn status_after_watermark(
                 Ok(claims) => claims,
                 Err(_) => return MonitorReply::Error(MonitorError::Malformed),
             };
+            if !paused.is_empty() {
+                all.extend(paused.keys().cloned());
+                all.sort_unstable();
+                all.dedup();
+            }
             &all
         }
     };
     // 每次只保留一份完整的 view。清單略過損壞的資料，指定 claim 則回報原錯誤。
     let mut claim_statuses = Vec::with_capacity(claims.len());
     for claim in claims {
+        let pause = paused.remove(claim);
         let view = match load_view(connection, claim) {
-            Ok(Some(view)) => view,
+            Ok(Some(view)) => Some(view),
+            Ok(None) if pause.is_some() => None,
             Ok(None) if requested_claim.is_none() => continue,
             Ok(None) => return MonitorReply::Error(MonitorError::NotFound),
             Err(error) if requested_claim.is_none() && is_corrupt_view(&error) => continue,
             Err(error) => return view_error(claim, error),
         };
-        match claim_status(connection, view, current_seq) {
+        match claim_status(connection, claim, view, current_seq, pause) {
             Ok(status) => claim_statuses.push(status),
             Err(_) => return MonitorReply::Error(MonitorError::Malformed),
         }
@@ -1077,31 +1133,36 @@ fn claim_closure(
 
 fn claim_status(
     connection: &Connection,
-    mut view: DerivedViewRecord,
+    claim: &ClaimId,
+    view: Option<DerivedViewRecord>,
     current_seq: u64,
+    pause: Option<(RepoId, Vec<PauseRecord>)>,
 ) -> Result<ClaimStatusView, thala_store::connection::StoreError> {
     let mut running_jobs = Vec::new();
     let mut pending_launch = Vec::new();
-    facts::visit_jobs(connection, &view.claim, &mut |job| match job.state {
+    facts::visit_jobs(connection, claim, &mut |job| match job.state {
         JobState::Launched(_) => running_jobs.push(job.r#ref),
         JobState::Ready if job.current => pending_launch.push(job.r#ref),
         _ => {}
     })?;
-    let launch_refusals = facts::load_launch_refusals(connection, &view.claim)?;
-    let lane = facts::load_claim_lane(connection, &view.claim)?;
-    let (closure, closure_unix) = claim_closure(connection, &view.claim)?;
+    let launch_refusals = facts::load_launch_refusals(connection, claim)?;
+    let lane = facts::load_claim_lane(connection, claim)?;
+    let (closure, closure_unix) = claim_closure(connection, claim)?;
     // 取消與退回可直接在 store 結案，這份 snapshot 的結案紀錄優先於舊投影。
-    if matches!(closure, Some(Closure::Reject { .. })) {
-        view.closed = true;
-        view.rendered = Default::default();
-    }
+    let rejected = matches!(closure, Some(Closure::Reject { .. }));
+    let meta = view.as_ref();
+    let closed = rejected || meta.is_some_and(|v| v.closed);
+    let facts_seq = meta.map_or(Seq(0), |v| v.facts_seq);
+    let (repo, pauses) = pause.map_or_else(
+        || (meta.and_then(|v| v.repo.clone()), vec![]),
+        |(repo, p)| (Some(repo), p),
+    );
     Ok(ClaimStatusView {
-        claim: view.claim,
-        closed: view.closed,
-        rendered: view.rendered,
-        facts_seq: view.facts_seq,
-        view_stale: !view.closed && view.facts_seq.0 < current_seq,
-        derived_unix: view.derived_unix,
+        claim: claim.clone(),
+        closed,
+        facts_seq,
+        view_stale: !closed && facts_seq.0 < current_seq,
+        derived_unix: meta.map_or(0, |v| v.derived_unix),
         running_jobs,
         pending_launch,
         launch_refusals,
@@ -1110,13 +1171,18 @@ fn claim_status(
         fallback: None,
         cost: None,
         lane,
-        repo: view.repo,
-        workflow_identity: view.workflow_identity,
-        workflow_kind: view.workflow_kind,
-        target_branch: view.target_branch,
-        issue: view.issue,
-        parent: view.parent,
-        root: view.root,
+        repo,
+        workflow_identity: meta.and_then(|v| v.workflow_identity.clone()),
+        workflow_kind: meta.and_then(|v| v.workflow_kind),
+        target_branch: meta.and_then(|v| v.target_branch.clone()),
+        issue: meta.and_then(|v| v.issue.clone()),
+        parent: meta.and_then(|v| v.parent.clone()),
+        root: meta.and_then(|v| v.root.clone()),
+        rendered: view
+            .filter(|_| !rejected && pauses.is_empty())
+            .map(|v| v.rendered)
+            .unwrap_or_default(),
+        pauses,
         closure,
         closure_unix,
     })
@@ -1282,7 +1348,10 @@ fn augment_runtime_files(
     runtime_root: &Path,
 ) -> MonitorReply {
     match (&mut reply, request) {
-        (MonitorReply::Status(status), MonitorQuery::Status { .. }) => {
+        (
+            MonitorReply::Status(status),
+            MonitorQuery::Status { .. } | MonitorQuery::StatusWithPauses { .. },
+        ) => {
             augment_runtime_status(&mut status.runtime, state_dir);
         }
         (MonitorReply::RuntimeStatus(status), MonitorQuery::RuntimeStatus) => {
@@ -2209,6 +2278,57 @@ mod tests {
             .entries
             .iter()
             .any(|entry| entry.kind == DoctorKind::UidSeparationUnavailable));
+    }
+
+    #[test]
+    fn pause_queries_share_the_watermark_and_leave_legacy_replies_unchanged() {
+        use thala_domain::projection::PauseKey;
+        use thala_store::write::pauses;
+        let (root, db, claim, view) = fixture();
+        let reader = open_read_only(&root.path().join("state.sqlite")).unwrap();
+        let request = MonitorQuery::StatusWithPauses {
+            claim: Some(claim.clone()),
+        };
+        let before =
+            query_with_after_watermark(&reader, &request, root.path(), root.path(), || {
+                pauses::pause(&db, &PauseKey::Claim(claim.clone()), "cli", "先等一下").unwrap();
+            });
+        let MonitorReply::Status(before) = before else {
+            panic!()
+        };
+        assert!(!before.claims[0].view_stale && before.claims[0].pauses.is_empty());
+        let read = |request| query(&reader, &request, root.path(), root.path());
+        let MonitorReply::Status(after) = read(request) else {
+            panic!()
+        };
+        assert!(after.claims[0].view_stale);
+        assert_eq!(after.claims[0].pauses[0].reason, "先等一下");
+        assert!(after.claims[0].rendered.actions.is_empty());
+        let legacy = read(MonitorQuery::Status {
+            claim: Some(claim.clone()),
+        });
+        assert!(!serde_json::to_string(&legacy)
+            .unwrap()
+            .contains("\"pauses\""));
+        assert_eq!(
+            read(MonitorQuery::NextStep {
+                claim: claim.clone()
+            }),
+            MonitorReply::NextStep(view.clone())
+        );
+        let MonitorReply::PausedNextStep {
+            view: Some(new),
+            pauses,
+            view_stale,
+            ..
+        } = read(MonitorQuery::NextStepWithPauses { claim })
+        else {
+            panic!()
+        };
+        assert!(view_stale && new.rendered.actions.is_empty());
+        assert_eq!(new.progress, view.progress);
+        assert_eq!(new.questions, view.questions);
+        assert_eq!(pauses, after.claims[0].pauses);
     }
 
     #[test]

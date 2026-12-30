@@ -23,12 +23,12 @@ thala_ctl_load_env
 
 thala_ctl_main_help() {
   if thala_ctl_is_direct; then
-    printf '%s\n' 'OK thala-ctl <子命令>' '子命令：build preflight up down restart reload init-reset exec health logs sync-creds sync-skills seed-repo sync-target repo volume-key disk-guard doctor restore-backup upgrade-runtime rollback-runtime'
+    printf '%s\n' 'OK thala-ctl <子命令>' '子命令：build preflight up down restart reload init-reset exec health logs sync-creds sync-skills seed-repo sync-target repo volume-key disk-guard doctor restore-backup upgrade-runtime rollback-runtime pause resume'
     return
   fi
   cat <<'EOF'
 OK thala-ctl <子命令>
-子命令：build preflight up down restart reload init-reset exec exec-root health logs sync-creds sync-skills seed-repo volume-key disk-guard doctor replace restore-backup advance-target upgrade-image rollback-image
+子命令：build preflight up down restart reload init-reset exec exec-root health logs sync-creds sync-skills seed-repo volume-key disk-guard doctor replace restore-backup advance-target upgrade-image rollback-image pause resume
 EOF
 }
 
@@ -59,7 +59,7 @@ main() {
   thala_ctl_ops_hook "$cmd" "$@"
   if thala_ctl_is_direct; then
     case "$cmd" in
-      help|-h|--help|build|exec|disk-guard) ;;
+      help|-h|--help|build|exec|disk-guard|pause|resume) ;;
       *)
         local direct_fn="thala_ctl_direct_${cmd//-/_}"
         if declare -F "$direct_fn" >/dev/null 2>&1; then "$direct_fn" "$@"; else thala_ctl_usage "$cmd 直接部署尚未提供"; fi
@@ -76,6 +76,13 @@ main() {
     reload) thala_ctl_reload "$@" ;;
     init-reset) thala_ctl_init_reset "$@" ;;
     exec) thala_ctl_exec "$@" ;;
+    pause|resume)
+      local arg
+      for arg in "$@"; do
+        case "$arg" in --config|--config=*) thala_ctl_usage "$cmd 只使用本次部署的設定，不接受 --config" ;; esac
+      done
+      (umask 0022; thala_ctl_exec_mapped "$cmd" "$@")
+      ;;
     exec-root) thala_ctl_exec_root "$@" ;;
     health) thala_ctl_health "$@" ;;
     logs) thala_ctl_logs "$@" ;;

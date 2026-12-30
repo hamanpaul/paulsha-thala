@@ -44,3 +44,44 @@ fn repo_uses_only_the_selected_instance_and_never_audits_the_source() {
     assert!(!log.contains(source));
     assert!(!f.tmp.path().join("docker").exists());
 }
+
+#[test]
+fn pause_and_resume_use_the_selected_instance_and_keep_reasons_out_of_the_ops_log() {
+    let f = Fixture::new();
+    assert!(f
+        .run(&[
+            "pause",
+            "--repo",
+            "team/beta",
+            "--reason",
+            "private-text",
+            "--wait",
+            "--timeout",
+            "1"
+        ])
+        .status
+        .success());
+    assert!(f
+        .run(&["resume", "--claim", "claim-a", "--expect-seq", "7"])
+        .status
+        .success());
+    assert_eq!(
+        f.run(&[
+            "pause",
+            "--config=foreign",
+            "--repo",
+            "team/beta",
+            "--reason",
+            "refused"
+        ])
+        .status
+        .code(),
+        Some(2)
+    );
+    let calls = f.calls();
+    assert!(calls.contains("pause --repo team/beta --reason private-text --wait --timeout 1"));
+    assert!(calls.contains("resume --claim claim-a --expect-seq 7"));
+    assert!(!calls.contains("foreign"));
+    let log = fs::read_to_string(f.tmp.path().join("audit/ops.jsonl")).unwrap();
+    assert!(log.contains("pause") && log.contains("resume") && !log.contains("private-text"));
+}

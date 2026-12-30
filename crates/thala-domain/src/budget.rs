@@ -756,6 +756,10 @@ pub fn api_budget_id(profile: &str, version: u32) -> BudgetId {
     BudgetId(format!("api:pi:{profile}:v{version}"))
 }
 
+pub fn api_reservation_id(job: &JobRef) -> ReservationId {
+    ReservationId::from(format!("api:{}:{}", job.job, job.attempt))
+}
+
 /// Profile remaining after all versions' reservations, settlements, and overruns.
 pub fn api_profile_remaining(
     active_limit: Units,

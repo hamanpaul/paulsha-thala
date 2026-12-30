@@ -83,6 +83,9 @@ pub struct ClaimFacts {
     pub exited_process_trees: BTreeSet<crate::job::JobRef>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub launch_pending_jobs: BTreeSet<crate::job::JobRef>,
+    /// 依目前 pi 設定核對後，自己的 API 預留仍足以啟動的 job。不可用於其他派工。
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub api_reserved_jobs: BTreeSet<crate::job::JobRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adopted_skill_list: Option<crate::skill::SkillListSnapshot>,
     /// M5 additive（§4.3a）：store 由 child_claim_spawns 讀出。
@@ -365,6 +368,7 @@ pub(crate) mod tests {
 
             exited_process_trees: BTreeSet::new(),
             launch_pending_jobs: BTreeSet::new(),
+            api_reserved_jobs: BTreeSet::new(),
             adopted_skill_list: None,
             child_spawns: Vec::new(),
             spawn_record: None,

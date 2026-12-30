@@ -55,4 +55,29 @@ fn m7_pi_keeps_its_last_api_reservation_across_ticks_without_a_policy() {
             [NextAction::ReadyJob(kept)] if kept.attempt == 1 && kept.agent_model == pi.agent_model
         ));
     }
+
+    // 預留只屬於原 stage、模型和 attempt，不授權另一個 job，也不取代 API 授權。
+    let cannot_dispatch = |facts: &ClaimFacts| {
+        assert!(!actions(facts)
+            .iter()
+            .any(|a| matches!(a, NextAction::ReadyJob(_))));
+    };
+    let mut other = load(14);
+    other.jobs[0].stage = "other".into();
+    cannot_dispatch(&other);
+    let mut other = load(14);
+    other.authorization.allowed_agent_models[0].model = "other".into();
+    cannot_dispatch(&other);
+    let mut other = load(14);
+    other.jobs[0].r#ref.attempt += 1;
+    cannot_dispatch(&other);
+    let mut forbidden = load(14);
+    forbidden.authorization.api_fallback = ApiFallback::Forbidden;
+    cannot_dispatch(&forbidden);
+
+    let mut changed = config;
+    changed.api_profiles[0].reserve_units_per_job = Units(51);
+    let facts =
+        load_claim_facts_for_tick(&db, &persisted.claim.id, "pi-runtime", 15, &changed).unwrap();
+    assert!(facts.api_reserved_jobs.is_empty());
 }

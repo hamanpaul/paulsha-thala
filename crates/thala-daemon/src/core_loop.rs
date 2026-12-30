@@ -11957,12 +11957,50 @@ mod fallback {
         ensure_configured_api_budgets(connection, config)?;
         let remaining = thala_store::facts::load_api_budget_remaining_by_profile(connection)
             .map_err(store_error)?;
-        let dispatchable = if pi_available(connection, config, None)? {
-            api_budget_remaining_for_profiles(&remaining, &config.api_profiles)
-        } else {
-            0
-        };
-        facts.resources.api_budget_remaining = thala_domain::budget::Units(dispatchable);
+        facts.api_reserved_jobs.clear();
+        facts.resources.api_budget_remaining = Units(0);
+        if !pi_available(connection, config, None)? {
+            return Ok(());
+        }
+        let dispatchable = api_budget_remaining_for_profiles(&remaining, &config.api_profiles);
+        facts.resources.api_budget_remaining = Units(dispatchable);
+        if dispatchable > 0 {
+            return Ok(());
+        }
+        // 沒有新 job 的額度時，只讓原 job 在同一個 profile 內扣回自己的未結算預留。
+        for job in facts.jobs.iter().filter(|job| {
+            job.current && job.state == JobState::Ready && job.agent_model.harness == "pi"
+        }) {
+            let Some(profile) = thala_domain::agent::api_profile_for_model(
+                &config.api_profiles,
+                &job.agent_model.model,
+            ) else {
+                continue;
+            };
+            let reservation = thala_domain::budget::api_reservation_id(&job.r#ref);
+            let Some(entry) = facts
+                .ledger
+                .iter()
+                .filter(|entry| entry.reservation == reservation)
+                .max_by_key(|entry| entry.seq)
+            else {
+                continue;
+            };
+            let provider = thala_domain::budget::api_budget_provider(&profile.profile);
+            if entry.kind != LedgerKind::Reserve || !facts.budgets.iter().any(|budget| {
+                budget.id == entry.budget
+                    && matches!(&budget.owner, BudgetOwner::Api { provider: p } if p == &provider)
+            }) || !pi_dispatch_available(connection, config, &job.agent_model)?
+            {
+                continue;
+            }
+            let Some(raw) = remaining.get(&profile.profile) else {
+                continue;
+            };
+            if raw.0.saturating_add(entry.amount.0) >= profile.reserve_units_per_job.0 {
+                facts.api_reserved_jobs.insert(job.r#ref.clone());
+            }
+        }
         Ok(())
     }
 

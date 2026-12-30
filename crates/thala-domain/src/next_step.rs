@@ -6422,7 +6422,7 @@ pub(crate) fn schedule_resources(
                 }
                 if !gate_stage && agent_model.harness == "pi" {
                     if facts.authorization.api_fallback != ApiFallback::AllowedAfterSubscriptions
-                        || facts.resources.api_budget_remaining.0 == 0
+                        || !pi_budget_available(facts, &stage, &agent_model)
                         || policy.is_some_and(|p| {
                             crate::scheduling::policy_eligibility(
                                 p,
@@ -6572,7 +6572,6 @@ pub(crate) fn schedule_resources(
                             waits.push(WaitingCondition::AgentCapacity);
                         } else if facts.authorization.api_fallback
                             == ApiFallback::AllowedAfterSubscriptions
-                            && facts.resources.api_budget_remaining.0 > 0
                         {
                             if let Some(api) =
                                 facts
@@ -6581,6 +6580,7 @@ pub(crate) fn schedule_resources(
                                     .iter()
                                     .find(|model| {
                                         model.harness == "pi"
+                                            && pi_budget_available(facts, &stage, model)
                                             && policy.map_or(true, |p| {
                                                 crate::scheduling::policy_eligibility(
                                                     p, persona, model,
@@ -7902,14 +7902,8 @@ fn m5_builder_currently_available(facts: &ClaimFacts, stage: &StageId, model: &A
 
 // 與 reconcile_pending_ready 的排序一致：同 stage 多筆時選 attempt 最小者，
 // attempt 相同時以 JobRef 決定順序。
-pub(crate) fn stage_quota_demand<'a>(
-    facts: &'a ClaimFacts,
-    stage: &StageId,
-    persona: Persona,
-) -> crate::resource::QuotaDemandFacts<'a> {
-    let mut demand =
-        crate::resource::QuotaDemandFacts::new(facts.resources.reservation_quota_pct_for(persona));
-    demand.release = facts
+fn stage_ready_job<'a>(facts: &'a ClaimFacts, stage: &StageId) -> Option<&'a Job> {
+    facts
         .jobs
         .iter()
         .filter(|job| {
@@ -7924,7 +7918,24 @@ pub(crate) fn stage_quota_demand<'a>(
                 .cmp(&b.r#ref.attempt)
                 .then_with(|| a.r#ref.cmp(&b.r#ref))
         })
-        .map(|job| &job.r#ref);
+}
+
+fn pi_budget_available(facts: &ClaimFacts, stage: &StageId, model: &AgentModel) -> bool {
+    facts.resources.api_budget_remaining.0 > 0
+        || (facts.scheduling.is_none()
+            && stage_ready_job(facts, stage).is_some_and(|job| {
+                &job.agent_model == model && facts.api_reserved_jobs.contains(&job.r#ref)
+            }))
+}
+
+pub(crate) fn stage_quota_demand<'a>(
+    facts: &'a ClaimFacts,
+    stage: &StageId,
+    persona: Persona,
+) -> crate::resource::QuotaDemandFacts<'a> {
+    let mut demand =
+        crate::resource::QuotaDemandFacts::new(facts.resources.reservation_quota_pct_for(persona));
+    demand.release = stage_ready_job(facts, stage).map(|job| &job.r#ref);
     demand
 }
 
@@ -8697,7 +8708,7 @@ fn model_ineligible(facts: &ClaimFacts, stage: &Stage, model: &AgentModel) -> Op
     }
     if model.harness == "pi"
         && !(facts.authorization.api_fallback == ApiFallback::AllowedAfterSubscriptions
-            && facts.resources.api_budget_remaining.0 > 0)
+            && pi_budget_available(facts, &stage.id, model))
     {
         return Some("pi 沒有 API 授權或預算");
     }
@@ -9279,9 +9290,7 @@ fn api_lane_pi(
     reassign_from: Option<&AgentModel>,
     semantic_model: Option<&AgentModel>,
 ) -> Option<AgentModel> {
-    if facts.authorization.api_fallback != ApiFallback::AllowedAfterSubscriptions
-        || facts.resources.api_budget_remaining.0 == 0
-    {
+    if facts.authorization.api_fallback != ApiFallback::AllowedAfterSubscriptions {
         return None;
     }
     facts
@@ -9290,6 +9299,7 @@ fn api_lane_pi(
         .iter()
         .find(|model| {
             model.harness == "pi"
+                && pi_budget_available(facts, &stage.id, model)
                 && reassign_from != Some(*model)
                 && semantic_model.map_or(true, |previous| *model == previous)
                 && model_independent(facts, reconciled, stage, model)

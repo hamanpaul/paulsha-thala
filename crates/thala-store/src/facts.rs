@@ -3009,6 +3009,7 @@ fn load_claim_base(
         cleanup_candidate_references,
         exited_process_trees: BTreeSet::new(),
         launch_pending_jobs: BTreeSet::new(),
+        api_reserved_jobs: BTreeSet::new(),
         adopted_skill_list: None,
         child_spawns,
         spawn_record,

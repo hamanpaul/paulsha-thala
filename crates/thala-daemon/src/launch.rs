@@ -1435,6 +1435,13 @@ fn launch_one_inner(
         )
         .map_err(store_io)?;
         append_ship_conflict_prompt(&mut prompt, initial_facts, job)?;
+        if job.persona == thala_domain::persona::Persona::Reviewer
+            && stage.outputs.contains(&StageOutput::Review)
+        {
+            if let Some(candidate) = &job.input.candidate_input {
+                prompt_contract::append_confirmed_dismissals(&mut prompt, initial_facts, candidate);
+            }
+        }
         if let Some(section) = selection_prompt_section(initial_facts, job, |candidate| {
             let git = thala_git::cli::GitCli::open(Path::new(&config.repo_dir)).ok()?;
             thala_domain::ports::GitHistoryPort::commit_of_candidate(&git, &candidate.identity)

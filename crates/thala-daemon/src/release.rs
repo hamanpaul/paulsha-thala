@@ -91,6 +91,10 @@ fn sync_dir(path: &Path) -> io::Result<()> {
     let _ = path;
     Ok(())
 }
+fn sync_database(path: &Path) -> io::Result<()> {
+    // Windows 的 sync_all 需要寫入權限。只開啟既有檔案，不建立或截斷資料庫。
+    OpenOptions::new().write(true).open(path)?.sync_all()
+}
 fn suffix(path: &Path, value: &str) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push(value);
@@ -245,7 +249,7 @@ pub fn backup_database(database: &Path, backup: &Path) -> io::Result<Digest> {
             .execute("VACUUM INTO ?1", [temporary.to_string_lossy().as_ref()])
             .map_err(store)?;
         mode(&temporary, 0o600)?;
-        File::open(&temporary)?.sync_all()?;
+        sync_database(&temporary)?;
         let digest = sha256(&temporary)?;
         fs::hard_link(&temporary, backup)?;
         sync_dir(parent)?;
@@ -524,7 +528,7 @@ pub fn restore_database(
         if suffix(&temporary, "-wal").exists() || suffix(&temporary, "-shm").exists() {
             return Err(invalid("restore-tmp still has sidecars"));
         }
-        File::open(&temporary)?.sync_all()?;
+        sync_database(&temporary)?;
         pause("restore_pre_rename")?;
         let live_connection = if existing {
             let connection = exclusive_database(database, &lock, start, timeout)?;
@@ -546,7 +550,7 @@ pub fn restore_database(
             if !journal.eq_ignore_ascii_case("delete") || suffix(database, "-wal").exists() {
                 return Err(invalid("cannot finalize current WAL"));
             }
-            File::open(database)?.sync_all()?;
+            sync_database(database)?;
             remove_if_exists(&suffix(database, "-shm"))?;
             Some(connection)
         } else {

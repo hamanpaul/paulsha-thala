@@ -14,6 +14,7 @@ fn m7_git_spawn_failure_preserves_approved_plan_and_pending_gate() {
         initial.plan.as_ref().unwrap(),
         &thala_domain::ids::DecisionId::from("m7-accepted-plan"),
         None,
+        initial.authorization_latest_version,
         &|source| source == &initial.merge_queue.current_tip,
     )
     .unwrap();
@@ -158,6 +159,7 @@ fn m7_merge_preview_spawn_failure_after_successful_queries_aborts_claim_without_
         initial.plan.as_ref().unwrap(),
         &thala_domain::ids::DecisionId::from("m7-accepted-plan"),
         None,
+        initial.authorization_latest_version,
         &|source| source == &initial.merge_queue.current_tip,
     )
     .unwrap();

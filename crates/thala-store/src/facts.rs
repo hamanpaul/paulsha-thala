@@ -2883,6 +2883,26 @@ fn load_claim_base(
         .query_row(SELECT_LATEST_PLAN, [id.as_ref()], read_definition)
         .optional()?
         .transpose()?;
+    // 免審 decision 可早於採納提交，只有 plans 實際綁定的 decision 能固定授權。
+    let plan_adoption_authorization = if let Some(plan) = plan
+        .as_ref()
+        .filter(|plan| latest_authorization.is_some() && plan.planning_risk.is_high())
+    {
+        connection
+            .query_row(
+                "SELECT a.content_json FROM plans p
+             JOIN decisions d ON d.decision_id = p.adopted_decision_id AND d.claim_id = p.claim_id
+             JOIN authorization a ON a.claim_id = p.claim_id AND a.created_seq <= d.created_seq
+             WHERE p.plan_id = ?1 AND p.revision = ?2 AND p.claim_id = ?3
+             ORDER BY a.version DESC LIMIT 1",
+                params![plan.id.as_ref(), plan.revision, id.as_ref()],
+                read_definition,
+            )
+            .optional()?
+            .transpose()?
+    } else {
+        None
+    };
     let candidates = load_candidates(connection, id)?;
     let ship_candidates = load_ship_candidates(connection, id)?;
     let jobs = load_jobs(connection, id)?;
@@ -2959,6 +2979,7 @@ fn load_claim_base(
         authorization_latest_version,
         latest_authorization,
         authorization_latest_seq,
+        plan_adoption_authorization,
         authorization,
         plan,
         workflow,

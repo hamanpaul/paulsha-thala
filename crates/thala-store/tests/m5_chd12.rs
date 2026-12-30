@@ -1853,11 +1853,22 @@ impl std::fmt::Display for SourceLoadError {
 
 impl std::error::Error for SourceLoadError {}
 
-fn git_output(root: &Path, args: &[&str]) -> Result<Output, SourceLoadError> {
-    Command::new("git")
+// job 的物件目錄會讓暫存 repo 讀到外部的基準 commit，或把測試物件寫到 job 目錄。
+fn git_command(root: &Path) -> Command {
+    let mut command = Command::new("git");
+    command
         .arg("--no-pager")
         .arg("-C")
         .arg(root)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", root.join("fixture-gitconfig-unused"))
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES");
+    command
+}
+
+fn git_output(root: &Path, args: &[&str]) -> Result<Output, SourceLoadError> {
+    git_command(root)
         .args(args)
         .output()
         .map_err(|err| SourceLoadError::Worktree {
@@ -2154,10 +2165,7 @@ fn load_f_chd12_sources() -> Result<Vec<CrateSource>, SourceLoadError> {
 }
 
 fn run_fixture_git(root: &Path, args: &[&str]) -> Output {
-    let output = Command::new("git")
-        .arg("--no-pager")
-        .arg("-C")
-        .arg(root)
+    let output = git_command(root)
         .arg("-c")
         .arg("user.name=Fchd12 Fixture")
         .arg("-c")
@@ -2167,8 +2175,6 @@ fn run_fixture_git(root: &Path, args: &[&str]) -> Output {
         .arg("-c")
         .arg("core.autocrlf=false")
         .args(args)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", root.join("fixture-gitconfig-unused"))
         .env("GIT_AUTHOR_NAME", "Fchd12 Fixture")
         .env("GIT_AUTHOR_EMAIL", "fchd12@example.com")
         .env("GIT_COMMITTER_NAME", "Fchd12 Fixture")
@@ -2185,10 +2191,7 @@ fn run_fixture_git(root: &Path, args: &[&str]) -> Output {
 }
 
 fn run_readonly_git(root: &Path, args: &[&str]) -> Output {
-    let output = Command::new("git")
-        .arg("--no-pager")
-        .arg("-C")
-        .arg(root)
+    let output = git_command(root)
         .args(args)
         .output()
         .unwrap_or_else(|err| panic!("failed to spawn git {args:?}: {err}"));
@@ -2249,10 +2252,7 @@ fn assert_missing_baseline_fails() {
     write_fixture_file(root, LEGACY_PATH, LEGACY_BASELINE);
     commit_all(root, "baseline");
 
-    let direct = Command::new("git")
-        .arg("--no-pager")
-        .arg("-C")
-        .arg(root)
+    let direct = git_command(root)
         .args(["rev-parse", "--verify", "e5a90d9^{commit}"])
         .output()
         .expect("spawn git");
@@ -2394,10 +2394,7 @@ fn assert_missing_blob_fails() {
     std::fs::remove_file(object).expect("remove loose blob");
 
     let spec = format!("{revision}:{LEGACY_PATH}");
-    let direct = Command::new("git")
-        .arg("--no-pager")
-        .arg("-C")
-        .arg(root)
+    let direct = git_command(root)
         .args(["show", spec.as_str()])
         .output()
         .expect("spawn git");
@@ -2582,6 +2579,35 @@ fn assert_formal_worktree_baseline_loads() {
         lex(&sample.baseline_text).is_ok(),
         "baseline text must stay parseable"
     );
+}
+
+#[test]
+fn m5_chd12_isolates_job_object_directories() {
+    // 只污染子程序，避免改到平行測試。原測試同時檢查缺少基準與刪除本機物件。
+    let objects = tempfile::tempdir().unwrap();
+    let alternate = git_stdout(run_readonly_git(
+        &manifest_repository_root(),
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "objects",
+        ],
+    ));
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "m5_chd12_source_loader_reads_worktree_and_rejects_missing_baseline",
+        ])
+        .env("GIT_OBJECT_DIRECTORY", objects.path())
+        .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", alternate.trim())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{output:?}"
+    );
+    assert_eq!(objects.path().read_dir().unwrap().count(), 0);
 }
 
 #[test]

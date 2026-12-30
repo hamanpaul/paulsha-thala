@@ -626,6 +626,7 @@ fn scaffold(claim: &str) -> ClaimFacts {
         authorization_latest_version: 1,
         latest_authorization: None,
         authorization_latest_seq: None,
+        plan_adoption_authorization: None,
         plan: Some(plan),
         workflow,
         gates: gate_facts,

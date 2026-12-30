@@ -2191,7 +2191,7 @@ mod tests {
         let loaded = load_config(&path).unwrap();
         assert_eq!(
             loaded.scheduling_policy.unwrap().revision,
-            "owner-2026-12-07-r1"
+            "owner-2026-12-12-r1"
         );
         raw["scheduling_policy"]["revision"] = json!("");
         let path = write_config_file(directory.path(), &raw);

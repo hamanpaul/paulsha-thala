@@ -123,8 +123,8 @@ fn guard_boundary_and_unknown() {
     let mut facts = setup();
     let m = model("claude", "claude-sonnet-5-5");
     let codex = model("codex", "gpt-6.1-terra");
-    facts.authorization.allowed_agent_models = vec![m.clone(), codex.clone()];
-    facts.resources.subscriptions = vec![obs(m, Some(20)), obs(codex, Some(100))];
+    facts.authorization.allowed_agent_models = vec![codex.clone(), m.clone()];
+    facts.resources.subscriptions = vec![obs(codex, Some(15)), obs(m, Some(15))];
     let s = stage(Persona::Builder);
     let get = |f: &_| {
         scheduling_candidates(f, &s, s.persona, &ProduceReason::Initial)
@@ -136,6 +136,7 @@ fn guard_boundary_and_unknown() {
     let candidates = scheduling_candidates(&facts, &s, s.persona, &ProduceReason::Initial)
         .unwrap()
         .0;
+    // 同樣預留後剩 10%，claude 用量 90% 仍低於 95%，codex 則已達 90%。
     assert!(candidates[1].eligible);
     assert!(!c.eligible);
     let r = c
@@ -144,10 +145,10 @@ fn guard_boundary_and_unknown() {
         .find(|r| r.kind == Kind::GuardLineReached)
         .unwrap();
     let detail = r.detail.as_ref().unwrap();
-    for value in ["R=20%", "S=0%", "Q=5%", "G=85%"] {
+    for value in ["R=15%", "S=0%", "Q=5%", "G=90%"] {
         assert!(detail.contains(value));
     }
-    facts.resources.subscriptions[0].weekly_remaining_pct = Some(21);
+    facts.resources.subscriptions[0].weekly_remaining_pct = Some(16);
     assert!(get(&facts).eligible);
     facts.resources.subscriptions[0].weekly_remaining_pct = None;
     let c = get(&facts);
@@ -176,7 +177,7 @@ fn availability_reasons_and_tier_headroom() {
         .reasons
         .iter()
         .any(|r| r.kind == Kind::WeeklyQuotaLow));
-    facts.resources.subscriptions[0].weekly_remaining_pct = Some(12);
+    facts.resources.subscriptions[0].weekly_remaining_pct = Some(14);
     assert!(get(&facts)
         .reasons
         .iter()
@@ -607,8 +608,8 @@ fn no_policy_preserves_trace_and_selection() {
 fn guard_line_selects_next_authorized_model() {
     use thala_domain::next_step::NextAction;
     let mut facts = derived_facts();
-    let first = model("claude", "claude-sonnet-5-5");
-    let second = model("codex", "gpt-6.1-terra");
+    let first = model("codex", "gpt-6.1-terra");
+    let second = model("claude", "claude-sonnet-5-5");
     facts.authorization.allowed_agent_models = vec![first.clone(), second.clone()];
     facts.resources.subscriptions =
         vec![obs(first.clone(), Some(15)), obs(second.clone(), Some(80))];
@@ -1100,15 +1101,15 @@ fn reviewer_guard_line_removes_builder_headroom() {
     let mut facts = derived_facts();
     let sonnet = model("claude", "claude-sonnet-5-5");
     let luna = model("codex", "gpt-6-luna");
-    let opus = model("claude", "claude-opus-5-5");
-    facts.authorization.allowed_agent_models = vec![sonnet.clone(), luna.clone(), opus.clone()];
+    let sol = model("codex", "gpt-6.1-sol");
+    facts.authorization.allowed_agent_models = vec![sonnet.clone(), luna.clone(), sol.clone()];
     facts.resources.reviewer_tier_rule = ReviewerTierRuleKind::ReviewerAboveBuilder;
     facts.resources.capability_tiers = Some(CapabilityTierSetRecord {
         revision: "test".into(),
         entries: [
             (sonnet.clone(), Tier::Tier2),
             (luna.clone(), Tier::Tier1),
-            (opus.clone(), Tier::Tier3),
+            (sol.clone(), Tier::Tier3),
         ]
         .into_iter()
         .map(|(agent_model, tier)| ModelCapabilityRecord {
@@ -1122,7 +1123,8 @@ fn reviewer_guard_line_removes_builder_headroom() {
     facts.resources.subscriptions = vec![
         obs(sonnet.clone(), Some(100)),
         obs(luna.clone(), Some(100)),
-        obs(opus, Some(15)),
+        // reviewer 預留 3%，預留後用量恰達 codex 守門線 90%。
+        obs(sol, Some(13)),
     ];
     let s = stage(Persona::Builder);
     let candidates = scheduling_candidates(&facts, &s, s.persona, &ProduceReason::Initial)
@@ -1651,7 +1653,7 @@ fn api_ignores_waiting_subscription_that_fails_quota_checks() {
     use thala_domain::budget::Units;
     use thala_domain::next_step::NextAction;
     let mut facts = derived_facts();
-    let subscription = model("claude", "claude-sonnet-5-5");
+    let subscription = model("codex", "gpt-6.1-terra");
     let pi = model("pi", "claude-sonnet-5-5");
     facts.authorization.allowed_agent_models = vec![subscription.clone(), pi.clone()];
     facts.resources.provider_of_model.insert(

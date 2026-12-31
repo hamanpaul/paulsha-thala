@@ -12,7 +12,7 @@ policy_version: 1.0.19
 - policy_version: `1.0.19`
 
 ## 本 repo 定位
-- `paulsha-thala` 是取代 `paulsha-cortex` 的全新 AI agent 工作編排核心：Rust＋SQLite、單一狀態權威、Linux 與 Windows 並行、以單一 Docker 容器部署並在容器內自我開發。
+- `paulsha-thala` 是取代 `paulsha-cortex` 的全新 AI agent 工作編排核心：Rust＋SQLite、單一狀態權威、Linux 與 Windows 並行、可直接部署或用容器部署，並能自我開發。
 - 唯一規範來源是 `docs/refactor-plan-v0.3.10.html`（重構計畫）與 `docs/m1-spec.md`（M1 實作規格）；程式與測試若與計畫衝突，以計畫為準，衝突本身要回報，不自行裁決。
 - 名詞政策（計畫 §21A P1）：對外文件、CLI、log、錯誤訊息只用統一名稱（claim、spec、驗收標準、plan、stage、gate、evidence、candidate、job、budget、準備、判斷、下一步、授權、snapshot、daemon、ship candidate、git 操作）；Rust 識別字用它們的英文直譯（`Claim`、`Spec`、`AcceptanceCriterion`、`Plan`、`Stage`、`Gate`、`Evidence`、`Candidate`、`Job`、`Budget`、`Preparation`、`Judgment`、`NextStep`、`Authorization`、`Snapshot`、`ShipCandidate`、`GitOperation`），不得再造另一套內部名（WorkSpec、PolicyGrant、ArtifactRevision 之類一律禁止）。
 - 不變式 V1～V8 與 merge gate C1～C9 是測試，不是文件：沒有對應測試的功能不算完成；測試必須測候選版本本身（#1302），不得讀寫使用者真實設定或 `$HOME` 下的真實狀態。

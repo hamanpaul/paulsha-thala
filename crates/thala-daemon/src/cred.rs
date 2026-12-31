@@ -105,17 +105,14 @@ pub(crate) fn adopt_refreshed_codex_login(
             logins.push(login);
         }
     }
-    // 最後才讀來源，縮短與 sync-creds 同時更換的空檔。
     let source = Path::new(&config.paths.credential_source_dir).join("codex/auth.json");
     let Some(current) = read_codex_login(&source)? else {
         return Ok(false);
     };
     let Some(mut newest) = logins
         .into_iter()
-        .filter(|login| {
-            login.account == current.account && login.refreshed_unix > current.refreshed_unix
-        })
-        .max_by_key(|login| login.refreshed_unix)
+        .filter(|login| login.account == current.account && login.refreshed > current.refreshed)
+        .max_by(|left, right| left.refreshed.cmp(&right.refreshed))
     else {
         return Ok(false);
     };
@@ -124,16 +121,32 @@ pub(crate) fn adopt_refreshed_codex_login(
         merged["tokens"][field] = newest.document["tokens"][field].take();
     }
     merged["last_refresh"] = newest.document["last_refresh"].take();
-    replace_private_file(&source, &serde_json::to_vec_pretty(&merged)?)?;
+    replace_unchanged(
+        &source,
+        &current.bytes,
+        &serde_json::to_vec_pretty(&merged)?,
+    )
+}
+
+/// 寫暫存檔的期間 sync-creds 可能已更換或移除來源，這時以它的結果為準，下一輪再比較。
+fn replace_unchanged(path: &Path, expected: &[u8], bytes: &[u8]) -> io::Result<bool> {
+    let temporary = write_private_sibling(path, bytes)?;
+    if !fs::read(path).is_ok_and(|current| current == expected) {
+        fs::remove_file(temporary)?;
+        return Ok(false);
+    }
+    fs::rename(temporary, path)?;
     Ok(true)
 }
 
 const CODEX_TOKEN_FIELDS: [&str; 3] = ["id_token", "access_token", "refresh_token"];
 
 struct CodexLoginRecord {
+    bytes: Vec<u8>,
     document: serde_json::Value,
     account: String,
-    refreshed_unix: u64,
+    /// 秒數，以及去掉尾端零的小數位，可直接比較先後。
+    refreshed: (u64, String),
 }
 
 /// 讀取 Codex 的 ChatGPT 登入。檔案不存在，或不是完整的登入（例如 API key）時回 `None`。
@@ -145,7 +158,8 @@ fn read_codex_login(path: &Path) -> io::Result<Option<CodexLoginRecord>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     }
-    let Ok(document) = serde_json::from_slice::<serde_json::Value>(&fs::read(path)?) else {
+    let bytes = fs::read(path)?;
+    let Ok(document) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
         return Ok(None);
     };
     let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().trim().to_owned();
@@ -157,14 +171,19 @@ fn read_codex_login(path: &Path) -> io::Result<Option<CodexLoginRecord>> {
     {
         return Ok(None);
     }
-    let Some(refreshed_unix) = crate::github::rfc3339_utc_to_unix(&text(&document["last_refresh"]))
-    else {
+    let refreshed = text(&document["last_refresh"]);
+    let Some(seconds) = crate::github::rfc3339_utc_to_unix(&refreshed) else {
         return Ok(None);
     };
+    let fraction = refreshed
+        .trim_end_matches('Z')
+        .split_once('.')
+        .map_or("", |(_, fraction)| fraction.trim_end_matches('0'));
     Ok(Some(CodexLoginRecord {
-        document,
+        bytes,
         account,
-        refreshed_unix,
+        refreshed: (seconds, fraction.to_owned()),
+        document,
     }))
 }
 
@@ -429,10 +448,11 @@ fn copy_regular_file(source: &Path, destination: &Path) -> io::Result<()> {
     let mut input = fs::File::open(source)?;
     let mut bytes = Vec::new();
     input.read_to_end(&mut bytes)?;
-    replace_private_file(destination, &bytes)
+    fs::rename(write_private_sibling(destination, &bytes)?, destination)
 }
 
-fn replace_private_file(destination: &Path, bytes: &[u8]) -> io::Result<()> {
+/// 在目的地旁寫好私有的暫存檔，由呼叫端替換過去。
+fn write_private_sibling(destination: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
     let temporary = temporary_sibling(destination)?;
     let mut output = OpenOptions::new()
         .write(true)
@@ -441,7 +461,7 @@ fn replace_private_file(destination: &Path, bytes: &[u8]) -> io::Result<()> {
     output.write_all(bytes)?;
     output.sync_all()?;
     set_private_file_mode(&temporary)?;
-    fs::rename(temporary, destination)
+    Ok(temporary)
 }
 
 fn temporary_sibling(destination: &Path) -> io::Result<PathBuf> {
@@ -599,7 +619,7 @@ mod tests {
     fn refreshed_codex_login_is_saved_without_unrelated_fields() {
         let site = CodexSite::new();
         site.job("job-1@1", &login("team", "older", "2026-12-20T00:00:00Z"));
-        site.job("job-2@1", &login("team", "new", "2026-12-31T09:00:00Z"));
+        site.job("job-2@1", &login("team", "new", "2026-12-31T09:00:01.25Z"));
         let mut newest = login("team", "newest", "2026-12-31T09:00:01.5Z");
         newest["OPENAI_API_KEY"] = "other-key".into();
         newest["tokens"]["extra"] = "extra".into();
@@ -631,7 +651,10 @@ mod tests {
             "other-account@1",
             &login("someone", "x", "2026-12-31T09:00:00Z"),
         );
-        site.job("same-time@1", &login("team", "x", "2026-12-21T10:17:24.9Z"));
+        site.job(
+            "same-time@1",
+            &login("team", "x", "2026-12-21T10:17:24.32807886400Z"),
+        );
         for (name, field) in [
             ("no-refresh@1", "refresh_token"),
             ("no-access@1", "access_token"),
@@ -656,6 +679,24 @@ mod tests {
         }
         assert!(!site.adopt());
         assert_eq!(fs::read(&site.source).unwrap(), before);
+    }
+
+    #[test]
+    fn source_changed_during_save_is_kept() {
+        let site = CodexSite::new();
+        let before = fs::read(&site.source).unwrap();
+        let folder = site.source.parent().unwrap();
+        fs::write(&site.source, b"synced").unwrap();
+        assert!(!super::replace_unchanged(&site.source, &before, b"stale").unwrap());
+        assert_eq!(fs::read(&site.source).unwrap(), b"synced");
+        assert_eq!(fs::read_dir(folder).unwrap().count(), 1);
+        fs::remove_file(&site.source).unwrap();
+        assert!(!super::replace_unchanged(&site.source, &before, b"stale").unwrap());
+        assert_eq!(
+            fs::read_dir(folder).unwrap().count(),
+            0,
+            "已移除的登入不重建"
+        );
     }
 
     #[test]

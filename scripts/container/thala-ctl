@@ -22,14 +22,13 @@ unset thala_ctl_file thala_ctl_base
 thala_ctl_load_env
 
 thala_ctl_main_help() {
+  local commands='build preflight up down restart reload init-reset exec pause resume health logs sync-creds sync-skills seed-repo volume-key disk-guard doctor restore-backup'
   if thala_ctl_is_direct; then
-    printf '%s\n' 'OK thala-ctl <子命令>' '子命令：build preflight up down restart reload init-reset exec health logs sync-creds sync-skills seed-repo sync-target repo volume-key disk-guard doctor restore-backup upgrade-runtime rollback-runtime pause resume'
-    return
+    commands+=' repo sync-target upgrade-runtime rollback-runtime'
+  else
+    commands+=' exec-root replace upgrade-image rollback-image advance-target m5'
   fi
-  cat <<'EOF'
-OK thala-ctl <子命令>
-子命令：build preflight up down restart reload init-reset exec exec-root health logs sync-creds sync-skills seed-repo volume-key disk-guard doctor replace restore-backup advance-target upgrade-image rollback-image
-EOF
+  printf 'OK thala-ctl <子命令>\n子命令：%s\n' "$commands"
 }
 
 thala_ctl_wp11_stub() {

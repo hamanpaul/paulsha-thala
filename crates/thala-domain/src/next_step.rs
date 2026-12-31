@@ -2916,10 +2916,6 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
         latest_ship_for_current_source(facts, source)
             .or_else(|| nearest_unresolved_conflict_ship_for_source(facts, source))
     });
-    let current_lineage = current_source
-        .as_ref()
-        .map(|source| lineage_ids(source, &facts.candidates))
-        .unwrap_or_default();
     let conflict_resolution_candidates = active_ship
         .as_ref()
         .map(|ship| {
@@ -3030,13 +3026,21 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
             child.closure.as_ref().and(child.terminal_candidate.clone()),
         );
     }
+    // 修復產出的 candidate 沒有 lineage parent，只看 lineage 會讓輪數在每次修復後歸零（#26）。
+    let repaired_from = current_source
+        .as_ref()
+        .map(|source| crate::review::repair_chain(facts, source))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|candidate| &candidate.id)
+        .collect::<BTreeSet<_>>();
     let adversarial_rounds = facts
         .evidence
         .iter()
         .filter(|evidence| {
             evidence.accepted
                 && subject_candidate(&evidence.subject).is_some_and(|candidate| {
-                    current_lineage.contains(&candidate)
+                    repaired_from.contains(&candidate)
                         || conflict_resolution_candidates.contains(&candidate)
                 })
                 && matches!(evidence.producer, EvidenceProducer::Reviewer { .. })

@@ -1442,17 +1442,24 @@ fn launch_one_inner(
         )
         .map_err(store_io)?;
         append_ship_conflict_prompt(&mut prompt, initial_facts, job)?;
+        let commit_of = |candidate: &thala_domain::candidate::Candidate| {
+            let git = thala_git::cli::GitCli::open(Path::new(&config.repo_dir)).ok()?;
+            thala_domain::ports::GitHistoryPort::commit_of_candidate(&git, &candidate.identity)
+        };
         if job.persona == thala_domain::persona::Persona::Reviewer
             && stage.outputs.contains(&StageOutput::Review)
         {
             if let Some(candidate) = &job.input.candidate_input {
                 prompt_contract::append_confirmed_dismissals(&mut prompt, initial_facts, candidate);
+                prompt_contract::append_previous_review(
+                    &mut prompt,
+                    initial_facts,
+                    candidate,
+                    commit_of,
+                );
             }
         }
-        if let Some(section) = selection_prompt_section(initial_facts, job, |candidate| {
-            let git = thala_git::cli::GitCli::open(Path::new(&config.repo_dir)).ok()?;
-            thala_domain::ports::GitHistoryPort::commit_of_candidate(&git, &candidate.identity)
-        }) {
+        if let Some(section) = selection_prompt_section(initial_facts, job, commit_of) {
             prompt.push_str(&section);
         }
         prompt.push_str("\n## Job resources\n");

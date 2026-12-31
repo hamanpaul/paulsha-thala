@@ -453,6 +453,20 @@ pub fn derived_view_for(
                 }
             }
         }
+        if matches!(action, NextAction::AskMainAgent(Question::FinalApproval(_))) {
+            let deferred = crate::review::deferred_findings(facts);
+            if !deferred.is_empty() {
+                label.push_str(&format!("。另有 {} 則不阻擋的審查意見：", deferred.len()));
+                for (index, finding) in deferred.iter().enumerate() {
+                    let severity = match finding.severity {
+                        Some(crate::review::FindingSeverityKind::Low) => "low",
+                        _ => "medium",
+                    };
+                    label.push_str(&format!("({}) [{severity}] {} ", index + 1, finding.id));
+                }
+                *label = label.trim_end().to_owned();
+            }
+        }
         // 完整步驟在受阻當下就顯示。到期後只補上回答無法解除的提示。
         let reason = match action {
             NextAction::Blocked { reason } => reason,

@@ -1,15 +1,15 @@
 #![cfg(all(feature = "test-support", target_os = "linux"))]
-//! 裁定與修訂 spec 的完整流程（#118、#189），以真正的 daemon、CLI、Git 與假 harness 從送件走到合併。
-//!
-//! 審查只要求改 commit 訊息 → builder 只新增 commit → 主 agent 附說明裁定 → 審查認為 spec 有問題 →
-//! 修訂 spec → 重新規劃一次 → builder 產出相同內容 → 依新版審查 → 合併。
+//! 主 agent 決定與審查收斂的完整流程，以真正的 daemon、CLI、Git 與假 harness 從送件走到合併。
 mod common;
 
+use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use serde_json::{json, Value};
+use thala_daemon::config::DaemonConfig;
 use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
 use thala_domain::candidate::Surface;
 use thala_domain::closure::Closure;
@@ -19,266 +19,345 @@ use thala_domain::git_operation::GitOperationKind;
 use thala_domain::ids::{BudgetId, Seq};
 use thala_domain::job::{BuilderBlockerKind, JobOutcome};
 use thala_domain::next_step::Question;
+use thala_domain::plan::Plan;
 use thala_domain::projection::SubmitRecord;
 use thala_testkit::builders::ClaimFactsBuilder;
 
-const TRAILER: &str = "commit 缺少 trailer，請在檔案內容不變的前提下補齊";
-const AMBIGUOUS: &str = "spec 沒有說明輸出檔的用途";
-const NOTE: &str = "commit 訊息由主 agent 處理，不用再改";
+/// 已送件、等著啟動 daemon 的 claim。
+struct Site {
+    runtime: common::TestRuntime,
+    config: DaemonConfig,
+    submit: SubmitRecord,
+    plan: Plan,
+    connection: thala_store::connection::StoreConnectionReceipt,
+}
 
-#[test]
-fn ruling_and_spec_revision_reach_done() {
-    let runtime = common::TestRuntime::new().unwrap();
-    let mut config = common::cli::config(&runtime).unwrap();
-    config.core_uid = None;
-    config.persona_uids.clear();
-    config.tick_interval_ms = 100;
-    config.retention_secs = 0;
-    config.worktree_capacity = 8;
-    config.repo_id = "repo".into();
-    fs::remove_dir(Path::new(&config.paths.worktree_root).join("job-test")).unwrap();
+impl Site {
+    fn new(name: &str) -> Self {
+        let runtime = common::TestRuntime::new().unwrap();
+        let mut config = common::cli::config(&runtime).unwrap();
+        config.core_uid = None;
+        config.persona_uids.clear();
+        config.tick_interval_ms = 100;
+        config.retention_secs = 0;
+        config.worktree_capacity = 8;
+        config.repo_id = "repo".into();
+        fs::remove_dir(Path::new(&config.paths.worktree_root).join("job-test")).unwrap();
 
-    let mut template = ClaimFactsBuilder::new("m7-ruling").build();
-    template
-        .authorization
-        .allowed_agent_models
-        .iter_mut()
-        .filter(|model| model.harness == "claude")
-        .for_each(|model| model.model = "claude-haiku-5-5".into());
-    template.authorization.same_uid_opt_in = true;
-    template.authorization.max_concurrent_jobs_global = 8;
-    // 內容不變的修復不能扣重試，所以一次重試就該足夠。
-    template.authorization.retry_limit = 1;
-    template.authorization.allowed_git_operations.extend([
-        GitOperationKind::CreateCandidateRef,
-        GitOperationKind::DeleteBranch,
-        GitOperationKind::RecycleCandidateRef,
-    ]);
-    let directory = runtime.repo_dir.join(".thala/gates");
-    fs::create_dir_all(&directory).unwrap();
-    for gate in &mut template.gates {
-        gate.how_to_execute = "gate.py".into();
-        gate.required_environment = "runner=worktree-exec\npackage=ruled".into();
-        gate.evidence_surfaces = if gate.id.as_ref() == "unit" {
-            [Surface::WorkDiff, Surface::Spec].into()
-        } else {
-            [Surface::IntegrationTree, Surface::Base, Surface::Spec].into()
-        };
-        let path = directory.join(format!("{}.json", gate.id));
-        fs::write(path, serde_json::to_vec(gate).unwrap()).unwrap();
-    }
-    fs::write(runtime.repo_dir.join("ruled.py"), "EXPECTED = 'ruled'\n").unwrap();
-    fs::write(
-        runtime.repo_dir.join("gate.py"),
-        "from pathlib import Path\nimport ruled\nassert Path('output.txt').read_text().strip() == ruled.EXPECTED\n",
-    )
-    .unwrap();
-    runtime
-        .git_fixture(&["add", ".thala", "gate.py", "ruled.py"])
-        .unwrap();
-    runtime.git_fixture(&["commit", "-m", "gates"]).unwrap();
-
-    let submit = SubmitRecord {
-        claim: template.claim.id.clone(),
-        issue: None,
-        repo: "repo".into(),
-        target_branch: "main".into(),
-        spec: template.spec,
-        authorization: template.authorization,
-        budget: Budget::new(
-            BudgetId::from("m7-ruling-budget"),
-            BudgetScope::Claim,
-            BudgetOwner::Claim(template.claim.id.clone()),
-            Units(100),
+        let mut template = ClaimFactsBuilder::new(name).build();
+        template
+            .authorization
+            .allowed_agent_models
+            .iter_mut()
+            .filter(|model| model.harness == "claude")
+            .for_each(|model| model.model = "claude-haiku-5-5".into());
+        template.authorization.same_uid_opt_in = true;
+        template.authorization.max_concurrent_jobs_global = 8;
+        // 審查後的修復不能扣重試，所以一次重試就該足夠。
+        template.authorization.retry_limit = 1;
+        template.authorization.allowed_git_operations.extend([
+            GitOperationKind::CreateCandidateRef,
+            GitOperationKind::DeleteBranch,
+            GitOperationKind::RecycleCandidateRef,
+        ]);
+        let directory = runtime.repo_dir.join(".thala/gates");
+        fs::create_dir_all(&directory).unwrap();
+        for gate in &mut template.gates {
+            gate.how_to_execute = "gate.py".into();
+            gate.required_environment = "runner=worktree-exec\npackage=ruled".into();
+            gate.evidence_surfaces = if gate.id.as_ref() == "unit" {
+                [Surface::WorkDiff, Surface::Spec].into()
+            } else {
+                [Surface::IntegrationTree, Surface::Base, Surface::Spec].into()
+            };
+            let path = directory.join(format!("{}.json", gate.id));
+            fs::write(path, serde_json::to_vec(gate).unwrap()).unwrap();
+        }
+        fs::write(runtime.repo_dir.join("ruled.py"), "EXPECTED = 'ruled'\n").unwrap();
+        fs::write(
+            runtime.repo_dir.join("gate.py"),
+            "from pathlib import Path\nimport ruled\nassert Path('output.txt').read_text().split()[0] == ruled.EXPECTED\n",
         )
-        .unwrap(),
-        workflow: template.workflow.kind,
-    };
-    let claim = submit.claim.as_ref();
-    let input = runtime.root.path().join("input.json");
-    let run = |config: &_, args: &[&str], body: &serde_json::Value| {
-        fs::write(&input, serde_json::to_vec(body).unwrap()).unwrap();
-        let mut args = args.to_vec();
-        args.push(input.to_str().unwrap());
-        let output = common::cli::run(&runtime, config, &args).unwrap();
-        assert!(output.status.success(), "{args:?}: {output:?}");
-    };
-    run(
-        &config,
-        &["submit", "--file"],
-        &serde_json::to_value(&submit).unwrap(),
-    );
+        .unwrap();
+        runtime
+            .git_fixture(&["add", ".thala", "gate.py", "ruled.py"])
+            .unwrap();
+        runtime.git_fixture(&["commit", "-m", "gates"]).unwrap();
 
-    let connection = thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap();
-    let workflow: thala_domain::workflow::Workflow = serde_json::from_str(include_str!(
-        "../../thala-domain/tests/fixtures/workflow/satisfy_until_done.json"
-    ))
-    .unwrap();
-    let mut plan = template.plan.take().unwrap();
-    plan.workflow = workflow.identity();
-    plan.skill_list_digest = thala_daemon::skills::scan_skill_root(
-        Path::new(&config.paths.skills_root),
-        Path::new(&config.paths.skill_cache_root),
-        Seq(0),
-    )
-    .unwrap()
-    .list_digest();
-    plan.required_closing_operations.extend([
-        GitOperationKind::DeleteBranch,
-        GitOperationKind::CreateCandidateRef,
-    ]);
-    let mut revised_plan = plan.clone();
-    revised_plan.revision += 1;
-    revised_plan.spec_version += 1;
-
-    let build = serde_json::json!({
-        "status": "success", "model": "gpt-6-luna", "payload": {},
-        "write_file": "output.txt", "write_content": "ruled\n",
-        "git_actions": [["add", "output.txt"], ["commit", "-m", "產出"]]
-    });
-    let review = |findings: serde_json::Value| {
-        serde_json::json!({
-            "status": "success", "model": "claude-haiku-5-5",
-            "payload": {"findings": findings}, "write_file": null, "git_actions": []
-        })
-    };
-    let scenario = serde_json::json!({
-        "harness_from_executable": true, "paid_call": false,
-        "login_status": "Logged in", "claude_login_status": "{\"loggedIn\":true}",
-        "claude_assistant_identity": true,
-        "codex_quota_output": "available", "claude_quota_output": "available",
-        "codex_rollout_models": ["gpt-6-luna"], "codex_thread_id": "m7-ruling",
-        "launch_sequence_state": runtime.root.path().join("sequence"),
-        "launch_sequence": [
-            {"status": "success", "payload": plan},
-            build,
-            review(serde_json::json!([{"id": TRAILER, "disposition": "repair"}])),
-            {"status": "success", "model": "gpt-6-luna", "payload": {"summary": "補上 trailer"},
-             "write_file": null, "git_actions": [["commit", "--allow-empty", "-m", "補 trailer"]]},
-            review(serde_json::json!([{"id": AMBIGUOUS, "disposition": "spec_issue"}])),
-            {"status": "success", "payload": revised_plan},
-            build,
-            review(serde_json::json!([])),
-        ]
-    });
-    common::cli::configure_fake_discovery(&runtime, &mut config, &scenario).unwrap();
-    let discovered = common::discovery::run_fake_discovery(&runtime, &scenario, 1).unwrap();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+        let submit = SubmitRecord {
+            claim: template.claim.id.clone(),
+            issue: None,
+            repo: "repo".into(),
+            target_branch: "main".into(),
+            spec: template.spec,
+            authorization: template.authorization,
+            budget: Budget::new(
+                BudgetId::from(format!("{name}-budget")),
+                BudgetScope::Claim,
+                BudgetOwner::Claim(template.claim.id.clone()),
+                Units(100),
+            )
+            .unwrap(),
+            workflow: template.workflow.kind,
+        };
+        let workflow: thala_domain::workflow::Workflow = serde_json::from_str(include_str!(
+            "../../thala-domain/tests/fixtures/workflow/satisfy_until_done.json"
+        ))
+        .unwrap();
+        let mut plan = template.plan.take().unwrap();
+        plan.workflow = workflow.identity();
+        plan.skill_list_digest = thala_daemon::skills::scan_skill_root(
+            Path::new(&config.paths.skills_root),
+            Path::new(&config.paths.skill_cache_root),
+            Seq(0),
+        )
         .unwrap()
-        .as_secs();
-    thala_store::write::persist_discovery_batch(
-        &connection,
-        &thala_domain::snapshot::SnapshotBody::AgentCapability {
-            available: submit.authorization.allowed_agent_models.clone(),
-            discovered,
-        },
-        None,
-        now,
-    )
-    .unwrap();
-    let mut daemon = common::daemon::spawn_daemon(&runtime, &config).unwrap();
+        .list_digest();
+        plan.required_closing_operations.extend([
+            GitOperationKind::DeleteBranch,
+            GitOperationKind::CreateCandidateRef,
+        ]);
+        let state_db = PathBuf::from(&config.paths.state_db);
+        run(
+            &runtime,
+            &config,
+            &["submit", "--file"],
+            &serde_json::to_value(&submit).unwrap(),
+        );
+        Self {
+            connection: thala_store::connection::open_path(&state_db).unwrap(),
+            runtime,
+            config,
+            submit,
+            plan,
+        }
+    }
 
-    let deadline = Instant::now() + Duration::from_secs(90);
-    let mut step = 0;
-    let done = loop {
-        let view = thala_store::facts::load_derived_view(&connection, &submit.claim).unwrap();
-        let facts = thala_store::facts::load_claim_facts(&connection, &submit.claim);
-        if daemon.try_wait().unwrap().is_some() || Instant::now() >= deadline {
-            panic!(
-                "第 {step} 步沒有前進：{:?}\n{:?}\n{}",
-                view.map(|view| view.rendered),
-                facts.map(|facts| results(&facts)),
-                common::daemon::stderr_text(&daemon)
-            );
-        }
-        if let Ok(facts) = facts {
-            assert!(
-                facts
-                    .pending_results
-                    .iter()
-                    .all(|result| matches!(result.outcome, JobOutcome::Completed { .. })),
-                "{:?}",
-                results(&facts)
-            );
-            if let Some(closure) = &facts.claim.closure {
-                assert!(matches!(closure, Closure::Done(_)), "{closure:?}");
-                break facts;
-            }
-        }
-        let asked = view.and_then(|view| view.questions.into_iter().next());
-        let decide = ["decide", "--claim", claim, "--question", "0", "--answer"];
-        match (step, asked) {
-            (0, Some(Question::BuilderBlocker { blocker, .. })) => {
-                assert_eq!(blocker.kind, BuilderBlockerKind::NotFixableByFileChanges);
-                assert_eq!(blocker.finding, TRAILER);
-                let ruling = serde_json::json!({"ruling": {
-                    "disposition": {"dismissed": {"reason": "不在審查範圍"}}, "note": NOTE
-                }});
-                run(&config, &decide, &ruling);
-                step = 1;
-            }
-            (1, Some(Question::ApproveSpecChange { .. })) => {
-                let mut spec = submit.spec.clone();
-                spec.version += 1;
-                spec.scope.push_str("（output.txt 供後續流程讀取）");
-                run(
-                    &config,
-                    &["submit", "--revise-spec", claim, "--file"],
-                    &serde_json::to_value(&spec).unwrap(),
+    /// 以固定順序的模型輸出跑到結案。`answer` 收到目前的問題與顯示文字，已處理就回傳 true。
+    fn drive(
+        &mut self,
+        outputs: Vec<Value>,
+        mut answer: impl FnMut(&Self, usize, &Question, &str) -> bool,
+        steps: usize,
+    ) -> ClaimFacts {
+        let scenario = json!({
+            "harness_from_executable": true, "paid_call": false,
+            "login_status": "Logged in", "claude_login_status": "{\"loggedIn\":true}",
+            "claude_assistant_identity": true,
+            "codex_quota_output": "available", "claude_quota_output": "available",
+            "codex_rollout_models": ["gpt-6-luna"], "codex_thread_id": "m7-e2e",
+            "launch_sequence_state": self.runtime.root.path().join("sequence"),
+            "launch_sequence": outputs
+        });
+        common::cli::configure_fake_discovery(&self.runtime, &mut self.config, &scenario).unwrap();
+        let discovered =
+            common::discovery::run_fake_discovery(&self.runtime, &scenario, 1).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        thala_store::write::persist_discovery_batch(
+            &self.connection,
+            &thala_domain::snapshot::SnapshotBody::AgentCapability {
+                available: self.submit.authorization.allowed_agent_models.clone(),
+                discovered,
+            },
+            None,
+            now,
+        )
+        .unwrap();
+        let mut daemon = common::daemon::spawn_daemon(&self.runtime, &self.config).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(90);
+        let mut step = 0;
+        loop {
+            let view = thala_store::facts::load_derived_view(&self.connection, &self.submit.claim)
+                .unwrap();
+            let facts = thala_store::facts::load_claim_facts(&self.connection, &self.submit.claim);
+            if daemon.try_wait().unwrap().is_some() || Instant::now() >= deadline {
+                panic!(
+                    "第 {step} 步沒有前進：{:?}\n{:?}\n{}",
+                    view.map(|view| view.rendered),
+                    facts.map(|facts| results(&facts)),
+                    common::daemon::stderr_text(&daemon)
                 );
-                step = 2;
             }
-            (2, Some(Question::FinalApproval(_))) => {
-                run(&config, &decide, &serde_json::json!("approve"));
-                step = 3;
+            if let Ok(facts) = facts {
+                assert!(
+                    facts
+                        .pending_results
+                        .iter()
+                        .all(|result| matches!(result.outcome, JobOutcome::Completed { .. })),
+                    "{:?}",
+                    results(&facts)
+                );
+                if let Some(closure) = &facts.claim.closure {
+                    assert!(matches!(closure, Closure::Done(_)), "{closure:?}");
+                    assert_eq!(step, steps, "每一步都要經過主 agent");
+                    return facts;
+                }
             }
-            _ => {}
+            if let Some(view) = view {
+                if let Some(question) = view.questions.first() {
+                    let text = view.rendered.actions.join("\n");
+                    if answer(self, step, question, &text) {
+                        step += 1;
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(25));
         }
-        thread::sleep(Duration::from_millis(25));
-    };
-    assert_eq!(step, 3, "每一步都要經過主 agent");
+    }
 
-    let attempts = |stage: &str| {
-        done.jobs
-            .iter()
-            .filter(|job| job.stage.as_ref() == stage)
-            .count()
-    };
-    assert_eq!(attempts("planning"), 2, "修訂 spec 後只重新規劃一次");
-    assert_eq!((attempts("build"), attempts("review")), (3, 3));
-    assert_eq!(done.claim.spec.version, submit.spec.version + 1);
-    assert_eq!(done.candidates.len(), 1, "相同內容沿用既有 candidate");
-    assert!(done.decisions.iter().any(|decision| matches!(
-        &decision.kind,
-        DecisionKind::SpecAdopted { spec, .. } if spec.version == submit.spec.version + 1
-    )));
+    fn run(&self, args: &[&str], body: &Value) {
+        run(&self.runtime, &self.config, args, body);
+    }
 
-    // 裁定說明只交給裁定之後、修訂 spec 之前的 reviewer。
-    let prompts = |stage: &str| {
-        done.jobs
+    fn decide(&self, body: &Value) {
+        let claim = self.submit.claim.as_ref();
+        self.run(
+            &["decide", "--claim", claim, "--question", "0", "--answer"],
+            body,
+        );
+    }
+
+    /// 該 stage 每次 job 收到的 prompt，依 attempt 排列。
+    fn prompts(&self, facts: &ClaimFacts, stage: &str) -> Vec<String> {
+        facts
+            .jobs
             .iter()
             .filter(|job| job.stage.as_ref() == stage)
             .map(|job| {
                 let name = format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt);
-                let path = Path::new(&config.paths.runtime_root).join(name);
+                let path = Path::new(&self.config.paths.runtime_root).join(name);
                 (
                     job.r#ref.attempt,
                     fs::read_to_string(path.join("prompt.md")).unwrap(),
                 )
             })
-            .collect::<std::collections::BTreeMap<_, _>>()
+            .collect::<BTreeMap<_, _>>()
             .into_values()
-            .collect::<Vec<_>>()
-    };
-    let noted = |stage: &str| {
-        prompts(stage)
-            .iter()
-            .map(|prompt| prompt.contains(NOTE))
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(noted("review"), [false, true, false]);
-    let build = prompts("build");
+            .collect()
+    }
+}
+
+/// 把 JSON 寫成檔案後執行指令，指令必須成功。
+fn run(runtime: &common::TestRuntime, config: &DaemonConfig, args: &[&str], body: &Value) {
+    let input = runtime.root.path().join("input.json");
+    fs::write(&input, serde_json::to_vec(body).unwrap()).unwrap();
+    let mut args = args.to_vec();
+    args.push(input.to_str().unwrap());
+    let output = common::cli::run(runtime, config, &args).unwrap();
+    assert!(output.status.success(), "{args:?}: {output:?}");
+}
+
+fn results(facts: &ClaimFacts) -> Vec<String> {
+    facts
+        .pending_results
+        .iter()
+        .map(|result| format!("{:?} {:?}", result.binding.job, result.outcome))
+        .collect()
+}
+
+fn build(content: &str) -> Value {
+    json!({
+        "status": "success", "model": "gpt-6-luna", "payload": {},
+        "write_file": "output.txt", "write_content": content,
+        "git_actions": [["add", "output.txt"], ["commit", "-m", "產出"]]
+    })
+}
+
+fn review(findings: Value) -> Value {
+    json!({
+        "status": "success", "model": "claude-haiku-5-5",
+        "payload": {"findings": findings}, "write_file": null, "git_actions": []
+    })
+}
+
+fn attempts(facts: &ClaimFacts, stage: &str) -> usize {
+    let jobs = facts.jobs.iter();
+    jobs.filter(|job| job.stage.as_ref() == stage).count()
+}
+
+/// 審查只要求改 commit 訊息 → builder 只新增 commit → 主 agent 附說明裁定 → 審查認為 spec 有問題 →
+/// 修訂 spec → 重新規劃一次 → builder 產出相同內容 → 依新版審查 → 合併（#118、#189）。
+#[test]
+fn ruling_and_spec_revision_reach_done() {
+    const TRAILER: &str = "commit 缺少 trailer，請在檔案內容不變的前提下補齊";
+    const AMBIGUOUS: &str = "spec 沒有說明輸出檔的用途";
+    const NOTE: &str = "commit 訊息由主 agent 處理，不用再改";
+
+    let mut site = Site::new("m7-ruling");
+    let version = site.submit.spec.version + 1;
+    let mut revised = site.plan.clone();
+    revised.revision += 1;
+    revised.spec_version = version;
+    let outputs = vec![
+        json!({"status": "success", "payload": site.plan}),
+        build("ruled\n"),
+        review(json!([{"id": TRAILER, "disposition": "repair"}])),
+        json!({"status": "success", "model": "gpt-6-luna", "payload": {"summary": "補上 trailer"},
+               "write_file": null, "git_actions": [["commit", "--allow-empty", "-m", "補 trailer"]]}),
+        review(json!([{"id": AMBIGUOUS, "disposition": "spec_issue"}])),
+        json!({"status": "success", "payload": revised}),
+        build("ruled\n"),
+        review(json!([])),
+    ];
+    let done = site.drive(
+        outputs,
+        |site, step, question, _| match (step, question) {
+            (0, Question::BuilderBlocker { blocker, .. }) => {
+                assert_eq!(blocker.kind, BuilderBlockerKind::NotFixableByFileChanges);
+                assert_eq!(blocker.finding, TRAILER);
+                site.decide(&json!({"ruling": {
+                    "disposition": {"dismissed": {"reason": "不在審查範圍"}}, "note": NOTE
+                }}));
+                true
+            }
+            (1, Question::ApproveSpecChange { .. }) => {
+                let mut spec = site.submit.spec.clone();
+                spec.version = version;
+                spec.scope.push_str("（output.txt 供後續流程讀取）");
+                site.run(
+                    &[
+                        "submit",
+                        "--revise-spec",
+                        site.submit.claim.as_ref(),
+                        "--file",
+                    ],
+                    &serde_json::to_value(&spec).unwrap(),
+                );
+                true
+            }
+            (2, Question::FinalApproval(_)) => {
+                site.decide(&json!("approve"));
+                true
+            }
+            _ => false,
+        },
+        3,
+    );
+
+    assert_eq!(attempts(&done, "planning"), 2, "修訂 spec 後只重新規劃一次");
+    assert_eq!(
+        (attempts(&done, "build"), attempts(&done, "review")),
+        (3, 3)
+    );
+    assert_eq!(done.claim.spec.version, version);
+    assert_eq!(done.candidates.len(), 1, "相同內容沿用既有 candidate");
+    assert!(done.decisions.iter().any(|decision| matches!(
+        &decision.kind,
+        DecisionKind::SpecAdopted { spec, .. } if spec.version == version
+    )));
+
+    // 裁定說明只交給裁定之後、修訂 spec 之前的 reviewer。
+    let noted = site
+        .prompts(&done, "review")
+        .iter()
+        .map(|prompt| prompt.contains(NOTE))
+        .collect::<Vec<_>>();
+    assert_eq!(noted, [false, true, false]);
+    let build = site.prompts(&done, "build");
     assert!(build[1].contains(TRAILER));
     assert!(
         !build[2].contains(TRAILER) && !build[2].contains(AMBIGUOUS),
@@ -288,10 +367,49 @@ fn ruling_and_spec_revision_reach_done() {
     assert!(build[2].contains("供後續流程讀取"));
 }
 
-fn results(facts: &ClaimFacts) -> Vec<String> {
-    facts
-        .pending_results
-        .iter()
-        .map(|result| format!("{:?} {:?}", result.binding.job, result.outcome))
-        .collect()
+/// 每輪審查都提出新的中等問題時，前兩次要修復，第三次起不再阻擋，核准時一併列給主 agent（#26）。
+#[test]
+fn repeated_medium_findings_stop_blocking_and_are_listed_for_approval() {
+    let mut site = Site::new("m7-converge");
+    let finding =
+        |id: &str, severity: &str| json!({"id": id, "severity": severity, "disposition": "repair"});
+    let outputs = vec![
+        json!({"status": "success", "payload": site.plan}),
+        build("ruled 1\n"),
+        review(json!([
+            finding("中等問題一", "medium"),
+            finding("小建議", "low")
+        ])),
+        build("ruled 2\n"),
+        review(json!([finding("中等問題二", "medium")])),
+        build("ruled 3\n"),
+        review(json!([finding("中等問題三", "medium")])),
+    ];
+    let done = site.drive(
+        outputs,
+        |site, step, question, text| match (step, question) {
+            (0, Question::FinalApproval(_)) => {
+                assert!(text.contains("另有 2 則不阻擋的審查意見"), "{text}");
+                assert!(text.contains("[low] 小建議"), "{text}");
+                assert!(text.contains("[medium] 中等問題三"), "{text}");
+                assert!(!text.contains("中等問題一") && !text.contains("中等問題二"));
+                site.decide(&json!("approve"));
+                true
+            }
+            _ => false,
+        },
+        1,
+    );
+    assert_eq!(
+        (attempts(&done, "build"), attempts(&done, "review")),
+        (3, 3)
+    );
+    let build = site.prompts(&done, "build");
+    assert!(build[1].contains("中等問題一") && !build[1].contains("小建議"));
+
+    let review = site.prompts(&done, "review");
+    assert!(!review[0].contains("## 前次審查"));
+    assert!(review[1].contains("中等問題一") && !review[1].contains("不再阻擋"));
+    assert!(review[2].contains("中等問題二") && review[2].contains("不再阻擋"));
+    assert!(review[2].contains("git diff"));
 }

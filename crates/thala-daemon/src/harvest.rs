@@ -2572,9 +2572,12 @@ pub(crate) fn build_evidence(
                     let (subject, required_surfaces, candidate_origin, verdict) = selection?;
                     (subject, candidate_origin, required_surfaces, verdict)
                 } else {
-                    let findings: Vec<Finding> =
-                        serde_json::from_value(payload.get("findings")?.clone()).ok()?;
+                    let findings = serde_json::from_value(payload.get("findings")?.clone()).ok()?;
                     let (subject, surfaces, candidate_origin) = evidence_source(facts, job)?;
+                    let failed = job.input.candidate_input.as_ref().map_or(0, |candidate| {
+                        thala_domain::review::failed_reviews(facts, candidate)
+                    });
+                    let findings = thala_domain::review::blocking_findings(findings, failed);
                     let required_surfaces = surfaces.surfaces.clone();
                     let verdict = if findings.is_empty() {
                         EvidenceVerdict::Pass

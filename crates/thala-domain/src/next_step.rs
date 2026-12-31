@@ -5768,7 +5768,7 @@ pub(crate) fn apply_authorization(
                     .unwrap_or(0)
                     .saturating_add(1);
                 let retry_exhausted = reconciled.retry_counts.get(&stage).copied().unwrap_or(0)
-                    >= facts.authorization.retry_limit;
+                    >= crate::retry::limit(facts, &stage);
                 let conflict_unchanged =
                     conflict_builder_unchanged_attempts(facts, reconciled, &stage, &input);
                 if conflict_unchanged
@@ -6837,11 +6837,22 @@ fn produce(
         }
     }
     actions.extend(scheduled.waits.into_iter().map(NextAction::Waiting));
+    // 等主 agent 決定期間不占用合併位置，讓後面的 claim 先合併。決定後重新排入。
+    if trace.queue_event.is_none()
+        && facts.merge_queue.position.is_some()
+        && trace
+            .removed
+            .iter()
+            .any(|(_, reason)| matches!(reason, BlockedReason::RetryExhausted(_)))
+    {
+        trace.queue_event = Some(MergeQueueEvent::ClaimNotReady(facts.claim.id.clone()));
+    }
     for (_, reason) in &trace.removed {
         actions.push(NextAction::Blocked {
             reason: reason.clone(),
         });
-        if facts.blocked_deadline_passed {
+        // 重試用完就是在等主 agent 決定，不必等期限。
+        if facts.blocked_deadline_passed || matches!(reason, BlockedReason::RetryExhausted(_)) {
             actions.push(NextAction::AskMainAgent(Question::ResolveBlocked(
                 reason.clone(),
             )));
@@ -9103,9 +9114,39 @@ fn reassign_excluded_model<'a>(facts: &'a ClaimFacts, stage: &Stage) -> Option<&
     other_can_take.then_some(failed_model)
 }
 
+const RETRY_MODEL_CHOSEN: &str = "重試用完後已指定其他模型";
+
+/// 重試用完後可以改用的模型：授權名單內、符合這個 stage 的資格，且不是最近一次使用的模型。
+pub fn retry_models(facts: &ClaimFacts, stage: &StageId) -> Vec<AgentModel> {
+    let Some(stage) = plan_review::stage_definition(facts, stage) else {
+        return Vec::new();
+    };
+    // 先前指定的模型只限制派工，不限制這次可以選哪個。
+    let mut open = facts.clone();
+    open.authorization = crate::child_claim::effective_authorization(facts).clone();
+    open.latest_authorization = None;
+    open.decisions
+        .retain(|decision| !crate::retry::is_grant(&decision.kind));
+    let last = facts
+        .jobs
+        .iter()
+        .filter(|job| job.stage == stage.id)
+        .max_by_key(|job| job.r#ref.attempt)
+        .map(|job| &job.agent_model);
+    open.authorization
+        .allowed_agent_models
+        .iter()
+        .filter(|model| Some(*model) != last && model_ineligible(&open, &stage, model).is_none())
+        .cloned()
+        .collect()
+}
+
 /// 模型不能接這個 stage 的資格原因（owner 停用、獨立性與 tier、策略、停派、pi 的 API 授權與預算）。
 /// 不看額度、限流、登入與格數；`reassign_excluded_model` 與退回的原模型判斷共用。
 fn model_ineligible(facts: &ClaimFacts, stage: &Stage, model: &AgentModel) -> Option<&'static str> {
+    if crate::retry::model(facts, &stage.id).is_some_and(|chosen| &chosen != model) {
+        return Some(RETRY_MODEL_CHOSEN);
+    }
     if crate::agent::harness_owner_disabled(facts, &model.harness) {
         return Some("owner 停用");
     }
@@ -9220,6 +9261,16 @@ fn model_selection_reason(
             };
         }
         Some((class, failed_attempt)) if class.recovery() == Recovery::Semantic => {
+            let failed = facts.jobs.iter().find(|job| job.r#ref == failed_attempt);
+            if let (Some(chosen), Some(failed)) = (crate::retry::model(facts, &stage.id), failed) {
+                if chosen != failed.agent_model {
+                    return ModelSelection {
+                        reassign_from: Some(failed.agent_model.clone()),
+                        why: Some(RETRY_MODEL_CHOSEN),
+                        ..ModelSelection::plain(ProduceReason::Reassign)
+                    };
+                }
+            }
             return ModelSelection::plain(ProduceReason::SemanticRepair { failed_attempt });
         }
         _ => {}
@@ -10145,6 +10196,10 @@ fn model_independent_for_stage(
     stage: &Stage,
     model: &AgentModel,
 ) -> bool {
+    // 重試用完後由主 agent 指定模型時，所有選模路徑只留下該模型。
+    if crate::retry::model(facts, &stage.id).is_some_and(|chosen| &chosen != model) {
+        return false;
+    }
     if let Some((_, planner)) = plan_review::plan_for_stage(facts, &stage.id) {
         return m5_tier_exclusion(facts, source, stage, model).is_none()
             && plan_review::independent(facts, &planner.agent_model, model);

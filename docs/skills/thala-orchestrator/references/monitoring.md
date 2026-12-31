@@ -12,6 +12,7 @@
 | `running_jobs`、`pending_launch` | 執行中與等待啟動的 job | 長時間停在 pending 時看 `launch_refusals` |
 | `launch_refusals` | 拒絕啟動的原因 | 見 `troubleshooting.md` |
 | `pending_answers`、`recent_answer_outcomes` | 已送出、Core 尚未處理的回答；最近回答的結果 | decide 後確認 outcome 是 `applied` |
+| `pauses` | 暫停或恢復請求，狀態為排隊中、等待目前步驟完成或已暫停 | 暫停期間不會有新派工或合併，確認是誰、為何暫停再恢復 |
 | `view_stale` | 投影落後全域序號 | 只是提示；要精確判斷時再讀一次 |
 
 結案的 claim 仍會出現在 status 清單中，`closed` 欄可能因舊投影而不準；以 `closure` 欄（或 store 的 closure_kind）為準。
@@ -25,13 +26,13 @@
 | 請主 agent 核准 ship candidate `<digest>` | 候選已形成、gate 已過 | 走 `approval-checklist.md` |
 | plan 的 sizing_not_green 且未授權拆分子 claim | planner 判定太大 | 見 `progression.md` 的「sizing 過大」 |
 | 請主 agent 核准 spec 變更 | reviewer 或 builder 認為 spec 有問題 | 讀審查意見；一律撤回後送 rN |
-| 目前受阻：job X 已達重試上限 | 重試耗盡 | 讀最後的 build／review 結果；撤回後依根因送 rN |
+| 待處理：job X 已達重試上限 | 等你決定，期間不占合併位置 | 依 `progression.md` 選擇再給幾次、換模型或撤回 |
 | 目前受阻：對抗審查已達 N 輪上限 | builder 與 reviewer 來回太多輪 | 讀審查意見找出卡點；撤回後送 rN |
 | 事故、隔離相關 | 隔離或安全事件 | 只能由 owner 裁決；先回報，不要自行解除 |
 
 ## 看細節
 
-- 審查意見與 build 摘要在 job 的結果裡。容器部署可用唯讀方式查 state DB（只讀、不鎖寫入），例如以 `sqlite3` 的 `mode=ro` 讀 `jobs` 與 `job_results`：build 的 `summary`、review 的 `findings`（含 `disposition`：`repair`、`re_review`、`spec_issue`）、planning 的 `tasks` 與 `planning_risk`。
+- 審查意見與 build 摘要在 job 的結果裡。可用唯讀方式查 state DB（只讀、不鎖寫入），例如以 `sqlite3` 的 `mode=ro` 讀 `jobs` 與 `job_results`：build 的 `summary`、review 的 `findings`（含 `disposition`：`repair`、`re_review`、`spec_issue`）、planning 的 `tasks` 與 `planning_risk`。
 - planner 的 `tasks` 數量是判斷 sizing 的依據（見 `progression.md`）。
 - ship candidate 的 commit 由 ref 取得：受管 repo 的 `refs/thala/ship/<claim>/<digest>`。以 status 顯示的 digest 解析，不要用猜的前綴對應別張 claim。
 

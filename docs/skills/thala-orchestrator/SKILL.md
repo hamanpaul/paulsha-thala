@@ -19,18 +19,23 @@ CLI 子命令的完整語意見 `thala-usage`；本 skill 只寫操作流程與�
 
 同一件工作只有一個主 agent。換手時把現況、規則與待辦寫成交接檔，新主 agent 先讀完再動手。
 
-## 命令對照（兩種部署）
+## 命令對照
 
-| 動作 | 直接部署 | 容器部署 |
-|---|---|---|
-| 查狀態 | `thala status [--claim C]` | `thala-ctl exec status [--claim C]` |
-| 送件 | `thala submit --file F` | `thala-ctl exec submit --file F`（F 為容器內可讀路徑） |
-| 回答／核准 | `thala decide --claim C --question N --answer A` | `thala-ctl exec decide ...` |
-| 撤回 | `thala cancel C --reason R` | `thala-ctl exec cancel C --reason R` |
-| 健康 | `thala doctor`；部署健康用部署的 health 入口 | `thala-ctl health`、`thala-ctl doctor` |
+直接部署與容器部署都用同一組命令。直接部署先將 `THALA_HOST_ENV` 指向該部署的 `ctl.env`。
+
+| 動作 | 命令 |
+|---|---|
+| 查狀態 | `thala-ctl exec status [--claim C]` |
+| 列出所有待答問題 | `thala-ctl exec decision-queue` |
+| 查單張的下一步與進度 | `thala-ctl exec next-step --claim C` |
+| 送件 | `thala-ctl exec submit --file F`（容器部署的 F 須為容器內可讀路徑） |
+| 回答／核准 | `thala-ctl exec decide --claim C --question N --answer A` |
+| 撤回 | `thala-ctl exec cancel C --reason R` |
+| 暫停、恢復 | `thala-ctl pause --claim C --reason R`、`thala-ctl resume --claim C`；整個 repo 改用 `--repo ID` |
+| 健康 | `thala-ctl health`、`thala-ctl doctor` |
 
 - `thala-ctl exec` 的輸出前面有一行結論（`OK thala 命令完成` 或 `REFUSED ...`），JSON 從第一個 `{` 開始。
-- 只執行你確定存在的子命令；不確定就讀 `thala-usage` 或原始碼，不要猜，也不要用 `help` 掃子命令。
+- 只執行你確定存在的子命令；不確定就查 [CLI 參考](../../cli.md)，不要猜。
 - 核准用的 AnswerRecord 是一個只含 `"approve"` 的 JSON 檔。
 
 ## 主循環

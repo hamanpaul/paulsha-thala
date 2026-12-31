@@ -97,6 +97,7 @@ pub enum AnswerRecord {
     Reject { reason: NonEmptyString },
     Select { candidate: CandidateId },
     Disposition { disposition: FindingDisposition },
+    Retry(crate::retry::RetryAnswerRecord),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,6 +115,10 @@ pub enum AnswerError {
     QuestionNotOpen,
     #[error("此問題不接受這種回答")]
     AnswerNotApplicable,
+    #[error("再給的重試次數須為 1 到 {}", crate::retry::MAX_ADDITIONAL)]
+    RetryCountOutOfRange,
+    #[error("指定的模型不在授權名單，或不符合這個 stage 的角色、等級、獨立性或調度策略")]
+    ModelNotAllowed,
     #[error("M3 不支援此問題的核准回答；可 reject，或以 submit 提交新版本")]
     Unsupported,
 }
@@ -274,6 +279,10 @@ pub fn decision_for_answer(
                     name: name.clone(),
                 })
             }
+            (
+                Q::ResolveBlocked(crate::next_step::BlockedReason::RetryExhausted(stage)),
+                AnswerRecord::Retry(answer),
+            ) => crate::retry::grant(facts, stage, answer),
             // R101-C2（F9）：這兩種耗盡次數只增不減、推導不讀 `BlockedResolved`，Approve 只會多記一筆
             // 無法前進的介入。已排入的 request（升級前或舊 view 送出）以「回答不適用」結清。
             (

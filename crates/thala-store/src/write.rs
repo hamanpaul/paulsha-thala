@@ -9662,7 +9662,12 @@ pub fn apply_answer_request_for_tick(
                             "applied"
                         }
                         Err(AnswerError::QuestionNotOpen) => "question_not_open",
-                        Err(AnswerError::AnswerNotApplicable) => "answer_not_applicable",
+                        // CLI 送出前已說明原因。這裡只會在送出後條件又改變時發生。
+                        Err(
+                            AnswerError::AnswerNotApplicable
+                            | AnswerError::RetryCountOutOfRange
+                            | AnswerError::ModelNotAllowed,
+                        ) => "answer_not_applicable",
                         Err(AnswerError::Unsupported) => "unsupported",
                     }
                 }

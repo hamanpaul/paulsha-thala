@@ -6,7 +6,7 @@ THALA_CTL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=thala-ctl.d/common.sh
 . "$THALA_CTL_DIR/thala-ctl.d/common.sh"
 for thala_ctl_file in "$THALA_CTL_DIR"/thala-ctl.d/*.sh; do
-  if [[ "${thala_ctl_file##*/}" == "direct.sh" || "${thala_ctl_file##*/}" == "upgrade-runtime.sh" || "${thala_ctl_file##*/}" == "rollback-runtime.sh" ]]; then
+  if [[ "${thala_ctl_file##*/}" == "direct.sh" || "${thala_ctl_file##*/}" == "upgrade-runtime.sh" || "${thala_ctl_file##*/}" == "rollback-runtime.sh" || "${thala_ctl_file##*/}" == "shared.sh" ]]; then
     thala_ctl_base="${thala_ctl_file##*/}"
   else
     thala_ctl_base="$(basename "$thala_ctl_file")"
@@ -22,14 +22,13 @@ unset thala_ctl_file thala_ctl_base
 thala_ctl_load_env
 
 thala_ctl_main_help() {
+  local commands='build preflight up down restart reload init-reset exec pause resume health logs sync-creds sync-skills seed-repo volume-key disk-guard doctor restore-backup'
   if thala_ctl_is_direct; then
-    printf '%s\n' 'OK thala-ctl <子命令>' '子命令：build preflight up down restart reload init-reset exec health logs sync-creds sync-skills seed-repo sync-target repo volume-key disk-guard doctor restore-backup upgrade-runtime rollback-runtime pause resume'
-    return
+    commands+=' repo sync-target upgrade-runtime rollback-runtime'
+  else
+    commands+=' exec-root replace upgrade-image rollback-image advance-target m5'
   fi
-  cat <<'EOF'
-OK thala-ctl <子命令>
-子命令：build preflight up down restart reload init-reset exec exec-root health logs sync-creds sync-skills seed-repo volume-key disk-guard doctor replace restore-backup advance-target upgrade-image rollback-image
-EOF
+  printf 'OK thala-ctl <子命令>\n子命令：%s\n' "$commands"
 }
 
 thala_ctl_wp11_stub() {
@@ -48,9 +47,9 @@ main() {
   shift || true
   case "${THALA_DEPLOYMENT:-container}" in
     container) case "$cmd" in repo|sync-target|upgrade-runtime|rollback-runtime) thala_ctl_usage "$cmd 不適用於容器部署";; esac ;;
-    direct)
+    direct|container-shared)
       case "$cmd" in
-        exec-root|replace|advance-target|m5|upgrade-image|rollback-image) thala_ctl_usage "$cmd 不適用於直接部署（同 UID）" ;;
+        exec-root|replace|advance-target|m5|upgrade-image|rollback-image) thala_ctl_usage "$cmd 不適用於同 UID 的部署" ;;
         help|-h|--help|build) ;;
         *) thala_ctl_direct_require_env ;;
       esac ;;

@@ -10,7 +10,7 @@
     "repository": {
       "url": "https://github.com/hamanpaul/paulsha-thala",
       "provider": "github",
-      "revision": "4316f601c3c3fb32796a71db4db081db32f2eb39"
+      "revision": "3cecd61659189a5bd18ef135e90221a56f1c098b"
     }
   },
   "participants": [
@@ -22,13 +22,18 @@
       "sources": [
         {
           "path": "crates/thala-daemon/src/github.rs",
-          "line": 326,
-          "end_line": 372
+          "line": 292,
+          "end_line": 338
         },
         {
           "path": "crates/thala-daemon/src/github.rs",
-          "line": 571,
-          "end_line": 622
+          "line": 570,
+          "end_line": 637
+        },
+        {
+          "path": "crates/thala-daemon/src/github/repos.rs",
+          "line": 31,
+          "end_line": 36
         }
       ]
     },
@@ -40,13 +45,13 @@
       "sources": [
         {
           "path": "crates/thala-daemon/src/github.rs",
-          "line": 118,
-          "end_line": 175
+          "line": 126,
+          "end_line": 183
         },
         {
           "path": "crates/thala-daemon/src/github.rs",
-          "line": 1040,
-          "end_line": 1084
+          "line": 1076,
+          "end_line": 1120
         }
       ]
     },
@@ -58,18 +63,18 @@
       "sources": [
         {
           "path": "crates/thala-daemon/src/agents/mod.rs",
-          "line": 96,
-          "end_line": 175
+          "line": 100,
+          "end_line": 247
         },
         {
           "path": "crates/thala-daemon/harness/claude.json",
           "line": 1,
-          "end_line": 32
+          "end_line": 33
         },
         {
           "path": "crates/thala-daemon/harness/codex.json",
           "line": 1,
-          "end_line": 42
+          "end_line": 43
         }
       ]
     },
@@ -81,13 +86,13 @@
       "sources": [
         {
           "path": "crates/thala-daemon/src/agents/mod.rs",
-          "line": 435,
-          "end_line": 505
+          "line": 514,
+          "end_line": 584
         },
         {
           "path": "crates/thala-daemon/src/wrapper.rs",
-          "line": 776,
-          "end_line": 835
+          "line": 789,
+          "end_line": 848
         }
       ]
     },
@@ -110,7 +115,7 @@
         {
           "path": "crates/thala-daemon/harness/agy.json",
           "line": 1,
-          "end_line": 87
+          "end_line": 91
         }
       ]
     },
@@ -122,13 +127,13 @@
       "sources": [
         {
           "path": "crates/thala-daemon/src/github.rs",
-          "line": 948,
-          "end_line": 1000
+          "line": 966,
+          "end_line": 1018
         },
         {
           "path": "crates/thala-store/src/facts.rs",
-          "line": 510,
-          "end_line": 536
+          "line": 619,
+          "end_line": 707
         }
       ]
     }
@@ -184,7 +189,7 @@
       "from": "wrapper-adapter",
       "to": "harness-table",
       "y": 464,
-      "label": "載入容器命令表並反序列化",
+      "label": "載入命令表並反序列化",
       "variant": "default"
     },
     {
@@ -200,7 +205,7 @@
       "from": "wrapper-adapter",
       "to": "agent-clis",
       "y": 580,
-      "label": "在租用 persona UID 下啟動容器內已安裝的目標 Agent CLI",
+      "label": "以該 job 的 UID 啟動選定的 Agent CLI",
       "variant": "default"
     },
     {

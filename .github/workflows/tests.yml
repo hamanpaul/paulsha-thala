@@ -330,6 +330,8 @@ jobs:
         run: bash docker/tests/wp4a1.sh thala-ci-release:${GITHUB_SHA} thala-ci-test:${GITHUB_SHA}
       - name: WP8 UID isolation and candidate-test fixtures
         run: bash docker/tests/wp8.sh thala-ci-release:${GITHUB_SHA} thala-ci-test:${GITHUB_SHA}
+      - name: 單一帳號容器與多 repo
+        run: bash docker/tests/m7_shared.sh thala-ci-release:${GITHUB_SHA}
 
   windows:
     runs-on: windows-latest

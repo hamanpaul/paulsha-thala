@@ -9,12 +9,12 @@
   },
   "repository": {
     "url": "https://github.com/hamanpaul/paulsha-thala",
-    "revision": "4316f601c3c3fb32796a71db4db081db32f2eb39"
+    "revision": "3cecd61659189a5bd18ef135e90221a56f1c098b"
   },
   "diagram_type": "sequence",
   "scope": {
     "includes": [
-      "定期探測容器內支援的五家外部 CLI（claude、codex、copilot、pi、agy）可用模型與額度（DiscoveryPool）。",
+      "定期探測支援的五家外部 CLI（claude、codex、copilot、pi、agy）可用模型與額度（DiscoveryPool）。",
       "派工前檢查持久 gate（DispatchGateReason：Drain、DiskCritical、ReleaseSwitch、IntakeClosed、HostDiskLow、DockerApiReachable），launch_allowed 只阻擋未關閉的非 IntakeClosed gate。",
       "依 builder／reviewer／adversary 角色與獨立性規則優先選用訂閱模型，耗盡時依授權進入 pi API fallback lane。"
     ],
@@ -35,16 +35,16 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 242,
-          "end_line": 299,
+          "line": 250,
+          "end_line": 307,
           "excerpt_sha256": "4797834f4e61e24e4ce52baa5d221713f2bacdf0360c93ad0650842f034739bb",
           "claim": "service_due_discoveries 更新探測快照。"
         },
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 1340,
-          "end_line": 1385,
-          "excerpt_sha256": "f4e090a39fedb6186f1e3fa6f220f52e818bc9905b1c5fa3a2aec03c088672f1",
+          "line": 1666,
+          "end_line": 1716,
+          "excerpt_sha256": "2417d28e4953d3abedef54d1f9fffa114815aee6585e415c31a93579a0381c8f",
           "claim": "derive_core_step_with_gate 結合gate狀態推導派工。"
         }
       ]
@@ -60,9 +60,9 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/gates.rs",
-          "line": 11,
-          "end_line": 40,
-          "excerpt_sha256": "e35e66c3fda2826bf9bc47d6d4c9fd4b23f7469a2ea8af24f630751ef7dc2c4c",
+          "line": 65,
+          "end_line": 94,
+          "excerpt_sha256": "3aab98fff56d5c91a0abb8779fed60ac08b172b3c8ecf30d5a8978c8f5c8c0b9",
           "claim": "dispatch_open 查詢並判定派工 gate是否開啟。"
         },
         {
@@ -85,15 +85,15 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/discovery.rs",
-          "line": 84,
-          "end_line": 145,
+          "line": 236,
+          "end_line": 297,
           "excerpt_sha256": "99bd89246294cd3eb6d8ff4c8ef00550ccd7de84900e7c9deb1c2faa5dff8f49",
           "claim": "DiscoveryPool 排程並執行 harness 探測任務。"
         },
         {
           "path": "crates/thala-daemon/src/agents/mod.rs",
-          "line": 61,
-          "end_line": 95,
+          "line": 65,
+          "end_line": 99,
           "excerpt_sha256": "1e8f761692cff2a1806e935a5504c4e58f6ae3a83d0a78ee96320a8a7e1ebb33",
           "claim": "HarnessAdapter 定義探測與啟動介面。"
         }
@@ -105,22 +105,29 @@
       "type": "backend",
       "sublabel": "authorize_and_schedule",
       "overview_component": "agent-dispatch",
-      "responsibility": "根據 stage 角色、Authorization 授權清單與模型獨立性要求，執行訂閱優先選型與 pi API fallback 判定。",
+      "responsibility": "根據 stage 角色、Authorization 授權清單與模型獨立性要求，執行訂閱優先選型與 pi API fallback 判定。啟用調度策略後，改依策略的模型順序、守門線與並行格數判定。",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/thala-domain/src/next_step.rs",
-          "line": 151,
-          "end_line": 210,
-          "excerpt_sha256": "cadeec4e83810b9515b52da98a81f1488f2a2041841e76a6d46b3ef95a3951d4",
+          "line": 153,
+          "end_line": 284,
+          "excerpt_sha256": "5beb2b2a89cb2f81fe95edbcb3119ee27ebd9c193911ee4bc50ca16b14057424",
           "claim": "authorize_and_schedule 執行授權核對與模型排程。"
         },
         {
           "path": "crates/thala-domain/src/next_step.rs",
-          "line": 352,
-          "end_line": 415,
+          "line": 426,
+          "end_line": 489,
           "excerpt_sha256": "5bbf427a37b9413aa3b258b37187360e210a27dfd07da9a404947a1ddc99d74f",
           "claim": "訂閱候選可用時優先選用，耗盡後才進 API lane。"
+        },
+        {
+          "path": "crates/thala-domain/src/scheduling.rs",
+          "line": 338,
+          "end_line": 367,
+          "excerpt_sha256": "ecbecfbae85c49305502ffb54c536e194fd51eed8b46512c06e3df2417062db8",
+          "claim": "調度策略依剩餘額度與到期時間決定並行格數。"
         }
       ]
     },
@@ -135,23 +142,23 @@
       "evidence": [
         {
           "path": "crates/thala-domain/src/budget.rs",
-          "line": 206,
-          "end_line": 265,
-          "excerpt_sha256": "2e27556afaf83a250a3710fc63b035213677425859abf132d93e417e3285b220",
+          "line": 255,
+          "end_line": 550,
+          "excerpt_sha256": "6dce264ad485d1e56c508ed0eaf335a25cf991e8d685465f1115b8dc3e37d216",
           "claim": "ledger_apply 套用額度預留與結算分錄。"
         },
         {
           "path": "crates/thala-domain/src/budget.rs",
-          "line": 338,
-          "end_line": 385,
-          "excerpt_sha256": "57cba5a20dd41f5240abdbf7d49a00bfd822848a4de515ad9d08bd8c2ba01232",
+          "line": 599,
+          "end_line": 667,
+          "excerpt_sha256": "5b9b00ea0e4b9d427023dce4181cc5998aed6cce713f2d7317bacdd2b2727de7",
           "claim": "sum_reservation 統計在途預留額度避免超發。"
         },
         {
           "path": "crates/thala-store/src/facts.rs",
-          "line": 1359,
-          "end_line": 1409,
-          "excerpt_sha256": "4ce45b7392b30d04601c6a4faf9db3c67c84e160d3846e9c52807f5dd44fcd2e",
+          "line": 1606,
+          "end_line": 1656,
+          "excerpt_sha256": "16e747056113fcd15fab95ec2d39466c0ccf330bafd0a7b6bfa9312f99ae466e",
           "claim": "load_slot_usage 讀取目前並行 slot 使用量。"
         }
       ]
@@ -162,14 +169,14 @@
       "id": "s01-probe-harnesses",
       "from": "core-dispatcher",
       "to": "discovery-pool",
-      "label": "定期排程探測容器內 claude／codex／copilot／pi／agy 可用模型與額度",
+      "label": "定期探測 claude／codex／copilot／pi／agy 可用模型與額度",
       "phase": "1. 探測可用 Harness 與檢查派工 gate",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 253,
-          "end_line": 304,
+          "line": 261,
+          "end_line": 312,
           "excerpt_sha256": "8a3b7691fbd541bd16252fee0ab6fbf29faa84cdd1bdae1309d4d4bf2d7b4ac6",
           "claim": "定期觸發到期 harness 的探測工作。"
         }
@@ -185,8 +192,8 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 315,
-          "end_line": 354,
+          "line": 323,
+          "end_line": 362,
           "excerpt_sha256": "8144d3380360db4b7ba645e4953db9db1fb1b39935c450e69e59631639fe09b2",
           "claim": "將探測結果持久化至 SQLite 供選型使用。"
         }
@@ -202,9 +209,9 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/gates.rs",
-          "line": 11,
-          "end_line": 35,
-          "excerpt_sha256": "b971bfbdee32ceebf9fcc8e70bc7b3fb868f9a916dd8009cab0508747b1d756c",
+          "line": 65,
+          "end_line": 89,
+          "excerpt_sha256": "ef2e411195e0c8cddb9bfe0e2a0ff1ca8a504c91ebc7953b33e122a39e1d26fb",
           "claim": "查詢持久派工 gate狀態。"
         }
       ]
@@ -236,9 +243,9 @@
       "evidence": [
         {
           "path": "crates/thala-store/src/facts.rs",
-          "line": 1359,
-          "end_line": 1409,
-          "excerpt_sha256": "4ce45b7392b30d04601c6a4faf9db3c67c84e160d3846e9c52807f5dd44fcd2e",
+          "line": 1606,
+          "end_line": 1656,
+          "excerpt_sha256": "16e747056113fcd15fab95ec2d39466c0ccf330bafd0a7b6bfa9312f99ae466e",
           "claim": "載入各 provider 的並行 slot 使用現況。"
         }
       ]
@@ -253,9 +260,9 @@
       "evidence": [
         {
           "path": "crates/thala-domain/src/budget.rs",
-          "line": 338,
-          "end_line": 385,
-          "excerpt_sha256": "57cba5a20dd41f5240abdbf7d49a00bfd822848a4de515ad9d08bd8c2ba01232",
+          "line": 599,
+          "end_line": 667,
+          "excerpt_sha256": "5b9b00ea0e4b9d427023dce4181cc5998aed6cce713f2d7317bacdd2b2727de7",
           "claim": "計算在途預留總和並排除自身重複計數。"
         }
       ]
@@ -270,8 +277,8 @@
       "evidence": [
         {
           "path": "crates/thala-domain/src/next_step.rs",
-          "line": 352,
-          "end_line": 415,
+          "line": 426,
+          "end_line": 489,
           "excerpt_sha256": "5bbf427a37b9413aa3b258b37187360e210a27dfd07da9a404947a1ddc99d74f",
           "claim": "優先使用訂閱模型，耗盡且符合守衛條件時切換 API lane。"
         }
@@ -288,9 +295,9 @@
       "evidence": [
         {
           "path": "crates/thala-domain/src/budget.rs",
-          "line": 206,
-          "end_line": 265,
-          "excerpt_sha256": "2e27556afaf83a250a3710fc63b035213677425859abf132d93e417e3285b220",
+          "line": 255,
+          "end_line": 550,
+          "excerpt_sha256": "6dce264ad485d1e56c508ed0eaf335a25cf991e8d685465f1115b8dc3e37d216",
           "claim": "於帳本寫入預留分錄。"
         }
       ]
@@ -305,9 +312,9 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 1340,
-          "end_line": 1385,
-          "excerpt_sha256": "f4e090a39fedb6186f1e3fa6f220f52e818bc9905b1c5fa3a2aec03c088672f1",
+          "line": 1666,
+          "end_line": 1716,
+          "excerpt_sha256": "2417d28e4953d3abedef54d1f9fffa114815aee6585e415c31a93579a0381c8f",
           "claim": "完成派工推導並落盤 ReadyJob。"
         }
       ]

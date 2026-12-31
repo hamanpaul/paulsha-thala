@@ -201,7 +201,7 @@ class Acceptance:
 
     def ctl2_and_missing_volume(self):
         listed = self.ctl('--help').split('子命令：')[1].strip().split()
-        expected = 'build preflight up down restart reload init-reset exec exec-root health logs sync-creds sync-skills seed-repo volume-key disk-guard doctor replace restore-backup advance-target upgrade-image rollback-image'.split()
+        expected = 'build preflight up down restart reload init-reset exec pause resume health logs sync-creds sync-skills seed-repo volume-key disk-guard doctor restore-backup exec-root replace upgrade-image rollback-image advance-target m5'.split()
         assert listed == expected
         for command in listed:
             self.ctl(command, '--help')

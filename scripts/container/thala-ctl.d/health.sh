@@ -93,6 +93,11 @@ thala_ctl_direct_logs() {
   local out=""
   local -a args=(--user -u "$THALA_DIRECT_UNIT" --no-pager)
   [[ -z "$since" ]] || args+=(--since "$since")
-  out="$(journalctl "${args[@]}" 2>&1)" || thala_ctl_failed "journalctl 失敗"
+  if thala_ctl_is_shared; then
+    args=("$(thala_ctl_shared_name)"); [[ -z "$since" ]] || args+=(--since "$since")
+    out="$(docker logs "${args[@]}" 2>&1)" || thala_ctl_failed "docker logs 失敗"
+  else
+    out="$(journalctl "${args[@]}" 2>&1)" || thala_ctl_failed "journalctl 失敗"
+  fi
   printf 'OK logs\n%s\n' "$out"
 }

@@ -10,7 +10,7 @@
     "repository": {
       "url": "https://github.com/hamanpaul/paulsha-thala",
       "provider": "github",
-      "revision": "4316f601c3c3fb32796a71db4db081db32f2eb39"
+      "revision": "3cecd61659189a5bd18ef135e90221a56f1c098b"
     }
   },
   "participants": [
@@ -22,13 +22,13 @@
       "sources": [
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 242,
-          "end_line": 299
+          "line": 250,
+          "end_line": 307
         },
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 1340,
-          "end_line": 1385
+          "line": 1666,
+          "end_line": 1716
         }
       ]
     },
@@ -40,8 +40,8 @@
       "sources": [
         {
           "path": "crates/thala-daemon/src/gates.rs",
-          "line": 11,
-          "end_line": 40
+          "line": 65,
+          "end_line": 94
         },
         {
           "path": "crates/thala-domain/src/release.rs",
@@ -58,13 +58,13 @@
       "sources": [
         {
           "path": "crates/thala-daemon/src/discovery.rs",
-          "line": 84,
-          "end_line": 145
+          "line": 236,
+          "end_line": 297
         },
         {
           "path": "crates/thala-daemon/src/agents/mod.rs",
-          "line": 61,
-          "end_line": 95
+          "line": 65,
+          "end_line": 99
         }
       ]
     },
@@ -76,13 +76,18 @@
       "sources": [
         {
           "path": "crates/thala-domain/src/next_step.rs",
-          "line": 151,
-          "end_line": 210
+          "line": 153,
+          "end_line": 284
         },
         {
           "path": "crates/thala-domain/src/next_step.rs",
-          "line": 352,
-          "end_line": 415
+          "line": 426,
+          "end_line": 489
+        },
+        {
+          "path": "crates/thala-domain/src/scheduling.rs",
+          "line": 338,
+          "end_line": 367
         }
       ]
     },
@@ -94,18 +99,18 @@
       "sources": [
         {
           "path": "crates/thala-domain/src/budget.rs",
-          "line": 206,
-          "end_line": 265
+          "line": 255,
+          "end_line": 550
         },
         {
           "path": "crates/thala-domain/src/budget.rs",
-          "line": 338,
-          "end_line": 385
+          "line": 599,
+          "end_line": 667
         },
         {
           "path": "crates/thala-store/src/facts.rs",
-          "line": 1359,
-          "end_line": 1409
+          "line": 1606,
+          "end_line": 1656
         }
       ]
     }
@@ -133,7 +138,7 @@
       "from": "core-dispatcher",
       "to": "discovery-pool",
       "y": 176,
-      "label": "定期排程探測容器內 claude／codex／copilot／pi／agy 可用模型與額度",
+      "label": "定期探測 claude／codex／copilot／pi／agy 可用模型與額度",
       "variant": "default"
     },
     {

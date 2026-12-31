@@ -2,7 +2,7 @@
 
 這份手冊適用於已完成安裝的 Linux 受管直接部署。原有 Rust repo 稱為 `alpha`，新增的 Python repo 稱為 `team/beta`。兩者沿用同一個 Core、SQLite、agent 與全域額度。各自有獨立的 checkout、gate 和依目標分支排序的 merge queue。只想更新程式而維持單 repo 時，保留原設定即可。
 
-**先確認適用範圍。** 容器部署仍維持單 repo。直接部署須為 `deployment=local`、`managed_release=true`、`same_uid_execution_enabled=true`。同帳號的 job 能讀取部署憑證和修改另一個 repo 的檔案，只納入可信任的專案。要以同 UID 派工，每張 claim 仍須有 `authorization.same_uid_opt_in=true`，最終核准前依 [M6 Q53](m6-spec.md) 在另一份 checkout 獨立重跑檢查。
+**先確認適用範圍。** 直接部署和[單一帳號容器](runbook/container-shared.md)都可管理多個 repo，多 UID 容器仍維持單 repo。設定須為 `deployment=local`、`managed_release=true`、`same_uid_execution_enabled=true`。同帳號的 job 能讀取部署憑證和修改另一個 repo 的檔案，只納入可信任的專案。要以同 UID 派工，每張 claim 仍須有 `authorization.same_uid_opt_in=true`，最終核准前依 [M6 Q53](m6-spec.md) 在另一份 checkout 獨立重跑檢查。
 
 ## 在服務執行中新增 repo
 
@@ -442,9 +442,9 @@ forge 查詢適用且啟用定期刷新時，`health` 會按每個 repo 的週�
 
 同步命令和 `submit` 都不會自行登記 gate。Core 下一輪處理該 repo、該目標分支的未結案 claim 時，從新 tip 讀取 `.thala/gates/*.json`，把新 revision 和來源 commit 寫入 `gates`。沒有這類 claim 就不會登記，也不會單獨要求核准。修改定義時須提高 revision，舊版和原 plan 的釘選仍保留。若新版為 `ship_required`，舊釘選未明示允許降版時，測試確認會重新規劃。受管同 UID 部署仍須依 [M6 Q53](m6-spec.md) 在另一份 checkout 獨立重驗。
 
-### 容器部署的手動程序
+### 多 UID 容器的手動程序
 
-容器的 Core 與 job 使用不同 UID，`sync-target` 會拒絕，容器自動同步留待後續。已獲授權的容器維運請依原手動程序操作。
+多 UID 容器的 Core 與 job 使用不同 UID，`sync-target` 會拒絕。已獲授權的容器維運請依原手動程序操作。
 
 1. 暫停外部寫入，執行 `thala-ctl exec drain --wait --timeout 600`，記下 `opened` 與 `opened_seq`。確認執行中的 job、未完成的 git 操作和 merge queue 都已清空。
 2. 以 Core UID 在受管 checkout 內記下目標舊值，將上游同名分支 fetch 到本次專用的暫存 ref。確認 `git merge-base --is-ancestor "$old" "$new"` 回傳 0。回傳 1 表示不能快轉，其他錯誤須先排查。

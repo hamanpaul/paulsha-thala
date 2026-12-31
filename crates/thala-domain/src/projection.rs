@@ -455,10 +455,18 @@ pub fn derived_view_for(
         // 完整步驟在受阻當下就顯示。到期後只補上回答無法解除的提示。
         let reason = match action {
             NextAction::Blocked { reason } => reason,
-            NextAction::AskMainAgent(Question::ResolveBlocked(BlockedReason::RetryExhausted(
-                _,
-            ))) => {
-                *label = "重試已耗盡，回答無法解除。可用 `thala cancel` 撤回。".into();
+            NextAction::AskMainAgent(
+                question @ Question::ResolveBlocked(BlockedReason::RetryExhausted(stage)),
+            ) => {
+                *label = question_label(question);
+                let models = next_step::retry_models(facts, stage);
+                if !models.is_empty() {
+                    let names = models
+                        .iter()
+                        .map(|model| format!("{}/{}", model.harness, model.model))
+                        .collect::<Vec<_>>();
+                    label.push_str(&format!("。可改用 {}", names.join("、")));
+                }
                 continue;
             }
             NextAction::AskMainAgent(Question::ResolveBlocked(
@@ -472,18 +480,13 @@ pub fn derived_view_for(
         let authorization = crate::child_claim::effective_authorization(facts);
         let stage = match reason {
             BlockedReason::RetryExhausted(stage) => {
-                let used = step
-                    .trace
-                    .reconciled
-                    .retry_counts
-                    .get(stage)
-                    .copied()
-                    .unwrap_or(0);
-                label.push_str(&format!(
-                    "，已用 {used} 次，上限 {} 次。{}",
-                    authorization.retry_limit,
+                let used = crate::retry::used(facts, stage);
+                *label = format!(
+                    "待處理：job {stage} 已達重試上限，已用 {used} 次，上限 {} 次。\
+                     可用 `thala decide` 選擇下一步，或修訂授權：{}",
+                    crate::retry::limit(facts, stage),
                     limit_hint(&facts.claim.id, "retry_limit", used)
-                ));
+                );
                 stage
             }
             BlockedReason::AdversarialReviewExhausted { rounds } => {
@@ -1294,15 +1297,13 @@ pub(crate) fn blocked_label(reason: &BlockedReason) -> String {
     }
 }
 
-/// R101-C（F9）：回答 Approve 也無法前進的問題不提供給主 agent。`RetryExhausted`、`AdversarialReviewExhausted` 的次數只增不減，
+/// R101-C（F9）：回答 Approve 也無法前進的問題不提供給主 agent。`AdversarialReviewExhausted` 的次數只增不減，
 /// 推導不讀 `BlockedResolved`，回答只會多一筆介入、同一個問題再出現；出口是撤回或 owner 提交新版授權
 /// （調高對應的重試或審查上限），所以只在投影（`questions` 與渲染文字）省略，推導與 `NextStep` 動作維持不變。
 fn question_is_offered(question: &Question) -> bool {
     !matches!(
         question,
-        Question::ResolveBlocked(
-            BlockedReason::RetryExhausted(_) | BlockedReason::AdversarialReviewExhausted { .. }
-        )
+        Question::ResolveBlocked(BlockedReason::AdversarialReviewExhausted { .. })
     ) && !matches!(
         question,
         Question::ResolveBlocked(reason) if next_step::authorization_revision_block(reason).is_some()
@@ -1314,8 +1315,7 @@ pub fn question_label(question: &Question) -> String {
     match question {
         Question::SplitPlan { .. } => "plan 的 sizing_not_green 且未授權拆分子 claim；請主 agent 拆分並撤回此 claim，或回答 approve 繼續原 plan（仍須通過適用的 plan review）".into(),
         Question::ResolveBlocked(BlockedReason::RetryExhausted(stage)) => format!(
-            "目前受阻：job {stage} 已達重試上限；重試已耗盡，回答無法解除。\
-             可撤回（`thala cancel`），或由 owner 以 `thala submit --revise-authorization` 調整授權的 retry_limit 後重新評估"
+            "job {stage} 的重試已用完，請決定下一步：用 `thala decide` 再給幾次或換模型，或用 `thala cancel` 撤回"
         ),
         Question::ResolveBlocked(BlockedReason::AdversarialReviewExhausted { rounds }) => format!(
             "目前受阻：對抗審查已達 {rounds} 輪上限；輪數不會減少，回答無法解除。\

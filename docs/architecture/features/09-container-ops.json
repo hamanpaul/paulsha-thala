@@ -10,7 +10,7 @@
     "repository": {
       "url": "https://github.com/hamanpaul/paulsha-thala",
       "provider": "github",
-      "revision": "4316f601c3c3fb32796a71db4db081db32f2eb39"
+      "revision": "3cecd61659189a5bd18ef135e90221a56f1c098b"
     }
   },
   "participants": [
@@ -22,18 +22,18 @@
       "sources": [
         {
           "path": "scripts/container/thala-ctl",
-          "line": 38,
-          "end_line": 102
+          "line": 46,
+          "end_line": 143
         },
         {
           "path": "scripts/container/thala-ctl.d/upgrade-image.sh",
-          "line": 113,
-          "end_line": 134
+          "line": 114,
+          "end_line": 135
         },
         {
           "path": "scripts/container/thala-ctl.d/rollback-image.sh",
-          "line": 116,
-          "end_line": 131
+          "line": 143,
+          "end_line": 167
         }
       ]
     },
@@ -45,8 +45,8 @@
       "sources": [
         {
           "path": "scripts/container/thala-ctl.d/ops-log.sh",
-          "line": 534,
-          "end_line": 596
+          "line": 567,
+          "end_line": 633
         },
         {
           "path": "crates/thala-domain/src/intervention.rs",
@@ -55,8 +55,8 @@
         },
         {
           "path": "crates/thala-domain/src/intervention.rs",
-          "line": 899,
-          "end_line": 915
+          "line": 907,
+          "end_line": 923
         }
       ]
     },
@@ -68,13 +68,13 @@
       "sources": [
         {
           "path": "crates/thala-init/src/main.rs",
-          "line": 148,
-          "end_line": 210
+          "line": 185,
+          "end_line": 247
         },
         {
           "path": "crates/thala-init/src/main.rs",
-          "line": 317,
-          "end_line": 386
+          "line": 354,
+          "end_line": 424
         }
       ]
     },
@@ -86,13 +86,13 @@
       "sources": [
         {
           "path": "crates/thala-daemon/src/bin/thala-daemon.rs",
-          "line": 151,
-          "end_line": 188
+          "line": 153,
+          "end_line": 194
         },
         {
           "path": "crates/thala-daemon/src/bin/thala-daemon.rs",
-          "line": 567,
-          "end_line": 620
+          "line": 756,
+          "end_line": 809
         }
       ]
     },
@@ -104,18 +104,18 @@
       "sources": [
         {
           "path": "crates/thala-daemon/src/release.rs",
-          "line": 1888,
-          "end_line": 1948
+          "line": 1970,
+          "end_line": 2030
         },
         {
           "path": "crates/thala-daemon/src/release.rs",
-          "line": 1950,
-          "end_line": 2005
+          "line": 2032,
+          "end_line": 2087
         },
         {
           "path": "crates/thala-daemon/src/release.rs",
-          "line": 356,
-          "end_line": 400
+          "line": 360,
+          "end_line": 405
         }
       ]
     },
@@ -127,8 +127,8 @@
       "sources": [
         {
           "path": "crates/thala-daemon/src/gates.rs",
-          "line": 27,
-          "end_line": 75
+          "line": 81,
+          "end_line": 129
         },
         {
           "path": "crates/thala-domain/src/release.rs",

@@ -5,11 +5,11 @@
     "id": "05-review-gates",
     "order": 5,
     "title": "審查與測試 gate",
-    "summary": "收割 builder commit 建立 Candidate，以無憑證測試 UID 執行本地 gate，並依授權的 IndependenceRequirement 排程與核驗 review／adversary 審查。"
+    "summary": "收割 builder commit 建立 Candidate，執行該 repo 的 gate，並依授權的 IndependenceRequirement 排程與核驗 review／adversary 審查。"
   },
   "repository": {
     "url": "https://github.com/hamanpaul/paulsha-thala",
-    "revision": "4316f601c3c3fb32796a71db4db081db32f2eb39"
+    "revision": "3cecd61659189a5bd18ef135e90221a56f1c098b"
   },
   "diagram_type": "sequence",
   "scope": {
@@ -34,15 +34,15 @@
       "evidence": [
         {
           "path": "crates/thala-domain/src/gate.rs",
-          "line": 15,
-          "end_line": 75,
-          "excerpt_sha256": "3537ad016dd0507c504ed8c724b88248c3432e7175029771216b48391a47e12e",
+          "line": 31,
+          "end_line": 85,
+          "excerpt_sha256": "7a14efa06126aae507ce39d598755d8f1832e3b7a06a3cb103804f05bba725e7",
           "claim": "Gate 與 ship_required_gate_ids 定義出貨必備 gate。"
         },
         {
           "path": "crates/thala-domain/src/plan.rs",
-          "line": 377,
-          "end_line": 420,
+          "line": 398,
+          "end_line": 441,
           "excerpt_sha256": "dd032840a02acce010e690e904092890add82f44f7e0ca63dc7f5c8667acc6d1",
           "claim": "validate_plan_review 驗證審查 stage 與生產 stage 的對應。"
         }
@@ -54,13 +54,13 @@
       "type": "backend",
       "sublabel": "gate_runner::run_gate",
       "overview_component": "review-gates",
-      "responsibility": "在 candidate_test 無憑證 UID 與隔離 worktree 下執行 .thala/gates/*.json 定義的測試與衛生檢查。",
+      "responsibility": "在隔離 worktree 執行目標分支上 .thala/gates/*.json 定義的測試，每個 repo 使用自己的 gate。容器部署以無憑證的 candidate_test UID 執行。",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/thala-daemon/src/gate_runner.rs",
-          "line": 555,
-          "end_line": 625,
+          "line": 580,
+          "end_line": 650,
           "excerpt_sha256": "1fc64059d72d329f3b47fddaf42cba499fe07fdad184c4521cdba4dd4fdaa760",
           "claim": "run_gate 執行釘選的本地測試 gate。"
         },
@@ -75,7 +75,7 @@
           "path": ".thala/gates/integration.json",
           "line": 1,
           "end_line": 15,
-          "excerpt_sha256": "ca18bc114df8f91810c74a1beea120202b8e1ce8956b79ab49c0b205a754faa6",
+          "excerpt_sha256": "3767a91683cafc38308917025643433c650f42ecbf1eb0a625fef0bc817ab9f3",
           "claim": "integration.json 定義整合測試命令契約。"
         }
       ]
@@ -91,15 +91,15 @@
       "evidence": [
         {
           "path": "crates/thala-domain/src/authorization.rs",
-          "line": 66,
-          "end_line": 72,
+          "line": 104,
+          "end_line": 110,
           "excerpt_sha256": "8f7b1d7fc18c8ec26899fbd26a7e23925c268d72eddcab6d0e41ff2231b39ae2",
           "claim": "IndependenceRequirement 定義 None、DifferentAgentModel 與 DifferentHarness。"
         },
         {
           "path": "crates/thala-domain/src/next_step.rs",
-          "line": 6246,
-          "end_line": 6278,
+          "line": 7363,
+          "end_line": 7395,
           "excerpt_sha256": "5fb3025ee4c1fbb74f16edb0320619f943175697c83036f75482c6176e1e6480",
           "claim": "None 不檢查獨立性；其餘分別比較完整 AgentModel 或 harness。"
         }
@@ -116,15 +116,15 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/harvest.rs",
-          "line": 48,
-          "end_line": 86,
-          "excerpt_sha256": "8576141f94c38282d15ea2dcc2e27afd2a3bb62a08689a91086725a415fb12cb",
+          "line": 47,
+          "end_line": 233,
+          "excerpt_sha256": "65bd79c9ec477e6e78110bfee504b79969f7de25f6eee216871d6ff63d8383e5",
           "claim": "harvest_ready_jobs 掃描並收割已結束的 attempt。"
         },
         {
           "path": "crates/thala-daemon/src/harvest.rs",
-          "line": 1586,
-          "end_line": 1643,
+          "line": 2008,
+          "end_line": 2065,
           "excerpt_sha256": "553b3409ee9772ae365c9778da6d00f8a9065b3925ccfeb2ae2f21d42f969f22",
           "claim": "prepare_harvest_evidence 解析並封裝驗證證據。"
         }
@@ -136,7 +136,7 @@
       "type": "database",
       "sublabel": "objects_import 驗包",
       "overview_component": "managed-repo",
-      "responsibility": "檢驗 attempt 私有物件目錄（拒絕 symlink、非法 alternate 與損毀物件），通過後才將 pack 發布至受管 /git 並建立 candidate ref。",
+      "responsibility": "檢驗 attempt 私有物件目錄（拒絕 symlink、非法 alternate 與損毀物件），通過後才將 pack 發布至受管 repo 並建立 candidate ref。",
       "basis": "observed",
       "evidence": [
         {
@@ -148,9 +148,9 @@
         },
         {
           "path": "crates/thala-daemon/src/harvest.rs",
-          "line": 666,
-          "end_line": 726,
-          "excerpt_sha256": "b898cf61a1c7fa4fd26b0c368cd16b53907e9a316363502ae9bf47bf3aa5e654",
+          "line": 973,
+          "end_line": 1054,
+          "excerpt_sha256": "9f5482fe6a84f4d305b391d15fba38c2f2b861da4c23057613f1cf1e811c26c0",
           "claim": "builder_candidate_at_harvest 建立對應的 Candidate 紀錄。"
         }
       ]
@@ -166,16 +166,16 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/harvest.rs",
-          "line": 1896,
-          "end_line": 1953,
-          "excerpt_sha256": "215ee39793406e1a555e08fc6a526274a92c430fe5c18e56ed94a15ff425f5de",
+          "line": 2315,
+          "end_line": 2387,
+          "excerpt_sha256": "53d7192c0aec5f00084ab596abe9107694453853af564558734e83d96d8c0681",
           "claim": "fill_gate_findings 整理 gate 測試診斷並寫入 store。"
         },
         {
           "path": "crates/thala-store/src/facts.rs",
-          "line": 573,
-          "end_line": 625,
-          "excerpt_sha256": "164aafe595826930da628d5c0bbfdf37062ff98c565103d2642b12e72be1c928",
+          "line": 744,
+          "end_line": 818,
+          "excerpt_sha256": "acbcc81f8e8e8320e4321d15f76c93ebd2e0cd7af87881e61312203d3eb712ec",
           "claim": "load_evidence 讀取候選版本已累積的驗證證據。"
         }
       ]
@@ -192,9 +192,9 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/harvest.rs",
-          "line": 48,
-          "end_line": 86,
-          "excerpt_sha256": "8576141f94c38282d15ea2dcc2e27afd2a3bb62a08689a91086725a415fb12cb",
+          "line": 47,
+          "end_line": 233,
+          "excerpt_sha256": "65bd79c9ec477e6e78110bfee504b79969f7de25f6eee216871d6ff63d8383e5",
           "claim": "掃描已結束並待收割的 job attempt。"
         }
       ]
@@ -226,9 +226,9 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/harvest.rs",
-          "line": 666,
-          "end_line": 726,
-          "excerpt_sha256": "b898cf61a1c7fa4fd26b0c368cd16b53907e9a316363502ae9bf47bf3aa5e654",
+          "line": 973,
+          "end_line": 1054,
+          "excerpt_sha256": "9f5482fe6a84f4d305b391d15fba38c2f2b861da4c23057613f1cf1e811c26c0",
           "claim": "建立 candidate 分支 ref 並落盤 Candidate。"
         }
       ]
@@ -237,21 +237,21 @@
       "id": "s04-schedule-gates",
       "from": "core-loop",
       "to": "gate-runner",
-      "label": "依 .thala/gates 契約啟動測試 UID",
+      "label": "依目標分支的 .thala/gates 啟動測試",
       "phase": "2. 執行本地測試 gate（Unit／Integration／Hygiene）",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/thala-domain/src/gate.rs",
-          "line": 73,
-          "end_line": 125,
-          "excerpt_sha256": "7811501960685c169fb46ea9089f77ac3192725a82aa11ad222e707be8ada61c",
+          "line": 83,
+          "end_line": 189,
+          "excerpt_sha256": "591b8dc73579f4b6f283ecd0ff0a9b3e70c15c4857cd256dc86f2b20b8606c15",
           "claim": "檢查必備 gate 與防止候選版本自修改 gate 定義。"
         },
         {
           "path": "crates/thala-daemon/src/gate_runner.rs",
-          "line": 555,
-          "end_line": 625,
+          "line": 580,
+          "end_line": 650,
           "excerpt_sha256": "1fc64059d72d329f3b47fddaf42cba499fe07fdad184c4521cdba4dd4fdaa760",
           "claim": "啟動本地 gate 驗證程序。"
         }
@@ -268,9 +268,9 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/gate_runner.rs",
-          "line": 717,
-          "end_line": 770,
-          "excerpt_sha256": "8ec868f546b7db6fd474ca4a257dd273d257919f5b088d3954d1e451e010f60c",
+          "line": 746,
+          "end_line": 800,
+          "excerpt_sha256": "d2d09a9ed6001267f09bde463b7073d74069d70b0158521d47edd717aaf1c2da",
           "claim": "在隔離 worktree 內執行測試命令並收集結果。"
         }
       ]
@@ -285,15 +285,15 @@
       "evidence": [
         {
           "path": "crates/thala-domain/src/authorization.rs",
-          "line": 66,
-          "end_line": 72,
+          "line": 104,
+          "end_line": 110,
           "excerpt_sha256": "8f7b1d7fc18c8ec26899fbd26a7e23925c268d72eddcab6d0e41ff2231b39ae2",
           "claim": "IndependenceRequirement 定義 None、DifferentAgentModel 與 DifferentHarness。"
         },
         {
           "path": "crates/thala-domain/src/next_step.rs",
-          "line": 6246,
-          "end_line": 6278,
+          "line": 7363,
+          "end_line": 7395,
           "excerpt_sha256": "5fb3025ee4c1fbb74f16edb0320619f943175697c83036f75482c6176e1e6480",
           "claim": "None 不檢查獨立性；其餘分別比較完整 AgentModel 或 harness。"
         }
@@ -310,9 +310,9 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/harvest.rs",
-          "line": 1896,
-          "end_line": 1953,
-          "excerpt_sha256": "215ee39793406e1a555e08fc6a526274a92c430fe5c18e56ed94a15ff425f5de",
+          "line": 2315,
+          "end_line": 2387,
+          "excerpt_sha256": "53d7192c0aec5f00084ab596abe9107694453853af564558734e83d96d8c0681",
           "claim": "解析審查與 gate 發現的問題項目。"
         }
       ]
@@ -327,8 +327,8 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/harvest.rs",
-          "line": 1586,
-          "end_line": 1643,
+          "line": 2008,
+          "end_line": 2065,
           "excerpt_sha256": "553b3409ee9772ae365c9778da6d00f8a9065b3925ccfeb2ae2f21d42f969f22",
           "claim": "落盤驗證 Evidence 供下一輪推導。"
         }

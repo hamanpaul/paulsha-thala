@@ -10,7 +10,7 @@
     "repository": {
       "url": "https://github.com/hamanpaul/paulsha-thala",
       "provider": "github",
-      "revision": "4316f601c3c3fb32796a71db4db081db32f2eb39"
+      "revision": "3cecd61659189a5bd18ef135e90221a56f1c098b"
     }
   },
   "participants": [
@@ -22,13 +22,13 @@
       "sources": [
         {
           "path": "scripts/container/thala-ctl",
-          "line": 75,
-          "end_line": 89
+          "line": 116,
+          "end_line": 130
         },
         {
           "path": "scripts/container/thala-ctl.d/m5-finalize.py",
-          "line": 52,
-          "end_line": 135
+          "line": 60,
+          "end_line": 143
         }
       ]
     },
@@ -45,8 +45,8 @@
         },
         {
           "path": "crates/thala-domain/src/measurement.rs",
-          "line": 35,
-          "end_line": 81
+          "line": 36,
+          "end_line": 82
         }
       ]
     },
@@ -58,13 +58,13 @@
       "sources": [
         {
           "path": "crates/thala-daemon/src/cli_m5/trial_envelope.rs",
-          "line": 71,
-          "end_line": 135
+          "line": 74,
+          "end_line": 138
         },
         {
           "path": "crates/thala-daemon/src/cli_m5/trial_envelope.rs",
-          "line": 542,
-          "end_line": 610
+          "line": 544,
+          "end_line": 621
         }
       ]
     },
@@ -76,13 +76,13 @@
       "sources": [
         {
           "path": "crates/thala-daemon/src/trial_sampler.rs",
-          "line": 74,
-          "end_line": 114
+          "line": 116,
+          "end_line": 156
         },
         {
           "path": "crates/thala-daemon/src/trial_sampler.rs",
-          "line": 691,
-          "end_line": 754
+          "line": 739,
+          "end_line": 802
         },
         {
           "path": "scripts/container/thala-ctl.d/capture-chain.py",
@@ -104,8 +104,8 @@
         },
         {
           "path": "scripts/container/thala-ctl.d/m5-finalize.py",
-          "line": 43,
-          "end_line": 59
+          "line": 51,
+          "end_line": 67
         }
       ]
     },
@@ -117,18 +117,18 @@
       "sources": [
         {
           "path": "crates/thala-store/src/write/m5.rs",
-          "line": 254,
-          "end_line": 320
+          "line": 262,
+          "end_line": 328
         },
         {
           "path": "crates/thala-domain/src/measurement.rs",
-          "line": 666,
-          "end_line": 729
+          "line": 675,
+          "end_line": 738
         },
         {
           "path": "crates/thala-store/src/write/m5.rs",
-          "line": 343,
-          "end_line": 395
+          "line": 351,
+          "end_line": 403
         }
       ]
     }

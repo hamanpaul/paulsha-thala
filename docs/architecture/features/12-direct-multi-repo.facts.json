@@ -1,0 +1,460 @@
+{
+  "schema_version": 1,
+  "document_type": "feature-facts",
+  "feature": {
+    "id": "12-direct-multi-repo",
+    "order": 12,
+    "title": "直接部署與多 repo",
+    "summary": "服務以部署帳號執行，共用一套 Core 與 SQLite 管理多個 repo。加入 repo、同步上游、暫停與恢復都不必停機，升級 runtime 才會短暫停止服務。"
+  },
+  "repository": {
+    "url": "https://github.com/hamanpaul/paulsha-thala",
+    "revision": "3cecd61659189a5bd18ef135e90221a56f1c098b"
+  },
+  "diagram_type": "sequence",
+  "scope": {
+    "includes": [
+      "同 UID 直接部署在服務執行中登記 repo，並由 daemon 與 Core 重新載入。",
+      "以 sync-target 將受管分支快轉到上游，期間只暫停該 repo。",
+      "暫停與恢復單張 claim 或整個 repo，請求排隊後由 Core 套用。",
+      "upgrade-runtime 排空、備份、切換與檢查的順序。"
+    ],
+    "excludes": [
+      "容器部署的升級，另見 09 容器營運與升級。pause／resume 在容器部署也能使用。",
+      "移除 repo 與退回舊版的細節，見多 repo 操作手冊。"
+    ]
+  },
+  "participants": [
+    {
+      "id": "operator",
+      "label": "操作者",
+      "sublabel": "thala-ctl",
+      "type": "frontend",
+      "overview_component": "container-ops",
+      "responsibility": "以部署帳號執行 thala-ctl，負責登記 repo、同步、暫停與升級。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "scripts/container/thala-ctl",
+          "line": 47,
+          "end_line": 68,
+          "excerpt_sha256": "8221737d2ef9f9389fe046e3b36eb0d248244a4032909752aab1daf6929f78b0",
+          "claim": "依部署方式分派子命令，repo、sync-target 與 upgrade-runtime 只適用於直接部署。"
+        }
+      ]
+    },
+    {
+      "id": "repo-config",
+      "label": "repo 登記",
+      "sublabel": "daemon.json 的 repos",
+      "type": "database",
+      "overview_component": "managed-repo",
+      "responsibility": "記錄每個 repo 的識別、checkout 與目標分支，換檔前保留原設定。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/cli/repo/linux.rs",
+          "line": 268,
+          "end_line": 309,
+          "excerpt_sha256": "a390b30f73ec27df88367045d3cf41c6fff92c78cd1baac8b64af0bad7cfeb1e",
+          "claim": "以原子換檔發布新的 repo 清單。"
+        },
+        {
+          "path": "crates/thala-daemon/src/config.rs",
+          "line": 239,
+          "end_line": 294,
+          "excerpt_sha256": "1e335eb983373a3dbe1d55f38648c7d52e7d547482f3a962e55f23ccc0c4d113",
+          "claim": "核對 repo 清單的識別與目錄不重複、不互相包含。"
+        }
+      ]
+    },
+    {
+      "id": "managed-repos",
+      "label": "受管 repo",
+      "sublabel": "每個 repo 一份 checkout",
+      "type": "database",
+      "overview_component": "managed-repo",
+      "responsibility": "各 repo 的 checkout、目標分支與 gate。Thala 在此合併，不推送到 GitHub。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/cli/repo/linux/add.rs",
+          "line": 54,
+          "end_line": 97,
+          "excerpt_sha256": "c36f119b6b7909f1d4ba276a72269fdf55163d21203b00018e06a01cdc74e94b",
+          "claim": "以 seed-repo 種入新 repo 的 checkout。"
+        },
+        {
+          "path": "crates/thala-daemon/src/cli/sync_target.rs",
+          "line": 253,
+          "end_line": 286,
+          "excerpt_sha256": "0eafba74b8f64e5897197d6cbfa1b5dbe73cfc6b3e5cb7b3dd58604d0ae0844f",
+          "claim": "以舊 tip 為條件快轉目標分支。"
+        }
+      ]
+    },
+    {
+      "id": "daemon-core",
+      "label": "daemon 與 Core",
+      "sublabel": "共用一套服務",
+      "type": "backend",
+      "overview_component": "planning-next-step",
+      "responsibility": "由 systemd user unit 啟動，每輪檢查設定變更、收取結果並推導下一步。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/bin/thala-daemon.rs",
+          "line": 1663,
+          "end_line": 1696,
+          "excerpt_sha256": "a386b8cf0496eb004851e783b8045c3d0992c8aadaa787fa89bbc7fc433c5da2",
+          "claim": "容器部署必須分離 UID，條件不足就拒絕啟動。直接部署可明確選擇以同一個非 root 帳號執行。"
+        },
+        {
+          "path": "crates/thala-daemon/src/repo_reload.rs",
+          "line": 109,
+          "end_line": 173,
+          "excerpt_sha256": "b2acb74699249bc44a7b68af3799357e0944c42f171171bef9469ba8236ea14f",
+          "claim": "偵測設定檔變更後重讀 repo 清單，不必重啟。"
+        }
+      ]
+    },
+    {
+      "id": "sqlite-store",
+      "label": "SQLite 狀態庫",
+      "sublabel": "所有 repo 共用",
+      "type": "database",
+      "overview_component": "state-audit",
+      "responsibility": "保存所有 repo 的 claim、額度、暫停紀錄與派工閘門。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-store/src/write/pauses.rs",
+          "line": 193,
+          "end_line": 261,
+          "excerpt_sha256": "17aeb970e56f14932267122517c8b04702c013b6e3752deae5d6f0d3c541f782",
+          "claim": "把暫停或恢復請求寫入佇列。"
+        },
+        {
+          "path": "crates/thala-store/src/write/pauses.rs",
+          "line": 274,
+          "end_line": 329,
+          "excerpt_sha256": "91f4d90a4a8491611056ad103c86f6e1aff9e1a6c1f90d46ce3ed08bac4d5a59",
+          "claim": "依序套用排隊中的請求。"
+        }
+      ]
+    },
+    {
+      "id": "runtime-unit",
+      "label": "runtime 與服務",
+      "sublabel": "systemd user unit",
+      "type": "backend",
+      "overview_component": "daemon-supervisor",
+      "responsibility": "從 image 匯出的 runtime，由 current 連結指向使用中的版本，以 systemd user unit 執行。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "scripts/direct/user-unit.py",
+          "line": 90,
+          "end_line": 117,
+          "excerpt_sha256": "c86835192cbcc805a75562f8200ed8b2ea9579b91502841e17123c4f5c62c43e",
+          "claim": "user unit 固定從 runtimes/current 啟動。"
+        },
+        {
+          "path": "scripts/container/thala-ctl.d/upgrade-runtime.sh",
+          "line": 15,
+          "end_line": 21,
+          "excerpt_sha256": "7bc26985c3387eb92cf1739d88fe3571a24628f98b9ba37b7db748d676852f5b",
+          "claim": "升級前匯出並驗證新 runtime。"
+        }
+      ]
+    }
+  ],
+  "steps": [
+    {
+      "id": "s01-repo-add",
+      "from": "operator",
+      "to": "managed-repos",
+      "label": "repo add：種入 checkout 並核對來源的分支",
+      "phase": "1. 在服務執行中加入 repo",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/cli/repo/linux/add.rs",
+          "line": 137,
+          "end_line": 175,
+          "excerpt_sha256": "34f87df90e1d3bad6220ed2fe6e352c4c84dbaa67b53b9f76c2a233ab3b62489",
+          "claim": "repo add 沿用既有設定，首次轉成 repo 清單。"
+        },
+        {
+          "path": "crates/thala-daemon/src/cli/repo/linux/add.rs",
+          "line": 54,
+          "end_line": 97,
+          "excerpt_sha256": "c36f119b6b7909f1d4ba276a72269fdf55163d21203b00018e06a01cdc74e94b",
+          "claim": "以 seed-repo 種入新 repo 的 checkout。"
+        }
+      ]
+    },
+    {
+      "id": "s02-publish",
+      "from": "operator",
+      "to": "repo-config",
+      "label": "寫入新的 repo 清單，保留原設定",
+      "phase": "1. 在服務執行中加入 repo",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/cli/repo/linux.rs",
+          "line": 268,
+          "end_line": 309,
+          "excerpt_sha256": "a390b30f73ec27df88367045d3cf41c6fff92c78cd1baac8b64af0bad7cfeb1e",
+          "claim": "以原子換檔發布新的 repo 清單。"
+        }
+      ]
+    },
+    {
+      "id": "s03-reload",
+      "from": "repo-config",
+      "to": "daemon-core",
+      "label": "daemon 與 Core 在下一輪載入，不中斷執行中的 job",
+      "phase": "1. 在服務執行中加入 repo",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/bin/thala-daemon.rs",
+          "line": 750,
+          "end_line": 755,
+          "excerpt_sha256": "c7031a7a3eeb10de71149109c85faa3b2ee9fb727efb0aa31853dfc9f5771e40",
+          "claim": "daemon 每輪檢查 repo 清單是否變更。"
+        },
+        {
+          "path": "crates/thala-daemon/src/core_loop.rs",
+          "line": 158,
+          "end_line": 161,
+          "excerpt_sha256": "e61876bc50135beca2beae79b8af1cd2fcdbb3bc47dd51d56e677418f8de5829",
+          "claim": "Core 每輪檢查 repo 清單是否變更。"
+        }
+      ]
+    },
+    {
+      "id": "s04-list",
+      "from": "daemon-core",
+      "to": "operator",
+      "label": "repo list 顯示已載入與可否派工",
+      "phase": "1. 在服務執行中加入 repo",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/cli/repo/linux.rs",
+          "line": 163,
+          "end_line": 254,
+          "excerpt_sha256": "dd092f9ea4121014c5c7fc89b1d091c8b7f739bf69d3b01bb525dfdf35c89294",
+          "claim": "列出每個 repo 的載入狀態、分支與可否派工。"
+        }
+      ]
+    },
+    {
+      "id": "s05-sync-lock",
+      "from": "operator",
+      "to": "daemon-core",
+      "label": "sync-target：鎖定該 repo，等執行中的 job 收取完成",
+      "phase": "2. 同步上游分支",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/cli/sync_target.rs",
+          "line": 87,
+          "end_line": 93,
+          "excerpt_sha256": "559b6739bb241baa7902abc702f4ca2d663c91afb799940803a13c747e09d2e7",
+          "claim": "取得該 repo 的鎖並等待排空。"
+        },
+        {
+          "path": "crates/thala-daemon/src/cli/sync_target.rs",
+          "line": 208,
+          "end_line": 225,
+          "excerpt_sha256": "7ee26c5e54fdb25b51e52a27dd165f0d9a88ee6b6eaddee9d68bcaa2b2261d45",
+          "claim": "等待該 repo 沒有執行中的 job、未完成的 git 操作與合併佇列。"
+        }
+      ],
+      "note": "只影響這個 repo，其他 repo 照常派工與合併"
+    },
+    {
+      "id": "s06-sync-advance",
+      "from": "operator",
+      "to": "managed-repos",
+      "label": "抓取上游，確認可快轉後更新分支",
+      "phase": "2. 同步上游分支",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/cli/sync_target.rs",
+          "line": 253,
+          "end_line": 286,
+          "excerpt_sha256": "0eafba74b8f64e5897197d6cbfa1b5dbe73cfc6b3e5cb7b3dd58604d0ae0844f",
+          "claim": "以舊 tip 為條件快轉目標分支。"
+        }
+      ],
+      "condition": "若已分岔則停止並列出兩端差異，不覆寫本地提交"
+    },
+    {
+      "id": "s07-sync-verify",
+      "from": "managed-repos",
+      "to": "operator",
+      "label": "檢查物件庫與權限，通過才恢復該 repo",
+      "phase": "2. 同步上游分支",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/cli/sync_target.rs",
+          "line": 171,
+          "end_line": 181,
+          "excerpt_sha256": "98269a51e08109fbf19d10e68b24ce271237415681352f05740b425ba6ac5aea",
+          "claim": "無論快轉成功與否都檢查物件庫，通過才移除暫停標記。"
+        }
+      ]
+    },
+    {
+      "id": "s08-pause",
+      "from": "operator",
+      "to": "sqlite-store",
+      "label": "pause：寫入暫停請求與理由",
+      "phase": "3. 暫停與恢復",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/cli/pause.rs",
+          "line": 134,
+          "end_line": 142,
+          "excerpt_sha256": "37a2681ecd03331bc110b41e4c6d575b26eea29ce4a46e15f12fd3b1ead49318",
+          "claim": "CLI 寫入暫停請求。"
+        },
+        {
+          "path": "crates/thala-store/src/write/pauses.rs",
+          "line": 166,
+          "end_line": 181,
+          "excerpt_sha256": "587ffd5583d9163fb36492cdda66b04c9d64ba5ea20f3fea86007b1b9c7a3344",
+          "claim": "暫停請求寫入資料庫。"
+        }
+      ],
+      "note": "可指定一張 claim 或整個 repo，恢復用 resume 走同一條路"
+    },
+    {
+      "id": "s09-apply",
+      "from": "daemon-core",
+      "to": "sqlite-store",
+      "label": "收取本輪結果後，依序套用請求",
+      "phase": "3. 暫停與恢復",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/core_loop.rs",
+          "line": 628,
+          "end_line": 637,
+          "excerpt_sha256": "20743231a834d887ac0049d293dd0fee962e62444c2cdafa7fc57a5b28fa8596",
+          "claim": "收取結果後套用排隊中的暫停與恢復，下一輪推導起生效。"
+        }
+      ],
+      "note": "執行中的步驟照常完成，未啟動的預留會釋放，並讓出合併位置"
+    },
+    {
+      "id": "s10-paused",
+      "from": "sqlite-store",
+      "to": "operator",
+      "label": "status 與 next-step 顯示排隊中、等待中或已暫停",
+      "phase": "3. 暫停與恢復",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/thala-daemon/src/cli/pause.rs",
+          "line": 85,
+          "end_line": 91,
+          "excerpt_sha256": "ba31a916b97bd1419c3183e5f62f7a77e6ee0d361ad0e8c3dc80fd2daeefda00",
+          "claim": "三種暫停狀態。"
+        }
+      ]
+    },
+    {
+      "id": "s11-export",
+      "from": "operator",
+      "to": "runtime-unit",
+      "label": "upgrade-runtime：匯出並驗證新 runtime",
+      "phase": "4. 升級 runtime",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "scripts/container/thala-ctl.d/upgrade-runtime.sh",
+          "line": 15,
+          "end_line": 21,
+          "excerpt_sha256": "7bc26985c3387eb92cf1739d88fe3571a24628f98b9ba37b7db748d676852f5b",
+          "claim": "升級前匯出並驗證新 runtime。"
+        }
+      ]
+    },
+    {
+      "id": "s12-drain-backup",
+      "from": "operator",
+      "to": "sqlite-store",
+      "label": "停止新派工並排空，備份資料庫",
+      "phase": "4. 升級 runtime",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "scripts/container/thala-ctl.d/upgrade-runtime.sh",
+          "line": 43,
+          "end_line": 45,
+          "excerpt_sha256": "76e03a58ffe2c839bb83c09346f1a1ab8afe40dff116f220531922a452434b13",
+          "claim": "升級前開啟 Drain 並等待排空。"
+        },
+        {
+          "path": "scripts/container/thala-ctl.d/upgrade-runtime.sh",
+          "line": 65,
+          "end_line": 67,
+          "excerpt_sha256": "ca306f71ca827debe793b42c36829c62778aab5ddb0431fffaf98458b9e337d4",
+          "claim": "停止服務前備份資料庫並寫入升級紀錄。"
+        }
+      ]
+    },
+    {
+      "id": "s13-switch",
+      "from": "operator",
+      "to": "runtime-unit",
+      "label": "停止服務、切換 current，再啟動",
+      "phase": "4. 升級 runtime",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "scripts/container/thala-ctl.d/upgrade-runtime.sh",
+          "line": 69,
+          "end_line": 73,
+          "excerpt_sha256": "dbd3076dc59a3b292c799569752367401d082a05732edcaa03c77faa7d3c36b7",
+          "claim": "停止服務，切換 runtime 後重新啟動。"
+        }
+      ]
+    },
+    {
+      "id": "s14-check",
+      "from": "runtime-unit",
+      "to": "operator",
+      "label": "doctor 通過後恢復派工",
+      "phase": "4. 升級 runtime",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "scripts/container/thala-ctl.d/upgrade-runtime.sh",
+          "line": 74,
+          "end_line": 92,
+          "excerpt_sha256": "9e07d384f4a87ddc32c95856c210ee0a719b85c37c884ab2a4aaaaee7820e7f0",
+          "claim": "doctor 通過才重開本次建立的 Drain。"
+        }
+      ],
+      "condition": "若失敗則保留 Drain 與備份，由操作者決定是否 rollback-runtime"
+    }
+  ],
+  "unknowns": [
+    {
+      "id": "static-inspection-only",
+      "question": "本頁依原始碼核對，沒有列出各步驟的實際耗時。",
+      "impact": "停機長度取決於資料庫大小與執行中的 job。"
+    }
+  ],
+  "conflicts": []
+}

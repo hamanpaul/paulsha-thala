@@ -30,25 +30,25 @@ pub(crate) const NOT_IMPLEMENTED: &str = "尚未實作";
 pub(crate) enum M4Command {
     #[command(about = "初始化容器部署（尚未實作）", hide = true)]
     Setup(setup::SetupArgs),
-    #[command(about = "排空並暫停派工（尚未實作）", hide = true)]
+    #[command(about = "停止新派工並等待排空", hide = true)]
     Drain(drain::DrainArgs),
-    #[command(about = "開放或關閉 intake（尚未實作）", hide = true)]
+    #[command(about = "開放或停止收件", hide = true)]
     Intake(intake::IntakeArgs),
     #[command(about = "release 安裝、相容判定與採用管理")]
     Release(Deferred<release::ReleaseArgs>),
-    #[command(about = "API budget 管理（尚未實作）", hide = true)]
+    #[command(about = "pi API budget 管理", hide = true)]
     Budget(budget::BudgetArgs),
-    #[command(about = "retention 與 log 管理（尚未實作）", hide = true)]
+    #[command(about = "預覽可清理的項目", hide = true)]
     Retention(retention::RetentionArgs),
-    #[command(about = "forge 狀態（尚未實作）", hide = true)]
+    #[command(about = "查看 GitHub 查詢狀態", hide = true)]
     Forge(forge::ForgeArgs),
     #[command(about = "容器健康判定")]
     Health(health::HealthArgs),
     #[command(about = "管理性檢查與修復")]
     Admin(Deferred<admin::AdminArgs>),
-    #[command(about = "volume 身分與還原（尚未實作）", hide = true)]
+    #[command(about = "還原備份與認領容器 volume", hide = true)]
     Volume(volume::VolumeArgs),
-    #[command(about = "還原備份（尚未實作）", hide = true)]
+    #[command(about = "提示改用 volume restore-backup", hide = true)]
     Restore(restore::RestoreArgs),
 }
 

@@ -10,7 +10,7 @@
     "repository": {
       "url": "https://github.com/hamanpaul/paulsha-thala",
       "provider": "github",
-      "revision": "4316f601c3c3fb32796a71db4db081db32f2eb39"
+      "revision": "3cecd61659189a5bd18ef135e90221a56f1c098b"
     }
   },
   "participants": [
@@ -27,8 +27,8 @@
         },
         {
           "path": "crates/thala-daemon/src/cli.rs",
-          "line": 85,
-          "end_line": 134
+          "line": 144,
+          "end_line": 207
         }
       ]
     },
@@ -40,13 +40,18 @@
       "sources": [
         {
           "path": "crates/thala-daemon/src/cli.rs",
-          "line": 684,
-          "end_line": 747
+          "line": 1003,
+          "end_line": 1107
         },
         {
           "path": "crates/thala-daemon/src/cli.rs",
-          "line": 846,
-          "end_line": 905
+          "line": 1262,
+          "end_line": 1321
+        },
+        {
+          "path": "crates/thala-daemon/src/cli/submit_template.rs",
+          "line": 102,
+          "end_line": 129
         }
       ]
     },
@@ -58,13 +63,13 @@
       "sources": [
         {
           "path": "crates/thala-daemon/src/cli.rs",
-          "line": 762,
-          "end_line": 815
+          "line": 1155,
+          "end_line": 1208
         },
         {
           "path": "crates/thala-domain/src/measurement.rs",
-          "line": 467,
-          "end_line": 519
+          "line": 475,
+          "end_line": 527
         }
       ]
     },
@@ -81,8 +86,8 @@
         },
         {
           "path": "crates/thala-store/src/write.rs",
-          "line": 551,
-          "end_line": 565
+          "line": 693,
+          "end_line": 707
         }
       ]
     },
@@ -94,8 +99,8 @@
       "sources": [
         {
           "path": "crates/thala-store/src/write/m5.rs",
-          "line": 159,
-          "end_line": 219
+          "line": 167,
+          "end_line": 227
         },
         {
           "path": "crates/thala-domain/src/claim.rs",
@@ -112,13 +117,13 @@
       "sources": [
         {
           "path": "crates/thala-daemon/src/github.rs",
-          "line": 475,
-          "end_line": 522
+          "line": 448,
+          "end_line": 521
         },
         {
           "path": "crates/thala-daemon/src/github.rs",
-          "line": 813,
-          "end_line": 855
+          "line": 831,
+          "end_line": 873
         }
       ]
     }

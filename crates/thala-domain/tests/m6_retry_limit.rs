@@ -330,7 +330,15 @@ mod blocked_resume {
     fn guidance(facts: &ClaimFacts) -> String {
         let step = step(facts);
         let view = thala_domain::projection::derived_view_for(&step, facts, &facts.workflow, 10);
-        assert!(view.questions.is_empty(), "{:?}", view.questions);
+        // 只有重試用完會等主 agent 決定。
+        assert!(
+            view.questions.iter().all(|question| matches!(
+                question,
+                thala_domain::next_step::Question::ResolveBlocked(BlockedReason::RetryExhausted(_))
+            )),
+            "{:?}",
+            view.questions
+        );
         view.rendered.actions.join(" ")
     }
 

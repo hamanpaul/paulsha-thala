@@ -10,7 +10,7 @@
     "repository": {
       "url": "https://github.com/hamanpaul/paulsha-thala",
       "provider": "github",
-      "revision": "4316f601c3c3fb32796a71db4db081db32f2eb39"
+      "revision": "3cecd61659189a5bd18ef135e90221a56f1c098b"
     }
   },
   "participants": [
@@ -27,13 +27,13 @@
         },
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 386,
-          "end_line": 445
+          "line": 394,
+          "end_line": 607
         },
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 1350,
-          "end_line": 1361
+          "line": 1677,
+          "end_line": 1695
         }
       ]
     },
@@ -45,13 +45,13 @@
       "sources": [
         {
           "path": "crates/thala-store/src/facts.rs",
-          "line": 1248,
-          "end_line": 1281
+          "line": 1497,
+          "end_line": 1530
         },
         {
           "path": "crates/thala-store/src/write.rs",
-          "line": 185,
-          "end_line": 215
+          "line": 219,
+          "end_line": 293
         }
       ]
     },
@@ -69,12 +69,12 @@
         {
           "path": "crates/thala-domain/src/plan.rs",
           "line": 199,
-          "end_line": 218
+          "end_line": 225
         },
         {
           "path": "crates/thala-domain/src/plan.rs",
-          "line": 410,
-          "end_line": 470
+          "line": 431,
+          "end_line": 491
         }
       ]
     },
@@ -86,13 +86,13 @@
       "sources": [
         {
           "path": "crates/thala-domain/src/next_step.rs",
-          "line": 1688,
-          "end_line": 1730
+          "line": 1880,
+          "end_line": 1932
         },
         {
           "path": "crates/thala-domain/src/next_step.rs",
-          "line": 2113,
-          "end_line": 2129
+          "line": 2327,
+          "end_line": 2352
         }
       ]
     },
@@ -132,13 +132,13 @@
         },
         {
           "path": "crates/thala-domain/src/next_step.rs",
-          "line": 6504,
-          "end_line": 6539
+          "line": 7805,
+          "end_line": 7840
         },
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 955,
-          "end_line": 961
+          "line": 1234,
+          "end_line": 1240
         }
       ]
     }
@@ -168,7 +168,7 @@
       "y": 176,
       "label": "每輪 tick 載入開放 claim 的 ClaimFacts",
       "variant": "default",
-      "note": "全自動迴圈：不保存跨輪記憶體狀態，每次皆從 SQLite 重建"
+      "note": "不保存跨輪狀態，每次都從 SQLite 重建。已暫停的 claim 只保存成果，不往下推導"
     },
     {
       "id": "s02-return-facts",

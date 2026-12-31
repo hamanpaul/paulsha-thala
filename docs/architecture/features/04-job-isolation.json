@@ -3,14 +3,14 @@
   "diagram_type": "sequence",
   "meta": {
     "title": "thala｜04 Job 執行與隔離",
-    "subtitle": "為每個 job attempt 配置獨立 persona UID、隔離 worktree 與短效憑證，通過啟動前隔離 probe後以 job-wrapper 降權執行，結束後清場並撤銷憑證。",
+    "subtitle": "為每個 job attempt 準備獨立 worktree 與短效憑證，檢查通過才啟動 job-wrapper，結束後清場並撤銷憑證。容器部署另租用獨立 UID，同 UID 直接部署則共用部署帳號。",
     "locale": "zh-TW",
     "output": "docs/architecture/features/04-job-isolation.html",
     "quality_profile": "showcase",
     "repository": {
       "url": "https://github.com/hamanpaul/paulsha-thala",
       "provider": "github",
-      "revision": "4316f601c3c3fb32796a71db4db081db32f2eb39"
+      "revision": "3cecd61659189a5bd18ef135e90221a56f1c098b"
     }
   },
   "participants": [
@@ -22,13 +22,13 @@
       "sources": [
         {
           "path": "crates/thala-daemon/src/launch.rs",
-          "line": 182,
-          "end_line": 217
+          "line": 209,
+          "end_line": 244
         },
         {
           "path": "crates/thala-daemon/src/launch.rs",
-          "line": 665,
-          "end_line": 732
+          "line": 748,
+          "end_line": 806
         }
       ]
     },
@@ -40,13 +40,13 @@
       "sources": [
         {
           "path": "crates/thala-daemon/src/uid_lease.rs",
-          "line": 48,
-          "end_line": 115
+          "line": 47,
+          "end_line": 167
         },
         {
           "path": "crates/thala-daemon/src/uid_lease.rs",
-          "line": 153,
-          "end_line": 210
+          "line": 205,
+          "end_line": 441
         },
         {
           "path": "crates/thala-store/migrations/0005_m4.sql",
@@ -64,17 +64,17 @@
         {
           "path": "crates/thala-daemon/src/cred_grant.rs",
           "line": 18,
-          "end_line": 75
+          "end_line": 71
         },
         {
           "path": "crates/thala-daemon/src/cred_grant.rs",
-          "line": 83,
-          "end_line": 140
+          "line": 79,
+          "end_line": 133
         },
         {
           "path": "crates/thala-daemon/src/worktree.rs",
           "line": 54,
-          "end_line": 110
+          "end_line": 124
         }
       ]
     },
@@ -86,18 +86,18 @@
       "sources": [
         {
           "path": "crates/thala-daemon/src/bin/thala-daemon.rs",
-          "line": 216,
-          "end_line": 252
+          "line": 233,
+          "end_line": 269
         },
         {
           "path": "crates/thala-daemon/src/wrapper.rs",
-          "line": 47,
-          "end_line": 115
+          "line": 46,
+          "end_line": 114
         },
         {
           "path": "crates/thala-daemon/src/platform/unix.rs",
-          "line": 453,
-          "end_line": 482
+          "line": 486,
+          "end_line": 515
         }
       ]
     },
@@ -109,13 +109,13 @@
       "sources": [
         {
           "path": "crates/thala-daemon/src/platform/unix.rs",
-          "line": 42,
-          "end_line": 95
+          "line": 63,
+          "end_line": 114
         },
         {
           "path": "crates/thala-daemon/src/wrapper.rs",
-          "line": 1228,
-          "end_line": 1275
+          "line": 1271,
+          "end_line": 1330
         }
       ]
     },
@@ -127,13 +127,13 @@
       "sources": [
         {
           "path": "crates/thala-daemon/src/launch.rs",
-          "line": 1180,
-          "end_line": 1228
+          "line": 1281,
+          "end_line": 1329
         },
         {
           "path": "crates/thala-daemon/src/uid_lease.rs",
-          "line": 391,
-          "end_line": 445
+          "line": 654,
+          "end_line": 708
         }
       ]
     }
@@ -162,14 +162,15 @@
       "to": "uid-pool",
       "y": 176,
       "label": "分配未占用的 persona 或測試 UID",
-      "variant": "default"
+      "variant": "default",
+      "note": "只用於容器部署，直接部署略過"
     },
     {
       "id": "s02-prepare-wt-cred",
       "from": "daemon-launcher",
       "to": "cred-worktree",
       "y": 234,
-      "label": "建立 /claim 下專屬 worktree 與私有物件目錄，並注入該 harness 所需憑證",
+      "label": "建立專屬 worktree 與私有物件目錄，並放入該 harness 所需憑證",
       "variant": "default",
       "note": "憑證僅寫入該 attempt 私有 HOME（0600），絕不授予 JEV 內部控制權限"
     },

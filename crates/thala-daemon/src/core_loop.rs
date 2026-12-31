@@ -1458,7 +1458,7 @@ fn stalled_waits_at_retry_limit(
             .get(&job.stage)
             .copied()
             .unwrap_or(0);
-        if retries < thala_domain::child_claim::effective_authorization(facts).retry_limit {
+        if retries < thala_domain::retry::limit(facts, &job.stage) {
             continue;
         }
         let Ok(launched_unix) = connection.query_row(
@@ -12875,6 +12875,10 @@ mod m5_v8_merge_queue_tests;
 #[cfg(test)]
 #[path = "../tests/m7_final_reject/core_loop_tests.rs"]
 mod m7_final_reject_tests;
+
+#[cfg(test)]
+#[path = "../tests/m7_retry_pending/core_loop_tests.rs"]
+mod m7_retry_pending_tests;
 
 /// #111：任何 persona 的 stage 在 current job 結果尚未收集時都只等待，不建立新 attempt。
 #[cfg(test)]

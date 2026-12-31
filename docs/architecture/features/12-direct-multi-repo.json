@@ -1,0 +1,262 @@
+{
+  "schema_version": 1,
+  "diagram_type": "sequence",
+  "meta": {
+    "title": "thala｜12 直接部署與多 repo",
+    "subtitle": "服務以部署帳號執行，共用一套 Core 與 SQLite 管理多個 repo。加入 repo、同步上游、暫停與恢復都不必停機，升級 runtime 才會短暫停止服務。",
+    "locale": "zh-TW",
+    "output": "docs/architecture/features/12-direct-multi-repo.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "https://github.com/hamanpaul/paulsha-thala",
+      "provider": "github",
+      "revision": "3cecd61659189a5bd18ef135e90221a56f1c098b"
+    }
+  },
+  "participants": [
+    {
+      "id": "operator",
+      "type": "frontend",
+      "label": "操作者",
+      "sublabel": "thala-ctl",
+      "sources": [
+        {
+          "path": "scripts/container/thala-ctl",
+          "line": 47,
+          "end_line": 68
+        }
+      ]
+    },
+    {
+      "id": "repo-config",
+      "type": "database",
+      "label": "repo 登記",
+      "sublabel": "daemon.json 的 repos",
+      "sources": [
+        {
+          "path": "crates/thala-daemon/src/cli/repo/linux.rs",
+          "line": 268,
+          "end_line": 309
+        },
+        {
+          "path": "crates/thala-daemon/src/config.rs",
+          "line": 239,
+          "end_line": 294
+        }
+      ]
+    },
+    {
+      "id": "managed-repos",
+      "type": "database",
+      "label": "受管 repo",
+      "sublabel": "每個 repo 一份 checkout",
+      "sources": [
+        {
+          "path": "crates/thala-daemon/src/cli/repo/linux/add.rs",
+          "line": 54,
+          "end_line": 97
+        },
+        {
+          "path": "crates/thala-daemon/src/cli/sync_target.rs",
+          "line": 253,
+          "end_line": 286
+        }
+      ]
+    },
+    {
+      "id": "daemon-core",
+      "type": "backend",
+      "label": "daemon 與 Core",
+      "sublabel": "共用一套服務",
+      "sources": [
+        {
+          "path": "crates/thala-daemon/src/bin/thala-daemon.rs",
+          "line": 1663,
+          "end_line": 1696
+        },
+        {
+          "path": "crates/thala-daemon/src/repo_reload.rs",
+          "line": 109,
+          "end_line": 173
+        }
+      ]
+    },
+    {
+      "id": "sqlite-store",
+      "type": "database",
+      "label": "SQLite 狀態庫",
+      "sublabel": "所有 repo 共用",
+      "sources": [
+        {
+          "path": "crates/thala-store/src/write/pauses.rs",
+          "line": 193,
+          "end_line": 261
+        },
+        {
+          "path": "crates/thala-store/src/write/pauses.rs",
+          "line": 274,
+          "end_line": 329
+        }
+      ]
+    },
+    {
+      "id": "runtime-unit",
+      "type": "backend",
+      "label": "runtime 與服務",
+      "sublabel": "systemd user unit",
+      "sources": [
+        {
+          "path": "scripts/direct/user-unit.py",
+          "line": 90,
+          "end_line": 117
+        },
+        {
+          "path": "scripts/container/thala-ctl.d/upgrade-runtime.sh",
+          "line": 15,
+          "end_line": 21
+        }
+      ]
+    }
+  ],
+  "segments": [
+    {
+      "from": 160,
+      "to": 398,
+      "label": "1. 在服務執行中加入 repo"
+    },
+    {
+      "from": 412,
+      "to": 664,
+      "label": "2. 同步上游分支"
+    },
+    {
+      "from": 678,
+      "to": 930,
+      "label": "3. 暫停與恢復"
+    },
+    {
+      "from": 944,
+      "to": 1182,
+      "label": "4. 升級 runtime"
+    }
+  ],
+  "messages": [
+    {
+      "id": "s01-repo-add",
+      "from": "operator",
+      "to": "managed-repos",
+      "y": 176,
+      "label": "repo add：種入 checkout 並核對來源的分支",
+      "variant": "default"
+    },
+    {
+      "id": "s02-publish",
+      "from": "operator",
+      "to": "repo-config",
+      "y": 234,
+      "label": "寫入新的 repo 清單，保留原設定",
+      "variant": "default"
+    },
+    {
+      "id": "s03-reload",
+      "from": "repo-config",
+      "to": "daemon-core",
+      "y": 292,
+      "label": "daemon 與 Core 在下一輪載入，不中斷執行中的 job",
+      "variant": "default"
+    },
+    {
+      "id": "s04-list",
+      "from": "daemon-core",
+      "to": "operator",
+      "y": 350,
+      "label": "repo list 顯示已載入與可否派工",
+      "variant": "default"
+    },
+    {
+      "id": "s05-sync-lock",
+      "from": "operator",
+      "to": "daemon-core",
+      "y": 428,
+      "label": "sync-target：鎖定該 repo，等執行中的 job 收取完成",
+      "variant": "default",
+      "note": "只影響這個 repo，其他 repo 照常派工與合併"
+    },
+    {
+      "id": "s06-sync-advance",
+      "from": "operator",
+      "to": "managed-repos",
+      "y": 522,
+      "label": "抓取上游，確認可快轉後更新分支",
+      "variant": "default",
+      "note": "條件：若已分岔則停止並列出兩端差異，不覆寫本地提交"
+    },
+    {
+      "id": "s07-sync-verify",
+      "from": "managed-repos",
+      "to": "operator",
+      "y": 616,
+      "label": "檢查物件庫與權限，通過才恢復該 repo",
+      "variant": "default"
+    },
+    {
+      "id": "s08-pause",
+      "from": "operator",
+      "to": "sqlite-store",
+      "y": 694,
+      "label": "pause：寫入暫停請求與理由",
+      "variant": "default",
+      "note": "可指定一張 claim 或整個 repo，恢復用 resume 走同一條路"
+    },
+    {
+      "id": "s09-apply",
+      "from": "daemon-core",
+      "to": "sqlite-store",
+      "y": 788,
+      "label": "收取本輪結果後，依序套用請求",
+      "variant": "default",
+      "note": "執行中的步驟照常完成，未啟動的預留會釋放，並讓出合併位置"
+    },
+    {
+      "id": "s10-paused",
+      "from": "sqlite-store",
+      "to": "operator",
+      "y": 882,
+      "label": "status 與 next-step 顯示排隊中、等待中或已暫停",
+      "variant": "default"
+    },
+    {
+      "id": "s11-export",
+      "from": "operator",
+      "to": "runtime-unit",
+      "y": 960,
+      "label": "upgrade-runtime：匯出並驗證新 runtime",
+      "variant": "default"
+    },
+    {
+      "id": "s12-drain-backup",
+      "from": "operator",
+      "to": "sqlite-store",
+      "y": 1018,
+      "label": "停止新派工並排空，備份資料庫",
+      "variant": "default"
+    },
+    {
+      "id": "s13-switch",
+      "from": "operator",
+      "to": "runtime-unit",
+      "y": 1076,
+      "label": "停止服務、切換 current，再啟動",
+      "variant": "default"
+    },
+    {
+      "id": "s14-check",
+      "from": "runtime-unit",
+      "to": "operator",
+      "y": 1134,
+      "label": "doctor 通過後恢復派工",
+      "variant": "default",
+      "note": "條件：若失敗則保留 Drain 與備份，由操作者決定是否 rollback-runtime"
+    }
+  ]
+}

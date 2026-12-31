@@ -6,6 +6,27 @@
 
 ## [Unreleased]
 
+## [0.0.6] - 2026-12-31
+
+資料庫維持 schema 8，從 0.0.5 升級不需轉換資料。`rollback-runtime` 會還原升級前的備份，升級後寫入的資料會放棄。
+
+### Added
+
+- **重試用完後由主 agent 決定下一步。** claim 改為待處理並立刻列入 `decision-queue`，可[再給幾次、換授權名單內的其他模型或撤回](docs/m7-blocked-resume.md#重試用完後的選擇)，不必修訂授權。等待期間讓出合併位置，已完成的 candidate 與 evidence 都保留。
+- **權限有限的主機也能用一個容器管理多個 repo。** [單一帳號容器](docs/runbook/container-shared.md)以你的帳號執行，不需要 root 或額外的 capability，增減 repo、同步上游、暫停、升級與退回的操作和直接部署相同。原有的多 UID 容器不變。
+
+### Changed
+
+- README 縮短為用途、安裝、常用指令、量測結果與文件入口。完整指令移到[CLI 參考](docs/cli.md)，欄位說明移到[設定](docs/configuration.md)，並新增[直接部署的首次安裝](docs/runbook/direct-install.md)。
+- [架構圖](docs/architecture/README.md)依 0.0.5 重新核對，補上直接部署與多 repo 的流程，並標明兩種部署的差別。
+- 開發順序只保留未完成的項目，orchestrator skill 與容器操作步驟改用現行指令。
+
+### Fixed
+
+- 直接部署手動以 `up --fresh` 安裝時會建立安裝識別，之後的 `up --resume-fresh`、重啟與升級不再被拒絕。
+- 容器部署的 `thala-ctl --help` 會列出 `pause`、`resume` 與 `m5`。
+- `drain`、`intake`、`budget`、`retention`、`forge` 與 `volume` 的說明不再標示「尚未實作」。
+
 ## [0.0.5] - 2026-12-31
 
 升級會把資料庫更新到 schema 8，0.0.4 與更早的版本無法再開啟。升級前請完整備份，步驟見[升級與還原](docs/m7-multi-repo-upgrade.md)。

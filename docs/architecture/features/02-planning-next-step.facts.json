@@ -9,7 +9,7 @@
   },
   "repository": {
     "url": "https://github.com/hamanpaul/paulsha-thala",
-    "revision": "4316f601c3c3fb32796a71db4db081db32f2eb39"
+    "revision": "3cecd61659189a5bd18ef135e90221a56f1c098b"
   },
   "diagram_type": "sequence",
   "scope": {
@@ -43,16 +43,16 @@
         },
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 386,
-          "end_line": 445,
-          "excerpt_sha256": "129340c81ea28399ffb2e01ac14a522db7ad27bd0bbb5b3a5641ed41aa231c02",
+          "line": 394,
+          "end_line": 607,
+          "excerpt_sha256": "409952d41d59ebcfa1810389c8782e7e235835935a7c2ae10f9e3a1c72160277",
           "claim": "run_tick 遍歷開放 claim 推進狀態。"
         },
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 1350,
-          "end_line": 1361,
-          "excerpt_sha256": "6108b6d5b5fe48cda47f6694772fc586595a121f8e0e51503027340e9e27998f",
+          "line": 1677,
+          "end_line": 1695,
+          "excerpt_sha256": "7db5b5f09d594faa7621c684b39e689a5d654478807cf334dca2dc86eb0d788a",
           "claim": "Core 主線固定傳入 DeterministicFallback 呼叫 derive_next_step。"
         }
       ]
@@ -68,16 +68,16 @@
       "evidence": [
         {
           "path": "crates/thala-store/src/facts.rs",
-          "line": 1248,
-          "end_line": 1281,
+          "line": 1497,
+          "end_line": 1530,
           "excerpt_sha256": "4898e362e33ed097703a3e7330b75ed12b86a0cd2061b7b5b2e736799f8b2411",
           "claim": "load_claim_facts_with_runtime 在單一讀交易內組裝單一 claim 的完整事實（含 runtime 與額度觀測）。"
         },
         {
           "path": "crates/thala-store/src/write.rs",
-          "line": 185,
-          "end_line": 215,
-          "excerpt_sha256": "6fcbe28cdcf88dcc2c6521478008ab365cfa3a314423b0edbb3dfd30f7b4b0bc",
+          "line": 219,
+          "end_line": 293,
+          "excerpt_sha256": "cbbf3f36e20c641467808f11cd86625ce9de952167cc18d73792d300d1cc2d6f",
           "claim": "DispatchOutcome 記錄派工交易結果。"
         }
       ]
@@ -101,14 +101,14 @@
         {
           "path": "crates/thala-domain/src/plan.rs",
           "line": 199,
-          "end_line": 218,
-          "excerpt_sha256": "cdeb2ae824f5a35f3fd2adf75240a585fc0566e72971ac59a7517864ed9c746a",
+          "end_line": 225,
+          "excerpt_sha256": "9d6e125cf813fedfed306f007ff922e6317e61461169314afd690152eb1304f0",
           "claim": "resolve_required_skills 驗證並解析必備技能雜湊。"
         },
         {
           "path": "crates/thala-domain/src/plan.rs",
-          "line": 410,
-          "end_line": 470,
+          "line": 431,
+          "end_line": 491,
           "excerpt_sha256": "afd486d454ae75eb192c3005bbec193841264d08ccc679fd78e2de3745d4cfae",
           "claim": "validate_plan 檢驗計畫完整性與風險旗標。"
         }
@@ -125,16 +125,16 @@
       "evidence": [
         {
           "path": "crates/thala-domain/src/next_step.rs",
-          "line": 1688,
-          "end_line": 1730,
-          "excerpt_sha256": "1530557ea6b650785eab52b4b56c63cddd251959b77fa427c154d34e7490f467",
+          "line": 1880,
+          "end_line": 1932,
+          "excerpt_sha256": "ec1851518a5f3d7845a0e9088c15dddc40a512718a9ea8a683c13f76bcf80c24",
           "claim": "NextStep.actions 為動作向量，含 ReadyJob、Waiting、Blocked、AskMainAgent、GitOperation 與 CreateChildClaim。"
         },
         {
           "path": "crates/thala-domain/src/next_step.rs",
-          "line": 2113,
-          "end_line": 2129,
-          "excerpt_sha256": "dfc2263bf0741ad27e8ad85e9ac2e62716f30235b3992c42c20e8ef2549d90ef",
+          "line": 2327,
+          "end_line": 2352,
+          "excerpt_sha256": "2d891df84747c4dff4e3b491eb7e78bb3cfa0e198b54319322c36e6434e6080f",
           "claim": "derive_next_step 依 ClaimFacts 與 ports 推導本輪動作。"
         }
       ]
@@ -189,15 +189,15 @@
         },
         {
           "path": "crates/thala-domain/src/next_step.rs",
-          "line": 6504,
-          "end_line": 6539,
+          "line": 7805,
+          "end_line": 7840,
           "excerpt_sha256": "830d05971b0aa05ac6ed7bc7e66a2b5b25e7863415cb7ea1a324a878af36267c",
           "claim": "已授權或 allowance 涵蓋才推導 CreateChild，否則提出 Question::ApproveChildClaim。"
         },
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 955,
-          "end_line": 961,
+          "line": 1234,
+          "end_line": 1240,
           "excerpt_sha256": "05b0b486407dbb404e327b3292bb70ad5fe86fbfd9453e45a2654844168f99f9",
           "claim": "Core 執行 NextAction::CreateChildClaim 派發子單。"
         }
@@ -215,13 +215,20 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 386,
-          "end_line": 445,
-          "excerpt_sha256": "129340c81ea28399ffb2e01ac14a522db7ad27bd0bbb5b3a5641ed41aa231c02",
+          "line": 394,
+          "end_line": 607,
+          "excerpt_sha256": "409952d41d59ebcfa1810389c8782e7e235835935a7c2ae10f9e3a1c72160277",
           "claim": "每輪 tick 載入開放中的 claim。"
+        },
+        {
+          "path": "crates/thala-daemon/src/core_loop.rs",
+          "line": 936,
+          "end_line": 952,
+          "excerpt_sha256": "461794d30935af260fbd16687854da099f253b66e796dbe02f081ee6031025d3",
+          "claim": "已暫停的 claim 只保存已收取的成果，不派工也不合併。"
         }
       ],
-      "note": "全自動迴圈：不保存跨輪記憶體狀態，每次皆從 SQLite 重建"
+      "note": "不保存跨輪狀態，每次都從 SQLite 重建。已暫停的 claim 只保存成果，不往下推導"
     },
     {
       "id": "s02-return-facts",
@@ -233,8 +240,8 @@
       "evidence": [
         {
           "path": "crates/thala-store/src/facts.rs",
-          "line": 1248,
-          "end_line": 1281,
+          "line": 1497,
+          "end_line": 1530,
           "excerpt_sha256": "4898e362e33ed097703a3e7330b75ed12b86a0cd2061b7b5b2e736799f8b2411",
           "claim": "回傳組裝完成的 ClaimFacts。"
         }
@@ -252,14 +259,14 @@
         {
           "path": "crates/thala-domain/src/plan.rs",
           "line": 199,
-          "end_line": 218,
-          "excerpt_sha256": "cdeb2ae824f5a35f3fd2adf75240a585fc0566e72971ac59a7517864ed9c746a",
+          "end_line": 225,
+          "excerpt_sha256": "9d6e125cf813fedfed306f007ff922e6317e61461169314afd690152eb1304f0",
           "claim": "依 SkillListSnapshot 驗證必備技能有效且雜湊吻合。"
         },
         {
           "path": "crates/thala-domain/src/plan.rs",
-          "line": 410,
-          "end_line": 470,
+          "line": 431,
+          "end_line": 491,
           "excerpt_sha256": "afd486d454ae75eb192c3005bbec193841264d08ccc679fd78e2de3745d4cfae",
           "claim": "檢驗計畫完整性、GatePin 與 PlanningRisk。"
         }
@@ -293,16 +300,16 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 1350,
-          "end_line": 1361,
-          "excerpt_sha256": "6108b6d5b5fe48cda47f6694772fc586595a121f8e0e51503027340e9e27998f",
+          "line": 1677,
+          "end_line": 1695,
+          "excerpt_sha256": "7db5b5f09d594faa7621c684b39e689a5d654478807cf334dca2dc86eb0d788a",
           "claim": "Core 呼叫 derive_next_step 並固定傳入 DeterministicFallback。"
         },
         {
           "path": "crates/thala-domain/src/next_step.rs",
-          "line": 2113,
-          "end_line": 2129,
-          "excerpt_sha256": "dfc2263bf0741ad27e8ad85e9ac2e62716f30235b3992c42c20e8ef2549d90ef",
+          "line": 2327,
+          "end_line": 2352,
+          "excerpt_sha256": "2d891df84747c4dff4e3b491eb7e78bb3cfa0e198b54319322c36e6434e6080f",
           "claim": "以純函數推導本輪可執行動作與等待／阻擋狀態。"
         }
       ]
@@ -335,9 +342,9 @@
       "evidence": [
         {
           "path": "crates/thala-domain/src/next_step.rs",
-          "line": 1688,
-          "end_line": 1730,
-          "excerpt_sha256": "1530557ea6b650785eab52b4b56c63cddd251959b77fa427c154d34e7490f467",
+          "line": 1880,
+          "end_line": 1932,
+          "excerpt_sha256": "ec1851518a5f3d7845a0e9088c15dddc40a512718a9ea8a683c13f76bcf80c24",
           "claim": "NextStep 包含多個 NextAction，並可表達等待與阻擋。"
         }
       ],
@@ -360,8 +367,8 @@
         },
         {
           "path": "crates/thala-domain/src/next_step.rs",
-          "line": 6504,
-          "end_line": 6539,
+          "line": 7805,
+          "end_line": 7840,
           "excerpt_sha256": "830d05971b0aa05ac6ed7bc7e66a2b5b25e7863415cb7ea1a324a878af36267c",
           "claim": "allowance 未涵蓋時改提 Question::ApproveChildClaim 請 Owner 核准。"
         }

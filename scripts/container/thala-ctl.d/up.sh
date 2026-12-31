@@ -262,6 +262,8 @@ thala_ctl_direct_up() {
     shift
   done
   [[ -n "$mode" ]] || thala_ctl_usage "up 需要 --fresh 或 --resume-fresh"
+  # 沒有識別時，之後的 --resume-fresh、重啟與升級都會被拒絕。
+  [[ "$mode" != --fresh || -n "$run_label" ]] || run_label="manual-$(date +%s)"
   [[ "$mode" != --fresh ]] || thala_ctl_direct_up_bootstrap
   thala_ctl_direct_systemctl cat "$THALA_DIRECT_UNIT" >/dev/null 2>&1 || thala_ctl_refused "unit 尚未安裝；首次安裝請使用 up --fresh（a4ctl-boot）或 scripts/direct/user-unit.py install"
   thala_ctl_direct_preflight_check

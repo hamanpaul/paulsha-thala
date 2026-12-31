@@ -7515,6 +7515,35 @@ fn all_dismissed(dispositions: &[FindingDisposition]) -> bool {
             .all(|d| matches!(d, FindingDisposition::Dismissed { .. }))
 }
 
+/// 目前 spec 版本下仍有效的裁定，依先後排列。同一筆 finding 只看最後一次回答。
+/// 採納新版 spec 後，先前的裁定不再帶入，仍需要的內容應寫進 spec。
+pub fn main_agent_rulings(facts: &ClaimFacts) -> Vec<&crate::decision::FindingRulingRecord> {
+    let mut decisions = facts
+        .decisions
+        .iter()
+        .filter(|decision| decision.claim.as_ref() == Some(&facts.claim.id))
+        .collect::<Vec<_>>();
+    decisions.sort_by_key(|decision| decision.seq);
+    let mut answered = BTreeSet::new();
+    let mut rulings = decisions
+        .into_iter()
+        .rev()
+        .take_while(|decision| !matches!(decision.kind, DecisionKind::SpecAdopted { .. }))
+        .filter(|decision| {
+            decision
+                .kind
+                .finding_disposition()
+                .is_some_and(|(evidence, finding, _)| answered.insert((evidence, finding)))
+        })
+        .filter_map(|decision| match &decision.kind {
+            DecisionKind::FindingRuling(ruling) => Some(ruling),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    rulings.reverse();
+    rulings
+}
+
 /// 重新審查只帶這個 candidate 目前仍有效、且主 agent 逐筆確認的處置。
 pub fn confirmed_dismissals<'a>(
     facts: &'a ClaimFacts,
@@ -7525,11 +7554,8 @@ pub fn confirmed_dismissals<'a>(
     let mut confirmed = BTreeMap::new();
     if !facts.decisions.iter().any(|decision| {
         matches!(
-            decision.kind,
-            DecisionKind::FindingDispositionOverride {
-                disposition: FindingDisposition::Dismissed { .. },
-                ..
-            }
+            decision.kind.finding_disposition(),
+            Some((_, _, FindingDisposition::Dismissed { .. }))
         )
     }) {
         return confirmed;
@@ -7664,19 +7690,14 @@ fn findings_with_override<'a>(
     evidence: &'a EvidenceId,
     findings: &'a [crate::evidence::Finding],
 ) -> impl Iterator<Item = (&'a crate::evidence::Finding, Option<&'a FindingDisposition>)> {
-    let changes = facts
-        .decisions
-        .iter()
-        .filter_map(move |decision| match &decision.kind {
-            DecisionKind::FindingDispositionOverride {
-                evidence: target,
-                finding,
-                disposition,
-            } if target == evidence && decision.claim.as_ref() == Some(&facts.claim.id) => {
-                Some((finding.as_str(), decision.seq, disposition))
-            }
-            _ => None,
-        });
+    let changes = facts.decisions.iter().filter_map(move |decision| {
+        let (target, finding, disposition) = decision.kind.finding_disposition()?;
+        (target == evidence && decision.claim.as_ref() == Some(&facts.claim.id)).then_some((
+            finding,
+            decision.seq,
+            disposition,
+        ))
+    });
     let mut latest = None;
     findings.iter().enumerate().map(move |(index, finding)| {
         // 第一個未處理的 SpecIssue 就可能結束查找，少量 finding 也不必建立索引。
@@ -8881,10 +8902,11 @@ fn builder_blocker_question<'a>(
         || facts.decisions.iter().any(|d| {
             d.claim.as_ref() == Some(&facts.claim.id)
                 && d.seq > result.result_seq
-                && matches!(&d.kind,
-                    DecisionKind::FindingDispositionOverride {evidence, finding, ..}
-                        if evidence == &blocker.evidence && finding == &blocker.finding
-                )
+                && d.kind
+                    .finding_disposition()
+                    .is_some_and(|(evidence, finding, _)| {
+                        evidence == &blocker.evidence && finding == blocker.finding
+                    })
         })
     {
         return None;

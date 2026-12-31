@@ -226,7 +226,8 @@ fn review_for_planner<'a>(
 
 pub(super) fn producers(facts: &ClaimFacts, reconciled: &Reconciled) -> Option<Vec<Producer>> {
     let (plan, planner) = latest_output(facts)?;
-    if plan.spec_version == facts.spec.version
+    // 修訂 spec 後，新版 plan 在採納前就要能送審或請主 agent 決定，所以對照最新版 spec。
+    if plan.spec_version == facts.spec_latest_version
         && plan.workflow == facts.workflow.identity()
         && sizing_needs_answer(facts, &plan)
     {
@@ -236,7 +237,7 @@ pub(super) fn producers(facts: &ClaimFacts, reconciled: &Reconciled) -> Option<V
             digest: Digest::of(&plan),
         })]);
     }
-    if plan.spec_version == facts.spec.version
+    if plan.spec_version == facts.spec_latest_version
         && plan.workflow == facts.workflow.identity()
         && sizing_child_gap(facts, &plan) == Some(SizingChildGapKind::PlanOmitsReference)
     {
@@ -244,7 +245,7 @@ pub(super) fn producers(facts: &ClaimFacts, reconciled: &Reconciled) -> Option<V
     }
     if !plan.planning_risk.is_high()
         || !facts.authorization.require_plan_review_on_risk
-        || plan.spec_version != facts.spec.version
+        || plan.spec_version != facts.spec_latest_version
         || plan.workflow != facts.workflow.identity()
     {
         return None;

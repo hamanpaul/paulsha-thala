@@ -52,7 +52,13 @@ thala status --claim ID --text
 - **環境失敗**在修好後可以只提高授權版本。Core 比較失敗結果和授權的寫入順序。授權必須晚於該次失敗。到期自動還原、父授權收窄及核准子 claim 所補的額度不會觸發重派。再失敗就再停，仍須重新處理。
 - **衝突後未產生變更與量測失敗**只計本版授權生效後的相關結果。一般重試與審查上限仍然有效。任何修訂都保留其他派工檢查，包括模型資格、budget 與隔離事故。
 
-若要修改需求，另用 `thala submit --revise-spec ID --file spec.json`。沿用 spec ID 並提高版本，送出完整 spec。
+## 修訂 spec
+
+```sh
+thala submit --revise-spec ID --file spec.json
+```
+
+沿用 spec ID，版本要高於已提交的最高版本，並送出完整 spec。Core 會依新版重新規劃一次，採納新 plan 後新版才生效，接著重新建置與審查。舊 candidate、審查與裁定說明只留作紀錄，仍需要的裁定請寫進新版 spec。重試與審查上限沿用既有計數。
 
 ## 回覆 builder 回報的阻礙
 
@@ -62,6 +68,9 @@ thala status --claim ID --text
 |---|---|
 | `{"disposition":{"disposition":"repair"}}` | 要求繼續修復 |
 | `{"disposition":{"disposition":{"dismissed":{"reason":"已確認不需修改"}}}}` | 略過這項意見。全部略過後仍要重新審查或重跑原 gate |
+| `{"ruling":{"disposition":"repair","note":"保留 AC-2 的行為，只補錯誤訊息"}}` | 處置相同，另把 `note` 交給之後的 builder 與 reviewer |
+
+意見與 spec 衝突時請用 `ruling` 寫明作法，否則 builder 收到同一則意見，會再次回報同樣的衝突。`FindingDisposition` 與 `ApproveSpecChange` 的問題也接受這三種答案。同一項意見以最後一次回答為準。裁定不改變 spec、授權、模型與上限，reviewer 仍依驗收標準獨立審查。答案檔有不認得的欄位時會拒絕，並指出是哪一個。
 
 ## 裁決隔離事故
 

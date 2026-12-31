@@ -2570,16 +2570,18 @@ fn build_prompt(
         );
     }
 
+    // 修訂 spec 後，planner 在採納前就要看到新版。
+    let spec = facts.latest_spec.as_ref().unwrap_or(&facts.spec);
     prompt.push_str("\n# Goal\n");
-    prompt.push_str(&facts.spec.goal);
+    prompt.push_str(&spec.goal);
     prompt.push_str("\n\n# Scope\n");
-    prompt.push_str(&facts.spec.scope);
+    prompt.push_str(&spec.scope);
 
     prompt.push_str("\n\n# Constraints\n");
-    if facts.spec.constraints.is_empty() {
+    if spec.constraints.is_empty() {
         prompt.push('無');
     } else {
-        for constraint in &facts.spec.constraints {
+        for constraint in &spec.constraints {
             prompt.push_str("- ");
             prompt.push_str(constraint);
             prompt.push('\n');
@@ -2587,10 +2589,10 @@ fn build_prompt(
     }
 
     prompt.push_str("\n# Acceptance criteria\n");
-    if facts.spec.acceptance_criteria.is_empty() {
+    if spec.acceptance_criteria.is_empty() {
         prompt.push('無');
     } else {
-        for criterion in &facts.spec.acceptance_criteria {
+        for criterion in &spec.acceptance_criteria {
             prompt.push_str("- ");
             prompt.push_str(&criterion.statement);
             prompt.push('\n');

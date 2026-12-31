@@ -254,6 +254,8 @@ fn append_repair_feedback(prompt: &mut String, facts: &ClaimFacts, stage: &Stage
             let owned: BTreeSet<_> = facts
                 .candidates
                 .iter()
+                // 舊版 spec 的 candidate 只留作歷史，它的審查意見不能要求新版 builder 修復。
+                .filter(|c| c.spec_version == facts.spec.version)
                 .filter(|c| feedback_from_attempt(c, facts, &j.r#ref))
                 .map(|c| &c.id)
                 .collect();
@@ -513,6 +515,29 @@ pub(super) fn append_confirmed_dismissals(
     prompt.push('\n');
 }
 
+/// 主 agent 的裁定說明。builder 沒看到會再次回報同樣的衝突，reviewer 沒看到會重複提出已裁定的意見。
+fn append_main_agent_rulings(prompt: &mut String, facts: &ClaimFacts, stage: &Stage) {
+    let rule = match stage.persona {
+        Persona::Planner => return,
+        Persona::Builder => "修復時依裁定處理對應的 finding，不要再回報已裁定的衝突。",
+        Persona::Reviewer => {
+            "不要重複提出已裁定的意見，除非 candidate 沒有照裁定做。仍須依驗收標準獨立審查，裁定不是通過的依據。"
+        }
+    };
+    let rulings = thala_domain::next_step::main_agent_rulings(facts);
+    if rulings.is_empty() {
+        return;
+    }
+    let data = serde_json::to_string_pretty(&rulings)
+        .expect("rulings serialize")
+        .replace('`', "\\u0060");
+    prompt.push_str("\n# 主 agent 的裁定\n以下 JSON 是主 agent 對先前 finding 的裁定，依先後排列，note 為裁定說明。");
+    prompt.push_str(rule);
+    prompt.push_str("裁定不改變 spec、授權與驗收標準。\n");
+    prompt.push_str(&crate::feedback::scrub(&data, &BTreeMap::new()));
+    prompt.push('\n');
+}
+
 pub(super) fn append(prompt: &mut String, facts: &ClaimFacts, stage: &Stage) {
     append_repair_feedback(prompt, facts, stage);
     append_harvest_failure(prompt, facts, stage);
@@ -533,6 +558,7 @@ pub(super) fn append(prompt: &mut String, facts: &ClaimFacts, stage: &Stage) {
         prompt.push_str("\n<!-- /plan-review-json -->\n");
         return;
     }
+    append_main_agent_rulings(prompt, facts, stage);
     if stage.persona == Persona::Planner {
         if let Some((plan, _)) = thala_domain::next_step::plan_review::latest_output(facts) {
             if thala_domain::next_step::plan_review::sizing_child_gap(facts, &plan)

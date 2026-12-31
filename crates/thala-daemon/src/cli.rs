@@ -344,6 +344,8 @@ struct OutputOptions {
 #[derive(Debug)]
 pub(crate) enum CliError {
     Input(&'static str),
+    /// 輸入檔的內容不符，訊息指出是哪個欄位。
+    InputDetail(String),
     Rejected(&'static str),
     ConfigRejected(String),
     PauseTimeout(String),
@@ -373,6 +375,10 @@ pub(crate) enum CliError {
 }
 
 impl CliError {
+    pub(crate) fn invalid_answer(error: &serde_json::Error) -> Self {
+        Self::InputDetail(format!("AnswerRecord 格式錯誤：{error}"))
+    }
+
     pub(crate) fn store_open(error: StoreError) -> Self {
         let reason = match error {
             StoreError::MaintenanceInProgress => "資料庫維護中，請稍後重試".to_owned(),
@@ -390,7 +396,7 @@ impl CliError {
 
     fn exit_code(&self) -> u8 {
         match self {
-            Self::Input(_) => 2,
+            Self::Input(_) | Self::InputDetail(_) => 2,
             Self::Rejected(_) | Self::ConfigRejected(_) => 3,
             Self::DrainTimeout { .. } | Self::PauseTimeout(_) => 5,
             Self::Store
@@ -406,6 +412,7 @@ impl CliError {
         match self {
             Self::Input(message) | Self::Rejected(message) => message,
             Self::ConfigRejected(message)
+            | Self::InputDetail(message)
             | Self::StoreOpen(message)
             | Self::PauseTimeout(message) => message,
             Self::Health { detail, .. } => detail,
@@ -1261,6 +1268,9 @@ fn revision_connection(
     Ok(connection)
 }
 
+const SPEC_REVISION_EFFECT: &str =
+    "Core 會依新版重新規劃，採納新 plan 後生效並重新建置，舊 candidate、審查與裁定說明不沿用";
+
 fn revise_spec(
     config: &DaemonConfig,
     claim: &str,
@@ -1275,9 +1285,11 @@ fn revise_spec(
         return Err(CliError::Input("spec 必須至少包含一項有效的驗收標準"));
     }
     let connection = revision_connection(config, claim)?;
+    // 與最新已提交的版本比較，較舊的版本寫入後不會生效。
     let current_spec: Option<(String, u32)> = connection
         .query_row(
-            "SELECT spec_id, spec_version FROM claims WHERE claim_id = ?1 AND closure_kind IS NULL",
+            "SELECT spec_id, (SELECT max(version) FROM specs s WHERE s.spec_id = c.spec_id)
+             FROM claims c WHERE claim_id = ?1 AND closure_kind IS NULL",
             [claim],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -1291,12 +1303,14 @@ fn revise_spec(
     }
     thala_store::write::insert_spec(&connection, &spec).map_err(map_business_write_error)?;
     if text {
-        Ok(format!("已提交 claim {claim} 的 spec 修訂"))
+        Ok(format!(
+            "已提交 claim {claim} 的 spec 修訂。{SPEC_REVISION_EFFECT}"
+        ))
     } else {
         json_output(&serde_json::json!({
             "claim": claim,
             "spec_version": spec.version,
-            "訊息": "已提交 spec 修訂",
+            "訊息": format!("已提交 spec 修訂。{SPEC_REVISION_EFFECT}"),
         }))
     }
 }
@@ -1384,7 +1398,7 @@ fn decide(
     validate_claim_id(claim)?;
     let input = read_json_file(answer_path)?;
     let answer: AnswerRecord =
-        serde_json::from_value(input).map_err(|_| CliError::Input("AnswerRecord 格式錯誤"))?;
+        serde_json::from_value(input).map_err(|error| CliError::invalid_answer(&error))?;
     let connection = open_checked_state(config)?;
     let claim = ClaimId::from(claim);
     let view = thala_store::facts::load_derived_view(&connection, &claim)

@@ -32,11 +32,21 @@ fn answer(
     question: &Question,
     disposition: FindingDisposition,
 ) -> String {
+    let record = AnswerRecord::Disposition { disposition };
+    answer_record(connection, claim, question, record)
+}
+
+fn answer_record(
+    connection: &Connection,
+    claim: &ClaimId,
+    question: &Question,
+    answer: AnswerRecord,
+) -> String {
     let step = derive(connection, claim);
     let request = AnswerRequest {
         claim: claim.clone(),
         question: question.clone(),
-        answer: AnswerRecord::Disposition { disposition },
+        answer,
         origin: DecisionOrigin::MainAgentCli,
     };
     let id = request_answer(connection, &request).unwrap();
@@ -291,4 +301,72 @@ fn m5_exit_b06_spec_issue_answered_with_repair_dispatches_builder() {
         )),
         "a repair disposition dispatches the builder: {repaired:#?}"
     );
+}
+
+/// 附說明的裁定（#189）與一般處置有相同效果，說明原樣留在 decision。
+#[test]
+fn m7_ruling_with_a_note_advances_like_a_plain_disposition() {
+    use thala_domain::ids::NonEmptyString;
+
+    let (db, claim, evidence) = dismissed_review();
+    let note = NonEmptyString::new("依 AC-2 原文處理，不改公開介面").unwrap();
+    let question = Question::FindingDisposition {
+        evidence,
+        finding: FIRST.into(),
+    };
+    let record = AnswerRecord::Ruling {
+        disposition: FindingDisposition::Repair,
+        note: note.clone(),
+    };
+    assert_eq!(answer_record(&db, &claim, &question, record), "applied");
+    let facts = thala_store::facts::load_claim_facts(&db, &claim).unwrap();
+    let [ruling] = thala_domain::next_step::main_agent_rulings(&facts)[..] else {
+        panic!("{:?}", facts.decisions);
+    };
+    assert_eq!((ruling.finding.as_str(), &ruling.note), (FIRST, &note));
+    let step = derive(&db, &claim);
+    assert!(
+        step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::ReadyJob(job) if job.stage == StageId::from("build")
+        )),
+        "{step:#?}"
+    );
+}
+
+/// 主 agent 附上的內容不能被默默捨棄。
+#[test]
+fn m7_answer_rejects_fields_it_would_drop() {
+    for (text, field) in [
+        (
+            r#"{"disposition":{"disposition":"repair","reason":"改 A"}}"#,
+            "reason",
+        ),
+        (
+            r#"{"ruling":{"disposition":"repair","note":"改 A","by":"x"}}"#,
+            "by",
+        ),
+        (r#"{"ruling":{"disposition":"repair"}}"#, "note"),
+        (
+            r#"{"disposition":{"disposition":{"dismissed":{"reason":"略過","note":"x"}}}}"#,
+            "disposition",
+        ),
+        (r#"{"reject":{"reason":"不做","note":"x"}}"#, "note"),
+    ] {
+        let error = serde_json::from_str::<AnswerRecord>(text).unwrap_err();
+        assert!(error.to_string().contains(field), "{text}: {error}");
+    }
+    assert!(serde_json::from_str::<AnswerRecord>(
+        r#"{"ruling":{"disposition":"repair","note":" "}}"#
+    )
+    .is_err());
+    // 既有寫法照舊。
+    for text in [
+        r#"{"disposition":{"disposition":"repair"}}"#,
+        r#"{"disposition":{"disposition":{"dismissed":{"reason":"略過"}}}}"#,
+        r#""approve""#,
+    ] {
+        let record = serde_json::from_str::<AnswerRecord>(text).unwrap();
+        assert_eq!(serde_json::to_string(&record).unwrap(), text);
+    }
 }

@@ -7,7 +7,8 @@
 | 核准 ship candidate | 走 `approval-checklist.md`；全部通過才 decide（question 0、answer `"approve"`） |
 | 核准前發現中、高嚴重度問題 | 先寫決策紀錄，撤回，修正卡片後以 rN 重送；不要核准後再補 |
 | sizing 過大（sizing_not_green） | 讀 planner 的 `tasks`。實作內容還能分開（純函式與接線、不同使用點、不同測試群）就撤回並拆成依序的多張；實際改動已經很小、任務多半是 gate／cfg／review 等固定流程時，可依詢問選項回答 approve 繼續原 plan（仍須通過 plan review），並記錄理由 |
-| spec 有問題（ApproveSpecChange） | 讀 review 的 `spec_issue`。若是卡片前提錯誤，承認並撤回；若是驗收與既有測試衝突，先判斷既有行為是不是規格要求的，再決定改卡片或授權改測試；一律撤回後送 rN |
+| spec 有問題（ApproveSpecChange） | 讀 review 的 `spec_issue`。作法不清楚就用[附說明的裁定](../../../m7-blocked-resume.md#回覆-builder-回報的阻礙)；驗收條文要改就修訂 spec；若是驗收與既有測試衝突，先判斷既有行為是不是規格要求的；卡片前提錯誤就撤回，修正後送 rN |
+| builder 回報與 spec 衝突（BuilderBlocker） | 用附說明的裁定寫明要照哪一邊、怎麼做。只回 repair 而不附說明，builder 會再次回報同樣的衝突 |
 | 對抗審查達上限 | 讀每一輪 review 的意見。常見原因是 builder 沒交出驗收要求的證據或命令輸出、或卡片要求的證據本身做不到。撤回後修正卡片（寫明已知根因、縮小或明確化驗收）送 rN |
 | 待處理（重試用完，RetryExhausted） | 先讀最後一次 build 與 review 找出根因。暫時性失敗就再給幾次；同一個模型反覆犯同樣的錯就換授權名單內的其他模型；需求或卡片有問題就撤回，修正後送 rN。答案格式見[重試用完後的選擇](../../../m7-blocked-resume.md#重試用完後的選擇) |
 | 整合驗證失敗 | 見 `troubleshooting.md`；修正以新 claim 送，修好前不推備份 |

@@ -3126,6 +3126,7 @@ fn adopt_plan_tx(
         let target: Plan = serde_json::from_str(&target_json)?;
         invalidate_changed_gate_jobs_tx(tx, &claim_id, &previous, &target)?;
     }
+    adopt_plan_spec_tx(tx, &plan)?;
     insert_notification_tx(
         tx,
         Some(&ClaimId::from(claim_id)),
@@ -3134,6 +3135,41 @@ fn adopt_plan_tx(
         current_unix_seconds(),
     )?;
     Ok(())
+}
+
+/// 修訂後的 spec 隨第一個以它為準的 plan 一起採納，claim 從此以新版驗收。
+fn adopt_plan_spec_tx(tx: &Transaction<'_>, plan: &Plan) -> Result<(), StoreError> {
+    let changed = tx.execute(
+        "UPDATE claims SET spec_version = ?1 WHERE claim_id = ?2 AND spec_version < ?1",
+        params![plan.spec_version, plan.claim.as_ref()],
+    )?;
+    if changed == 0 {
+        return Ok(());
+    }
+    let (spec_id, content): (String, String) = tx.query_row(
+        "SELECT s.spec_id, s.content_json FROM claims c
+         JOIN specs s ON s.spec_id = c.spec_id AND s.version = c.spec_version
+         WHERE c.claim_id = ?1",
+        [plan.claim.as_ref()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let spec: Spec = serde_json::from_str(&content)?;
+    let decision = Decision {
+        id: DecisionId::from(format!(
+            "core-spec-{}",
+            &Digest::of(&(&plan.claim, &spec_id, plan.spec_version)).to_string()[..16]
+        )),
+        claim: Some(plan.claim.clone()),
+        kind: DecisionKind::SpecAdopted {
+            spec: thala_domain::ids::SpecVersionRef {
+                spec_id: spec.id,
+                version: spec.version,
+            },
+            derived_from: spec.derived_from,
+        },
+        seq: Seq(allocate_seq(tx)? as u64),
+    };
+    insert_decision_tx(tx, &decision)
 }
 
 fn validate_plan_for_adoption_tx(
@@ -7825,7 +7861,11 @@ fn insert_decision_with_origin_tx(
     decision: &Decision,
     origin: Option<&str>,
 ) -> Result<(), StoreError> {
-    let kind = enum_tag(&decision.kind)?;
+    // 附說明的裁定仍是 finding 處置，沿用既有 kind，不需更新 schema。
+    let kind = match &decision.kind {
+        DecisionKind::FindingRuling(_) => "finding_disposition_override".to_owned(),
+        kind => enum_tag(kind)?,
+    };
     let (
         original,
         source,

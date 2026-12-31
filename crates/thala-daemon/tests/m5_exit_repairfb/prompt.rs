@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use thala_domain::decision::{Decision, DecisionKind};
+use thala_domain::decision::{Decision, DecisionKind, FindingRulingRecord};
 use thala_domain::evidence::{
     Evidence, EvidenceProducer, EvidenceVerdict, Finding, FindingDisposition,
 };
@@ -400,4 +400,119 @@ fn m7_builder_blocker_contract_only_accompanies_repair_feedback() {
             &["已由主 agent 排除"],
         );
     }
+}
+
+/// 主 agent 附說明的裁定（#189）：builder 與 reviewer 都要看到，只帶目前有效的那一筆。
+#[test]
+fn m7_main_agent_ruling_reaches_the_next_builder_and_reviewer() {
+    const HEADING: &str = "# 主 agent 的裁定";
+    let (mut facts, _) = fixture("main-agent-ruling");
+    seed_fixture_seq(&mut facts);
+    let evidence = push_evidence(&mut facts, false, "review-ruled", 2, fail(REVIEW), 100);
+    let prompts = |facts: &ClaimFacts| {
+        let reloaded = persist_claim_facts_for_test(facts).unwrap();
+        let mut found = Vec::new();
+        for facts in [facts, &reloaded] {
+            for stage in &facts.plan.as_ref().unwrap().stages {
+                let mut text = String::new();
+                super::append(&mut text, facts, stage);
+                found.push((stage.persona, text));
+            }
+        }
+        assert!(found
+            .iter()
+            .any(|(persona, _)| *persona == Persona::Builder));
+        assert!(found
+            .iter()
+            .any(|(persona, _)| *persona == Persona::Reviewer));
+        found
+    };
+    let decide = |facts: &mut ClaimFacts, seq: u64, kind: DecisionKind| {
+        facts.decisions.push(Decision {
+            id: DecisionId::from(format!("ruling-{seq}")),
+            claim: Some(facts.claim.id.clone()),
+            kind,
+            seq: Seq(seq),
+        })
+    };
+    let ruling = |note: &str| {
+        DecisionKind::FindingRuling(FindingRulingRecord {
+            evidence: evidence.clone(),
+            finding: REVIEW.into(),
+            disposition: FindingDisposition::Repair,
+            note: NonEmptyString::new(note).unwrap(),
+        })
+    };
+    let plain = || DecisionKind::FindingDispositionOverride {
+        evidence: evidence.clone(),
+        finding: REVIEW.into(),
+        disposition: FindingDisposition::Repair,
+    };
+
+    // 沒有說明的回答維持原樣。
+    decide(&mut facts, 200, plain());
+    assert!(prompts(&facts)
+        .iter()
+        .all(|(_, text)| !text.contains(HEADING)));
+
+    decide(&mut facts, 201, ruling("較早的裁定"));
+    decide(&mut facts, 202, ruling("改用 `close` 分支\n不要動 spec"));
+    for (persona, text) in prompts(&facts) {
+        if persona == Persona::Planner {
+            assert!(!text.contains(HEADING));
+            continue;
+        }
+        assert!(text.contains(HEADING) && text.contains(REVIEW), "{text}");
+        assert!(
+            text.contains(r"改用 \u0060close\u0060 分支\n不要動 spec"),
+            "{text}"
+        );
+        assert!(!text.contains("較早的裁定"), "{text}");
+        assert_eq!(
+            text.contains("仍須依驗收標準獨立審查"),
+            persona == Persona::Reviewer
+        );
+    }
+
+    // 之後改用不附說明的回答，或採納新版 spec，舊裁定都不再帶入。
+    let mut answered = facts.clone();
+    decide(&mut answered, 203, plain());
+    assert!(prompts(&answered)
+        .iter()
+        .all(|(_, text)| !text.contains(HEADING)));
+    let adopted = DecisionKind::SpecAdopted {
+        spec: facts.claim.spec.clone(),
+        derived_from: None,
+    };
+    decide(&mut facts, 204, adopted);
+    assert!(prompts(&facts)
+        .iter()
+        .all(|(_, text)| !text.contains(HEADING)));
+}
+
+/// 採納新版 spec 後，舊 candidate 的審查意見不再要求 builder 修復（#189）。
+#[test]
+fn m7_adopted_spec_revision_drops_feedback_from_older_candidates() {
+    let (mut facts, _) = fixture("revised-spec-feedback");
+    seed_fixture_seq(&mut facts);
+    push_evidence(&mut facts, false, "review-old-spec", 2, fail(REVIEW), 100);
+    for prompt in builder_prompts(&facts) {
+        assert_repair(&prompt, &[REVIEW], &[]);
+    }
+    facts.spec.version += 1;
+    facts.spec_latest_version = facts.spec.version;
+    facts.claim.spec.version = facts.spec.version;
+    facts.plan.as_mut().unwrap().spec_version = facts.spec.version;
+    let stage = facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .stages
+        .iter()
+        .find(|stage| stage.id == StageId::from(BUILD))
+        .unwrap();
+    let mut prompt = String::new();
+    super::append(&mut prompt, &facts, stage);
+    assert!(!prompt.contains("# SemanticRepair"), "{prompt}");
+    assert!(!prompt.contains(REVIEW), "{prompt}");
 }

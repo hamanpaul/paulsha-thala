@@ -79,6 +79,114 @@ fn check_same_uid_credential_source(
     }
 }
 
+/// Codex 換新登入後，舊的 refresh token 就不能再用。job 內換新的登入若沒有存回，下一個 job 會登入失敗（#122）。
+///
+/// 只用於同 UID 受管部署，job 與憑證來源本來就屬於同一帳號。來源不存在代表已撤銷，不重建。
+/// 只接受同一帳號且換新時間較晚的登入，並只更新 token 與換新時間，其餘欄位維持來源的值。
+/// 這種部署沒有授予紀錄，收取時不刪憑證，job HOME 會再保留一小時，因此只需要在輪詢時檢查。
+pub(crate) fn adopt_refreshed_codex_login(
+    config: &crate::config::DaemonConfig,
+) -> io::Result<bool> {
+    if config.deployment != crate::config::DeploymentKind::Local
+        || !config.managed_release
+        || !config.same_uid_execution_enabled
+    {
+        return Ok(false);
+    }
+    let homes = match fs::read_dir(&config.paths.job_home_root) {
+        Ok(homes) => homes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let mut logins = Vec::new();
+    for home in homes {
+        // 讀不到或寫到一半的檔案留待下一次輪詢，不能擋住其他 job 的登入。
+        if let Ok(Some(login)) = read_codex_login(&home?.path().join(".codex/auth.json")) {
+            logins.push(login);
+        }
+    }
+    let source = Path::new(&config.paths.credential_source_dir).join("codex/auth.json");
+    let Some(current) = read_codex_login(&source)? else {
+        return Ok(false);
+    };
+    let Some(mut newest) = logins
+        .into_iter()
+        .filter(|login| login.account == current.account && login.refreshed > current.refreshed)
+        .max_by(|left, right| left.refreshed.cmp(&right.refreshed))
+    else {
+        return Ok(false);
+    };
+    let mut merged = current.document;
+    for field in CODEX_TOKEN_FIELDS {
+        merged["tokens"][field] = newest.document["tokens"][field].take();
+    }
+    merged["last_refresh"] = newest.document["last_refresh"].take();
+    replace_unchanged(
+        &source,
+        &current.bytes,
+        &serde_json::to_vec_pretty(&merged)?,
+    )
+}
+
+/// 寫暫存檔的期間 sync-creds 可能已更換或移除來源，這時以它的結果為準，下一輪再比較。
+fn replace_unchanged(path: &Path, expected: &[u8], bytes: &[u8]) -> io::Result<bool> {
+    let temporary = write_private_sibling(path, bytes)?;
+    if !fs::read(path).is_ok_and(|current| current == expected) {
+        fs::remove_file(temporary)?;
+        return Ok(false);
+    }
+    fs::rename(temporary, path)?;
+    Ok(true)
+}
+
+const CODEX_TOKEN_FIELDS: [&str; 3] = ["id_token", "access_token", "refresh_token"];
+
+struct CodexLoginRecord {
+    bytes: Vec<u8>,
+    document: serde_json::Value,
+    account: String,
+    /// 秒數，以及去掉尾端零的小數位，可直接比較先後。
+    refreshed: (u64, String),
+}
+
+/// 讀取 Codex 的 ChatGPT 登入。檔案不存在，或不是完整的登入（例如 API key）時回 `None`。
+fn read_codex_login(path: &Path) -> io::Result<Option<CodexLoginRecord>> {
+    const LIMIT: u64 = 1024 * 1024;
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() && metadata.len() <= LIMIT => {}
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let bytes = fs::read(path)?;
+    let Ok(document) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return Ok(None);
+    };
+    let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().trim().to_owned();
+    let account = text(&document["tokens"]["account_id"]);
+    if account.is_empty()
+        || CODEX_TOKEN_FIELDS
+            .iter()
+            .any(|field| text(&document["tokens"][field]).is_empty())
+    {
+        return Ok(None);
+    }
+    let refreshed = text(&document["last_refresh"]);
+    let Some(seconds) = crate::github::rfc3339_utc_to_unix(&refreshed) else {
+        return Ok(None);
+    };
+    let fraction = refreshed
+        .trim_end_matches('Z')
+        .split_once('.')
+        .map_or("", |(_, fraction)| fraction.trim_end_matches('0'));
+    Ok(Some(CodexLoginRecord {
+        bytes,
+        account,
+        refreshed: (seconds, fraction.to_owned()),
+        document,
+    }))
+}
+
 /// A poll that cannot even fingerprint its source must also revoke the published generation.
 pub(crate) fn revoke_cache(cache_dir: &Path) -> io::Result<()> {
     let _lease = cache_generation_lock()
@@ -340,15 +448,20 @@ fn copy_regular_file(source: &Path, destination: &Path) -> io::Result<()> {
     let mut input = fs::File::open(source)?;
     let mut bytes = Vec::new();
     input.read_to_end(&mut bytes)?;
+    fs::rename(write_private_sibling(destination, &bytes)?, destination)
+}
+
+/// 在目的地旁寫好私有的暫存檔，由呼叫端替換過去。
+fn write_private_sibling(destination: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
     let temporary = temporary_sibling(destination)?;
     let mut output = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&temporary)?;
-    output.write_all(&bytes)?;
+    output.write_all(bytes)?;
     output.sync_all()?;
     set_private_file_mode(&temporary)?;
-    fs::rename(temporary, destination)
+    Ok(temporary)
 }
 
 fn temporary_sibling(destination: &Path) -> io::Result<PathBuf> {
@@ -436,6 +549,173 @@ mod tests {
     use std::fs;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    fn login(account: &str, token: &str, refreshed: &str) -> serde_json::Value {
+        serde_json::json!({
+            "auth_mode": "chatgpt", "OPENAI_API_KEY": null, "last_refresh": refreshed,
+            "tokens": {"account_id": account, "id_token": format!("id-{token}"),
+                "access_token": format!("access-{token}"), "refresh_token": format!("refresh-{token}")}
+        })
+    }
+
+    struct CodexSite {
+        _root: tempfile::TempDir,
+        config: crate::config::DaemonConfig,
+        source: std::path::PathBuf,
+    }
+
+    impl CodexSite {
+        fn new() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let mut paths = crate::config::runtime_paths_from(root.path(), root.path());
+            paths.credential_source_dir = root.path().join("source").display().to_string();
+            paths.credential_cache_dir = root.path().join("cache").display().to_string();
+            paths.job_home_root = root.path().join("homes").display().to_string();
+            let config = serde_json::from_value(serde_json::json!({
+                "paths": paths, "repo_dir": root.path(), "harness_tables": [], "persona_uids": {},
+                "core_uid": null, "same_uid_execution_enabled": true, "managed_release": true,
+                "discovery_concurrency": 1, "launch_quota_max_age_secs": 3600, "job_timeout_secs": {},
+                "gate_timeout_secs": 60, "straggler_grace_secs": 1, "kill_grace_secs": 1,
+                "retention_secs": 3600, "tick_interval_ms": 10, "worktree_capacity": 1,
+                "job_git_identity": ["Test", "test@example.invalid"], "powershell_bin": "pwsh",
+                "inherited_env": {}, "toolchain_executables": {}
+            }))
+            .unwrap();
+            let site = Self {
+                source: root.path().join("source/codex/auth.json"),
+                _root: root,
+                config,
+            };
+            write(
+                &site.source,
+                &login("team", "old", "2026-12-21T10:17:24.328078864Z"),
+            );
+            site
+        }
+
+        fn job(&self, name: &str, value: &serde_json::Value) -> std::path::PathBuf {
+            let path = std::path::Path::new(&self.config.paths.job_home_root)
+                .join(name)
+                .join(".codex/auth.json");
+            write(&path, value);
+            path
+        }
+
+        fn adopt(&self) -> bool {
+            super::adopt_refreshed_codex_login(&self.config).unwrap()
+        }
+
+        fn saved(&self) -> serde_json::Value {
+            serde_json::from_slice(&fs::read(&self.source).unwrap()).unwrap()
+        }
+    }
+
+    fn write(path: &std::path::Path, value: &serde_json::Value) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, value.to_string()).unwrap();
+    }
+
+    #[test]
+    fn refreshed_codex_login_is_saved_without_unrelated_fields() {
+        let site = CodexSite::new();
+        site.job("job-1@1", &login("team", "older", "2026-12-20T00:00:00Z"));
+        site.job("job-2@1", &login("team", "new", "2026-12-31T09:00:01.25Z"));
+        let mut newest = login("team", "newest", "2026-12-31T09:00:01.5Z");
+        newest["OPENAI_API_KEY"] = "other-key".into();
+        newest["tokens"]["extra"] = "extra".into();
+        site.job("job-3@1", &newest);
+
+        assert!(site.adopt());
+        assert_eq!(
+            site.saved(),
+            login("team", "newest", "2026-12-31T09:00:01.5Z")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&site.source).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert_eq!(
+            fs::read_dir(site.source.parent().unwrap()).unwrap().count(),
+            1
+        );
+        assert!(!site.adopt(), "已存回的登入不重複寫入");
+    }
+
+    #[test]
+    fn unusable_codex_logins_leave_the_source_alone() {
+        let site = CodexSite::new();
+        let before = fs::read(&site.source).unwrap();
+        site.job(
+            "other-account@1",
+            &login("someone", "x", "2026-12-31T09:00:00Z"),
+        );
+        site.job(
+            "same-time@1",
+            &login("team", "x", "2026-12-21T10:17:24.32807886400Z"),
+        );
+        for (name, field) in [
+            ("no-refresh@1", "refresh_token"),
+            ("no-access@1", "access_token"),
+        ] {
+            let mut value = login("team", "x", "2026-12-31T09:00:00Z");
+            value["tokens"][field] = "".into();
+            site.job(name, &value);
+        }
+        site.job("bad-time@1", &login("team", "x", "tomorrow"));
+        site.job("api-key@1", &serde_json::json!({"OPENAI_API_KEY": "key"}));
+        let partial = site.job("partial@1", &serde_json::json!({}));
+        fs::write(partial, br#"{"tokens":{"account_id":"team""#).unwrap();
+        fs::create_dir_all(std::path::Path::new(&site.config.paths.job_home_root).join("empty@1"))
+            .unwrap();
+        #[cfg(unix)]
+        {
+            let real = site._root.path().join("elsewhere.json");
+            write(&real, &login("team", "x", "2026-12-31T09:00:00Z"));
+            let link = site.job("link@1", &serde_json::json!({}));
+            fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(real, link).unwrap();
+        }
+        assert!(!site.adopt());
+        assert_eq!(fs::read(&site.source).unwrap(), before);
+    }
+
+    #[test]
+    fn source_changed_during_save_is_kept() {
+        let site = CodexSite::new();
+        let before = fs::read(&site.source).unwrap();
+        let folder = site.source.parent().unwrap();
+        fs::write(&site.source, b"synced").unwrap();
+        assert!(!super::replace_unchanged(&site.source, &before, b"stale").unwrap());
+        assert_eq!(fs::read(&site.source).unwrap(), b"synced");
+        assert_eq!(fs::read_dir(folder).unwrap().count(), 1);
+        fs::remove_file(&site.source).unwrap();
+        assert!(!super::replace_unchanged(&site.source, &before, b"stale").unwrap());
+        assert_eq!(
+            fs::read_dir(folder).unwrap().count(),
+            0,
+            "已移除的登入不重建"
+        );
+    }
+
+    #[test]
+    fn codex_login_is_only_saved_for_managed_same_uid_and_existing_source() {
+        for change in ["container", "unmanaged", "leased", "revoked"] {
+            let mut site = CodexSite::new();
+            site.job("job@1", &login("team", "new", "2026-12-31T09:00:00Z"));
+            match change {
+                "container" => {
+                    site.config.deployment = crate::config::DeploymentKind::Container;
+                }
+                "unmanaged" => site.config.managed_release = false,
+                "leased" => site.config.same_uid_execution_enabled = false,
+                _ => fs::remove_file(&site.source).unwrap(),
+            }
+            assert!(!site.adopt(), "{change}");
+            assert_eq!(site.source.exists(), change != "revoked", "{change}");
+        }
+    }
 
     #[test]
     fn same_uid_managed_rejects_jev_before_copy() {

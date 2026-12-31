@@ -310,6 +310,12 @@ fn tick_state(context: TickContext<'_>, state: &mut ScheduleState) -> io::Result
     if poll_due {
         state.last_credential_poll_unix = Some(now_unix);
         state.credential_polls = state.credential_polls.saturating_add(1);
+        // 先存回 job 內換新的登入，下面的來源比對就會在同一輪更新快取。
+        match crate::cred::adopt_refreshed_codex_login(config) {
+            Ok(true) => eprintln!("codex 登入已在 job 內換新，已存回憑證來源"),
+            Ok(false) => {}
+            Err(error) => eprintln!("codex 登入無法存回憑證來源：{error}"),
+        }
         let source = Path::new(&config.paths.credential_source_dir);
         let cache = Path::new(&config.paths.credential_cache_dir);
         let cache_generation = credential_contents_fingerprint(cache).ok();
@@ -1123,6 +1129,67 @@ mod tests {
             "powershell_bin": "pwsh", "inherited_env": {}, "toolchain_executables": {}
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn poll_saves_refreshed_codex_login_and_updates_cache() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = config(directory.path());
+        config.managed_release = true;
+        config.same_uid_execution_enabled = true;
+        config.credential_poll_secs = 1;
+        config.paths.job_home_root = directory.path().join("homes").display().to_string();
+        let login = |token: &str, refreshed: &str| {
+            serde_json::json!({"last_refresh": refreshed, "tokens": {
+                "account_id": "team", "id_token": token, "access_token": token, "refresh_token": token}})
+        };
+        let write = |path: &Path, value: &serde_json::Value| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, value.to_string()).unwrap();
+        };
+        let source = Path::new(&config.paths.credential_source_dir).join("codex/auth.json");
+        write(&source, &login("old", "2026-12-21T00:00:00Z"));
+        crate::cred::sync_config(&config).unwrap();
+        let connection =
+            thala_store::connection::open_path(&directory.path().join("test.db")).unwrap();
+        let mut state = ScheduleState::default();
+        let mut tick = |now_unix| {
+            tick_state(
+                TickContext {
+                    connection: &connection,
+                    config: &config,
+                    now_unix,
+                    pending: &BTreeSet::new(),
+                },
+                &mut state,
+            )
+            .unwrap()
+        };
+        assert!(tick(100).is_empty());
+        let fresh = login("new", "2026-12-31T00:00:00Z");
+        write(
+            &Path::new(&config.paths.job_home_root).join("job@1/.codex/auth.json"),
+            &fresh,
+        );
+        // 收取 job 時不能刪掉還沒存回的登入。
+        crate::cred_grant::revoke(
+            &connection,
+            &config,
+            &thala_domain::job::JobRef {
+                job: "job".into(),
+                attempt: 1,
+            },
+        )
+        .unwrap();
+        assert!(tick(101).contains(&HarnessKind::Codex));
+        for path in [
+            source,
+            Path::new(&config.paths.credential_cache_dir).join(".codex/auth.json"),
+        ] {
+            let saved: serde_json::Value =
+                serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            assert_eq!(saved, fresh);
+        }
     }
 
     #[test]

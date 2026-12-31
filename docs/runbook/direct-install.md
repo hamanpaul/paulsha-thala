@@ -44,8 +44,21 @@ THALA_IMAGE="$image" "$ctl" up --fresh
 
 ## 放入憑證與 repo
 
+**給 Thala 獨立的登入，不要複製平常使用的那一份。** Codex 與 Claude 的登入每次換新後，舊的就會失效。共用同一份登入時，任何一方換新都可能讓另一方登入失敗。
+
+準備一個專用的來源目錄。它不能包含 `$D/data`，所以不能直接用 `$HOME`。
+
 ```bash
-THALA_CREDENTIAL_SOURCE="$HOME" "$ctl" sync-creds --harness claude --harness codex
+cred="$HOME/.thala-cred-src"
+mkdir -p "$cred/codex" "$cred/claude"
+CODEX_HOME="$cred/codex" codex login --device-auth
+```
+
+- **Codex：** 用上面的指令另外登入一次。之後 job 換新登入時，Thala 會在 30 秒內存回自己的憑證，不需要再同步。
+- **Claude：** 依[長期 token 的步驟](m5-claude-long-lived-token.md)建立 `$cred/claude/.credentials.json`。
+
+```bash
+THALA_CREDENTIAL_SOURCE="$cred" "$ctl" sync-creds --harness claude --harness codex
 "$ctl" sync-skills --src "$HOME/.agents/skills"
 "$ctl" seed-repo <URL 或 bundle>
 "$ctl" reload
@@ -53,6 +66,8 @@ THALA_CREDENTIAL_SOURCE="$HOME" "$ctl" sync-creds --harness claude --harness cod
 "$ctl" exec doctor --strict
 "$ctl" exec intake open
 ```
+
+來源的 Codex 登入比 Thala 目前的舊時，`sync-creds` 會保留 Thala 的那一份並提示。Codex 登入失效時，重新執行上面的登入與同步即可。
 
 `doctor --strict` 通過後才開放收件。repo 的目標分支要先有 [gate 定義](../m7-multi-repo-upgrade.md#2-在來源-repo-準備-gate)，claim 才能驗收。
 

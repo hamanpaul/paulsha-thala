@@ -76,6 +76,39 @@ fn credentials_and_jev() {
     assert!(!r.join("creds").exists());
     assert!(!r.join("docker").exists());
 }
+/// Thala 存回換新的登入後，同一帳號的舊來源不能再蓋回去（#122）。
+#[test]
+fn older_codex_source_does_not_replace_saved_login() {
+    let f = setup();
+    let r = f.tmp.path();
+    let source = r.join("source");
+    let saved = r.join("data/credential-source/codex/auth.json");
+    let login = |account: &str, refreshed: &str| {
+        format!(r#"{{"tokens":{{"account_id":"{account}"}},"last_refresh":"{refreshed}"}}"#)
+    };
+    let sync = |value: &str| {
+        fs::write(source.join("codex/auth.json"), value).unwrap();
+        let output = run(&f, &["sync-creds", "--harness", "codex"], &source);
+        ok(&output);
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let first = login("team", "2026-12-31T09:00:01.5Z");
+    assert!(!sync(&first).contains("保留"));
+    for older in ["2026-12-31T09:00:01.25Z", "2026-12-21T00:00:00Z"] {
+        assert!(sync(&login("team", older)).contains("codex=保留較新的登入"));
+        assert_eq!(fs::read_to_string(&saved).unwrap(), first);
+    }
+    // 重新登入的時間較晚，換帳號或明確移除後也照常更換。
+    let again = login("team", "2027-01-01T00:00:00Z");
+    assert!(!sync(&again).contains("保留"));
+    let other = login("other", "2026-12-01T00:00:00Z");
+    assert!(!sync(&other).contains("保留"));
+    assert_eq!(fs::read_to_string(&saved).unwrap(), other);
+    ok(&run(&f, &["sync-creds", "--remove", "codex"], &source));
+    let older = login("other", "2026-11-01T00:00:00Z");
+    assert!(!sync(&older).contains("保留"));
+    assert_eq!(fs::read_to_string(&saved).unwrap(), older);
+}
 #[test]
 fn source_ancestor_is_refused() {
     let f = setup();

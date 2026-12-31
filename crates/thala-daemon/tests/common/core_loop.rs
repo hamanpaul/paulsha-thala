@@ -25,6 +25,11 @@ impl CoreProcess {
         self.child.id()
     }
 
+    #[allow(dead_code)]
+    pub fn is_running(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
     /// Waits until this generation of Core has completed at least one tick (core-tick.json exists);
     /// a Core that exits first is reported with its status.
     pub fn wait_for_first_tick(&mut self) -> io::Result<()> {

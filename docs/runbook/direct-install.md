@@ -8,7 +8,7 @@
 - `git` 2.38 以上、`python3`、`gcc`、可用的 Docker，以及已安裝的 `agy`（會包進 runtime）。
 - user manager 已委派 memory 與 pids，`/run/user/<uid>` 是 tmpfs。
 
-**先決定是否接受 Docker 風險。** 部署帳號若能使用 Docker，job 也能經由 Docker 取得主機 root 權限。確定接受才在產生設定時加上 `--docker-api-reachable-ack`，否則 `up` 會拒絕啟動。
+**先決定是否接受 Docker 風險。** 部署帳號能使用 Docker，job 就能經由 Docker 取得主機 root 權限。以下指令以 `--docker-api-reachable-ack` 表示你已接受。不接受時請勿繼續，否則 `preflight` 和 `up` 都會拒絕。
 
 ## 安裝
 
@@ -30,7 +30,7 @@ THALA_AGY_FILE="$(command -v agy)" THALA_HOST_ROOT="$C" "$ctl" build --tag "$ima
 python3 docker/generate-default-config.py crates/thala-daemon/harness "$C/daemon.json" \
   --repo-id "$repo_id" --managed-release \
   --same-uid-root "$D/data" --same-uid-run "/run/user/$(id -u)/thala-$instance" \
-  --program-prefix "$D/runtimes/current"
+  --program-prefix "$D/runtimes/current" --docker-api-reachable-ack
 chmod 0600 "$C/daemon.json"
 python3 scripts/direct/ctl-env.py write --instance "$instance" \
   --config "$C/daemon.json" --runtimes-dir "$D/runtimes"

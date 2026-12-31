@@ -177,15 +177,17 @@ pub(crate) fn run_loop(
             crate::gates::reconcile_after_core_ready(&connection),
             &mut round,
         );
-        if let Err(error) = m5_hold_checkpoint(&connection, unix_now()) {
-            eprintln!("Core hold 檢查點失敗：{error}");
-        }
+        keep_running(
+            "hold checkpoint",
+            m5_hold_checkpoint(&connection, unix_now()),
+            &mut round,
+        );
         let started = Instant::now();
-        if let Err(error) =
-            service_due_discoveries(&connection, &config, &mut discovery_work, unix_now())
-        {
-            eprintln!("Core discovery scheduling failed: {error}");
-        }
+        keep_running(
+            "discovery scheduling",
+            service_due_discoveries(&connection, &config, &mut discovery_work, unix_now()),
+            &mut round,
+        );
         keep_running(
             "skill scan",
             periodic_skill_scan::tick(&connection, &config, unix_now()),

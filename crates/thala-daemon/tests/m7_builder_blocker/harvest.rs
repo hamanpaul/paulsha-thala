@@ -308,7 +308,7 @@ fn m7_repair_that_only_adds_a_commit_asks_the_main_agent() {
     result.binding.stage_contract_digest = job.stage_contract_digest;
     result.binding.input_manifest_digest = job.input.digest();
     result.binding.resolved_agent_model = job.agent_model.clone();
-    let harvest = |facts: &ClaimFacts| {
+    let harvest_as = |facts: &ClaimFacts, job: &Job| {
         let db = thala_store::connection::open_fixture_in_memory().unwrap();
         thala_testkit::builders::write_claim_facts_fixture(&db, facts).unwrap();
         let head = repo.cli.head_commit(&path).unwrap();
@@ -361,7 +361,7 @@ fn m7_repair_that_only_adds_a_commit_asks_the_main_agent() {
             &crate::config::runtime_paths_from(&path, &path),
             30,
             facts,
-            &job,
+            job,
             &launch,
             Some(&terminal),
             &mut collected,
@@ -377,6 +377,7 @@ fn m7_repair_that_only_adds_a_commit_asks_the_main_agent() {
             .collect::<Vec<_>>();
         (candidate, collected.outcome, reasons)
     };
+    let harvest = |facts: &ClaimFacts| harvest_as(facts, &job);
 
     git(
         &path,
@@ -388,7 +389,7 @@ fn m7_repair_that_only_adds_a_commit_asks_the_main_agent() {
     assert_eq!(blocker.kind, BuilderBlockerKind::NotFixableByFileChanges);
     assert_eq!(blocker.finding, "修正要求");
     let same = thala_domain::next_step::same_content_reason(&facts.candidates[0].id);
-    assert_eq!(reasons, [same]);
+    assert_eq!(reasons, std::slice::from_ref(&same));
 
     // 忘了提交的修改仍是 builder 的失誤，照常重試。
     std::fs::write(path.join("tracked"), "忘了提交").unwrap();
@@ -419,4 +420,14 @@ fn m7_repair_that_only_adds_a_commit_asks_the_main_agent() {
     facts.latest_spec = Some(revised);
     let candidate = harvest(&facts).0.unwrap();
     assert_eq!(candidate.spec_version, facts.spec.version);
+
+    // 採納新版後才收取時，舊 job 已失效，不會產生 candidate，也不會讓舊內容變成符合新版。
+    facts.spec = facts.latest_spec.take().unwrap();
+    facts.claim.spec.version = facts.spec.version;
+    let mut stale = job.clone();
+    stale.current = false;
+    facts.jobs.last_mut().unwrap().current = false;
+    let (candidate, _, reasons) = harvest_as(&facts, &stale);
+    assert!(candidate.is_none());
+    assert!(!reasons.contains(&same));
 }

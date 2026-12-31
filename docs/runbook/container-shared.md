@@ -41,8 +41,10 @@ THALA_IMAGE="$image" "$ctl" up --fresh
 
 ## 放入憑證與 repo
 
+先依[直接部署的說明](direct-install.md#放入憑證與-repo)準備 Thala 專用的登入。
+
 ```bash
-THALA_CREDENTIAL_SOURCE="$HOME" "$ctl" sync-creds --harness claude
+THALA_CREDENTIAL_SOURCE="$HOME/.thala-cred-src" "$ctl" sync-creds --harness claude
 "$ctl" sync-skills --src "$HOME/.agents/skills"
 "$ctl" seed-repo <第一個 repo 的路徑、bundle 或 URL>
 "$ctl" reload

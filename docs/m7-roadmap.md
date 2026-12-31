@@ -1,6 +1,6 @@
 # M7／M8 開發順序
 
-M7 的第一項是多 repo，已隨 0.0.4 發版。這裡只列還沒做完的事，已完成的項目見 [CHANGELOG](../CHANGELOG.md)。狀態核對到 2026-12-31，之後以 GitHub issues 為準。
+M7 的第一項是多 repo，已隨 0.0.4 發版。這裡只列還沒做完的事，已完成的項目見 [CHANGELOG](../CHANGELOG.md)。狀態核對到 2027-01-01，之後以 GitHub issues 為準。
 
 - open 未完成，partial 部分完成，unclear 待釐清，fixed 已完成。
 - S、M、L 是估計規模。
@@ -8,13 +8,9 @@ M7 的第一項是多 repo，已隨 0.0.4 發版。這裡只列還沒做完的�
 
 ## M7 接下來的順序
 
-owner 於 2026-12-31 決定 M7 只留下會卡住 claim 或一直耗用額度的項目，依序處理。
+owner 於 2026-12-31 決定 M7 只留下會卡住 claim 或一直耗用額度的項目。現在只剩跨主機管理：在一台主機查看與管理其他主機的 Thala。可用的操作範圍待 owner 決定。
 
-1. #122：輪換式登入憑證約 10 天失效。
-2. 完成後，評估 JEV 自動判斷要不要留在 M7。
-3. 跨主機管理：在一台主機查看與管理其他主機的 Thala。範圍待 owner 決定。
-
-其餘項目延後，不擋 M7 出關，包含 Hippo、PatchMUD、進階工作流程、完整成本分析、Windows 完整端到端、新 provider、自我升級與多 UID。
+其餘項目延後，不擋 M7 出關，包含 JEV 自動判斷、Hippo、PatchMUD、進階工作流程、完整成本分析、Windows 完整端到端、新 provider、自我升級與多 UID。
 
 ## 需要 owner 裁決
 
@@ -42,7 +38,7 @@ owner 於 2026-12-31 決定 M7 只留下會卡住 claim 或一直耗用額度的
 | 受控主機多 UID | unclear；是否有需求待 owner 裁決。 |
 | paulshaclaw／monitor 深化 | partial；深化項目未定義，寫入類整合不做。 |
 | M7 出關：多 repo 互不干擾，共享 global agent／quota／budget | 直接部署見 `m7_repo_queue`、`m7_repo_resources`、`m7_repo_fairness` 和 `m7_repo_upgrade` 測試。 |
-| JEV：每個判斷點獨立 qualification 與持續 audit | open；逐點建立資格與稽核。是否列入 M7 出關，待 #122 完成後評估。 |
+| 延後：JEV 每個判斷點獨立 qualification 與持續 audit | open；延後。正式環境的 56 張 claim 向主 agent 提問 55 次，都是核准合併或拆分計畫，沒有 JEV 能代答的問題。 |
 | 延後：所有新 provider 通過 C5／C6 | unclear；新增 provider 時才能判定。 |
 | M7 出關：C1～C9 持續 regression green | partial；穩定全綠，root 測試被 skip 部分需單測。 |
 | M7 限制 | fixed；不做 distributed Core、leader election、shared DB 或第二套 runtime state machine。 |
@@ -99,7 +95,6 @@ owner 於 2026-12-31 決定 M7 只留下會卡住 claim 或一直耗用額度的
 | 營運 #98 | open M；決定租用 UID 是否設 per-UID RLIMIT_NPROC，目前只是設計風險；與多 repo 一起評估。 |
 | 營運 #185 | 寫入後首次重讀 runtime 觀測的成本隨 snapshot 筆數增加，另案追蹤。 |
 | 營運 #119 | open S；容器前置 .thala-bin，或依裁決更新規格／README 並由 check-config 提示。 |
-| 營運 #122 | open M；依 O-10 有條件回寫或提示 sync-creds，補部署指引。 |
 | 營運 #123 | open S；Claude 解析 Bash 讀取與 tool_result，無法解析設 incomplete，補 prompt 與測試。 |
 | 營運 Core tick 耗時 | partial L。每個未結案 claim 每輪仍完整載入推導，尚未略過未變的 claim。 |
 | 營運 idle 與同 stage 過久 | open M；新增停留門檻、告警及 doctor／view 呈現。 |
@@ -121,7 +116,7 @@ owner 於 2026-12-31 決定 M7 只留下會卡住 claim 或一直耗用額度的
 | 部署 受管 repo 自動推送 GitHub | open L；設計並實作 forge 推送與授權；待 E 裁決。 |
 | 驗證 本機驗證正式入口與 preflight 輸出 | partial S；gates 未指定正式入口，另一 repo 的 preflight 不保存輸出。 |
 | 驗證 image 建置外部來源重試 | partial S；補 build 層級暫時性錯誤重試；一起 CI 外部套件來源。 |
-| M6 移至 M7 實戰表現選模 | 待盤點，暫估 M（須釐清證據與選模範圍）；依實戰證據選模，與 M7 JEV 資格一起做。 |
+| M6 移至 M7 實戰表現選模 | 待盤點，暫估 M（須釐清證據與選模範圍）；依實戰證據選模，與 JEV 資格一起做。 |
 | M6 移至 M7 暫時授權到期 | 待盤點，暫估 M（須釐清事件與授權語意）；補額度恢復與指定事件到期。 |
 | 後續 #48～#55、#57～#59 | open L；規格 §9.3 列為 M7 之後，未開始；待 H 裁決。 |
 

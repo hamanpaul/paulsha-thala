@@ -88,6 +88,25 @@ thala_ctl_cred_check_copilot() {
   [[ -s "$src" ]] || thala_ctl_refused "copilot 憑證來源是空檔"
 }
 
+# Thala 會把 job 內換新的 Codex 登入存回目的地。同一帳號的來源較舊時，它的 refresh token 已不能再用。
+thala_ctl_cred_codex_outdated() {
+  python3 -I - "$1" "$2" <<'PY' >/dev/null 2>&1
+import json
+import sys
+
+
+def login(path):
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    seconds, _, fraction = data["last_refresh"].removesuffix("Z").partition(".")
+    return data["tokens"]["account_id"], (seconds, fraction.ljust(9, "0"))
+
+
+source, saved = login(sys.argv[1]), login(sys.argv[2])
+sys.exit(0 if source[0] == saved[0] and source[1] < saved[1] else 1)
+PY
+}
+
 thala_ctl_sync_creds() {
   thala_ctl_sync_creds_to container "$@"
 }
@@ -100,7 +119,7 @@ thala_ctl_sync_creds_to() {
   local deployment="$1"
   shift
   local -a harnesses=() remove=""
-  local sync_all=0
+  local sync_all=0 kept=""
   while (($# > 0)); do
     case "$1" in
       --help|-h)
@@ -224,7 +243,12 @@ thala_ctl_sync_creds_to() {
     if [[ "$name" == copilot ]]; then
       thala_ctl_cred_check_copilot "$src"
     fi
+    if [[ "$name" == codex ]] && thala_ctl_cred_codex_outdated "$src" "$dest_root/${primary[$name]}"; then
+      kept=" codex=保留較新的登入"
+      printf '來源的 Codex 登入較舊，未覆寫。要改用來源的登入，請先執行 sync-creds --remove codex\n' >&2
+      continue
+    fi
     thala_ctl_cred_copy "$src" "$dest_root/${primary[$name]}"
   done
-  thala_ctl_ok "creds=${dest_root}"
+  thala_ctl_ok "creds=${dest_root}${kept}"
 }

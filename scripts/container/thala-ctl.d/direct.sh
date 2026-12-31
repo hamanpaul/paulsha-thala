@@ -156,9 +156,11 @@ except (OSError, ValueError, KeyError, TypeError):
 PYCODE
 }
 
-# 升級紀錄固定保存在直接部署設定檔旁。
+# 升級紀錄保存在設定檔旁。單一帳號容器會掛載設定目錄，改放在 job 碰不到的上一層。
 thala_ctl_runtime_upgrade_record() {
-  python3 -I - "${THALA_DIRECT_CONFIG:?}" "$@" <<'PYCODE'
+  local beside="${THALA_DIRECT_CONFIG:?}"
+  ! thala_ctl_is_shared || beside="$THALA_HOST_ROOT/ctl.env"
+  python3 -I - "$beside" "$@" <<'PYCODE'
 import datetime, json, os, sys, tempfile
 
 config, *args = sys.argv[1:]

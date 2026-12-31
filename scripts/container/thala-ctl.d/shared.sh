@@ -64,7 +64,6 @@ thala_ctl_shared_systemctl() {
   shift
   [[ "$verb" != cat ]] || return 0 # 沒有需要另外安裝的 unit。
   name="$(thala_ctl_shared_name)"
-  state="$(thala_ctl_shared_state)" || { [[ "$verb" != is-active ]] || echo unknown; return 4; }
   while (($# > 0)); do
     case "$1" in
       --quiet) quiet=1 ;;
@@ -74,6 +73,7 @@ thala_ctl_shared_systemctl() {
     esac
     shift
   done
+  state="$(thala_ctl_shared_state)" || { [[ "$verb" != is-active ]] || (( quiet )) || echo unknown; return 4; }
   case "$verb" in
     is-active)
       case "$state" in
@@ -87,7 +87,7 @@ thala_ctl_shared_systemctl() {
       image="$(thala_ctl_shared_image)" && thala_ctl_shared_args || return 1
       if [[ -n "$state" ]]; then
         # 移除容器會連同紀錄一起刪掉，先留下來供查明上次為何停止。
-        docker logs --tail 5000 "$name" > "$THALA_HOST_ROOT/previous-container.log" 2>&1 || true
+        (umask 077; docker logs --tail 5000 "$name" > "$THALA_HOST_ROOT/previous-container.log" 2>&1) || true
         docker rm "$name" >/dev/null || return 1
       fi
       docker run -d --name "$name" --restart unless-stopped --label "thala.config=$THALA_DIRECT_CONFIG" \
@@ -97,7 +97,7 @@ thala_ctl_shared_systemctl() {
     kill) docker kill -s "$signal" "$name" >/dev/null ;;
     show)
       case "$property" in
-        ActiveState) case "$state" in running|restarting) echo active ;; paused) echo unknown ;; *) echo inactive ;; esac ;;
+        ActiveState) case "$state" in running) echo active ;; restarting) echo activating ;; paused) echo unknown ;; *) echo inactive ;; esac ;;
         ControlGroup) echo ;;
         Environment) printf 'Environment=%s\n' "$(docker inspect --format '{{range .Config.Env}}{{printf "%q " .}}{{end}}' "$name")" ;;
         *) docker inspect --format 'State={{.State.Status}}{{"\n"}}NRestarts={{.RestartCount}}{{"\n"}}Image={{.Image}}' "$name" ;;
@@ -159,15 +159,20 @@ thala_ctl_shared_import() {
 
 # 執行 thala 指令，退出碼由 receipt 標示。以子 shell 執行，被中斷時也會刪除帶進容器的複本。
 thala_ctl_shared_exec() (
-  local receipt="$1" input="$2" count="$3" image
+  local receipt="$1" input="$2" count="$3" image state
   shift 3
   local -a options=("${@:1:count}")
   shift "$count"
   THALA_CTL_SHARED_INBOX=""
   trap '[[ -z "$THALA_CTL_SHARED_INBOX" ]] || rm -rf -- "$THALA_CTL_SHARED_INBOX"' EXIT
   thala_ctl_shared_import "$@" || exit 1
-  if thala_ctl_container_running; then
+  # 查不到狀態或正在重啟時不可另開一次性容器，否則會與執行中的服務同時使用同一份資料。
+  state="$(thala_ctl_shared_state)" || exit 1
+  if [[ "$state" == running ]]; then
     docker exec "${options[@]}" "$(thala_ctl_shared_name)" sh -c "$receipt" thala-ctl thala "${THALA_CTL_SHARED_COMMAND[@]}" <&"$input"
+  elif [[ "$state" == restarting || "$state" == paused ]]; then
+    printf '容器狀態為 %s，請稍後重試或先執行 down --crash\n' "$state" >&2
+    exit 1
   else
     image="$(thala_ctl_shared_image)" && THALA_DOCKER_NETWORK="" thala_ctl_shared_args || exit 1
     docker run --rm --network none "${THALA_CTL_RUN_ARGS[@]}" "${options[@]}" --entrypoint sh "$image" -c "$receipt" thala-ctl thala "${THALA_CTL_SHARED_COMMAND[@]}" <&"$input"

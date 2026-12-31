@@ -214,13 +214,20 @@ fn unknown_or_foreign_container_is_never_treated_as_stopped() {
             };
             let out = run(&f, args);
             assert!(!out.status.success(), "{case} {command}: {out:?}");
+            let text = String::from_utf8(out.stdout).unwrap();
+            assert!(
+                text.starts_with("FAILED") || text.starts_with("REFUSED"),
+                "{text}"
+            );
         }
         assert!(docker(&f)
             .iter()
             .all(|call| !["rm", "stop", "kill"].contains(&call[0].as_str())));
+        // 也不可另開一次性容器操作同一份資料。
+        assert!(!run(&f, &["exec", "status"]).status.success());
         assert!(!docker(&f)
             .iter()
-            .any(|call| call.iter().any(|arg| arg == "-d")));
+            .any(|call| call[0] == "run" && call.iter().any(|arg| arg == "thala-ctl")));
     }
 }
 

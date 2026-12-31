@@ -104,6 +104,7 @@ THALA_HEALTH_TIMEOUT_SECS=15 expect 4 '升級到無法啟動的版本會失敗' 
 expect 0 '停止無法啟動的版本' ctl down --crash
 expect 0 '從無法啟動的版本退回' ctl rollback-runtime
 check '退回後兩個 repo 仍可派工' loaded
+check '升級紀錄不在掛進容器的目錄' [ -z "$(find "$config" -name 'runtime-upgrade*')" ]
 check '保留無法啟動時的紀錄' grep -q unusable-version "$host/previous-container.log"
 expect 0 '資料識別' ctl volume-key; check '資料識別不變' [ "$out" = "$key" ]
 backup="$(basename -- "$(find "$data/state/backups" -name 'runtime-upgrade-*.sqlite' | head -1)")"

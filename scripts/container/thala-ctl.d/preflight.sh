@@ -62,7 +62,7 @@ PROBE
     thala_ctl_refused "docker API 可連且未設定 docker_api_reachable_ack"
   fi
   if ! thala_ctl_cap_ok "$cap"; then
-    thala_ctl_refused "CapEff 不等於六項 capability"
+    thala_ctl_refused "容器的 capability 不符：CapEff=$cap"
   fi
   if [[ "$hidepid" != "0" ]]; then
     thala_ctl_refused "/proc 設了 hidepid"
@@ -146,6 +146,12 @@ PY
 }
 
 thala_ctl_direct_preflight_check() {
+  if thala_ctl_is_shared; then
+    [[ "$(id -u)" != 0 ]] || thala_ctl_refused "請用一般帳號執行"
+    local THALA_IMAGE="${THALA_IMAGE:-$(thala_ctl_shared_image || true)}"
+    thala_ctl_preflight_check
+    return
+  fi
   local probe euid linger controllers run_fs run_owner run_mode tools state_fs api ack
   probe="${THALA_PREFLIGHT_PROBE:-}"
   if [[ -z "$probe" ]]; then
@@ -182,5 +188,6 @@ thala_ctl_direct_preflight() {
   fi
   (($# == 0)) || thala_ctl_usage "preflight 不接受參數"
   thala_ctl_direct_preflight_check
+  if thala_ctl_is_shared; then thala_ctl_ok "preflight deployment=container-shared cap=0 socks=0"; return; fi
   thala_ctl_ok "preflight deployment=direct linger=yes controllers=memory,pids run_parent=tmpfs:0700 tools=ok docker_api=$THALA_CTL_DIRECT_DOCKER_API"
 }

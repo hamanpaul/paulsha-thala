@@ -20,21 +20,21 @@ flowchart LR
 
 ## Install
 
-| | 直接部署 | 容器部署 |
-|---|---|---|
-| 適合 | 自己管理的 Linux 主機 | 權限有限、但能執行 Docker 的主機 |
-| 執行方式 | systemd user unit，所有工作共用你的帳號 | 單一容器，每個 job 使用獨立 UID |
-| 可管理的 repo | 多個 | 一個 |
-| 安裝步驟 | [直接部署](docs/runbook/direct-install.md) | [建置](docs/runbook/j1.md)、[首次啟動](docs/runbook/j2.md) |
+| | 直接部署 | 單一帳號容器 | 多 UID 容器 |
+|---|---|---|---|
+| 適合 | 自己管理的 Linux 主機 | 權限有限、但能執行 Docker 的主機 | 需要隔離各個 job |
+| 執行方式 | systemd user unit，共用你的帳號 | 容器，共用你的帳號，不需要額外權限 | 容器，每個 job 使用獨立 UID |
+| 可管理的 repo | 多個 | 多個 | 一個 |
+| 安裝步驟 | [直接部署](docs/runbook/direct-install.md) | [單一帳號容器](docs/runbook/container-shared.md) | [建置](docs/runbook/j1.md)、[首次啟動](docs/runbook/j2.md) |
 
-兩種方式都用 Docker 建置，再由 `scripts/container/thala-ctl` 操作。直接部署執行時不需要 Docker。
+三種方式都用 Docker 建置，再由 `scripts/container/thala-ctl` 操作。直接部署執行時不需要 Docker。
 
-**直接部署只納入可信任的 repo。** job 與你的帳號權限相同，能讀到部署憑證和其他 repo 的檔案。
+**共用帳號的兩種方式只納入可信任的 repo。** job 能讀到部署憑證和其他 repo 的檔案。
 
 ## Usage
 
 ```bash
-thala-ctl repo add --repo team/app --target-branch main <來源>   # 加入 repo（直接部署）
+thala-ctl repo add --repo team/app --target-branch main <來源>   # 加入 repo
 thala-ctl exec submit --file claim.json                          # 送件
 thala-ctl exec status --text                                     # 看進度與下一步
 thala-ctl exec decide --claim ID --question 0 --answer a.json    # 回答問題或核准

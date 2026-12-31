@@ -25,6 +25,8 @@
 | repo | 一個 | 多個，共用 Core、SQLite 與額度 |
 | GitHub 查詢 | 專屬 forge UID 唯讀抓取 | 不適用 |
 
+0.0.5 之後新增的[單一帳號容器](../runbook/container-shared.md)與直接部署相同，只是服務跑在容器裡。圖中的「容器」都指多 UID 容器。
+
 ## 頁面
 
 | 頁面 | 需要你介入的時機 |

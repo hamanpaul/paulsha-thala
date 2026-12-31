@@ -1,4 +1,5 @@
 # thala-ctl 共用函式。子命令檔只定義 thala_ctl_<命令>，由入口 source。
+thala_ctl_is_shared() { [[ "${THALA_DEPLOYMENT:-container}" == container-shared ]]; }
 thala_ctl_ok() { printf 'OK %s\n' "$*"; }
 thala_ctl_refused() { printf 'REFUSED %s\n' "$*"; exit 3; }
 thala_ctl_failed() { printf 'FAILED %s\n' "$*"; exit 4; }
@@ -110,17 +111,19 @@ thala_ctl_volumes() {
 
 thala_ctl_run_args() {
   local pids="${THALA_PIDS_LIMIT:-4096}"
+  local -a identity=(--cap-add=DAC_OVERRIDE --cap-add=SETUID --cap-add=SETGID --cap-add=CHOWN --cap-add=FOWNER --cap-add=KILL)
+  local run=mode=0755
+  if thala_ctl_is_shared; then
+    # 全部程序使用部署帳號，不需要切換身分，也就不需要任何 capability。
+    identity=(--user "$(id -u):$(id -g)")
+    run="mode=0700,uid=$(id -u),gid=$(id -g)"
+  fi
   THALA_CTL_RUN_ARGS=(
     --read-only
-    --tmpfs /run/thala:rw,nosuid,nodev,mode=0755
+    --tmpfs "/run/thala:rw,nosuid,nodev,$run"
     --tmpfs /tmp:rw,nosuid,nodev,exec,mode=1777
     --cap-drop=ALL
-    --cap-add=DAC_OVERRIDE
-    --cap-add=SETUID
-    --cap-add=SETGID
-    --cap-add=CHOWN
-    --cap-add=FOWNER
-    --cap-add=KILL
+    "${identity[@]}"
     --security-opt no-new-privileges
     --pids-limit "$pids"
     --log-driver json-file
@@ -217,6 +220,14 @@ thala_ctl_exec_user() {
       exec_env+=(-i)
     fi
   fi
+  # shellcheck disable=SC2016
+  local receipt='"$@"; status=$?; case "$status" in 0|1|2|3|4|5) exit $((100 + status));; *) exit 106;; esac'
+  if thala_ctl_is_shared; then
+    thala_ctl_shared_exec "$receipt" "$ops_fd" "${#exec_env[@]}" "${exec_env[@]}" "${command_args[@]}" || status=$?
+    exec {ops_fd}<&-
+    if (( status >= 100 && status <= 105 )); then return "$((status - 100))"; fi
+    return 4
+  fi
   if thala_ctl_is_direct; then
     local program_root
     program_root="$(thala_ctl_config_value paths.program_root)" || { exec {ops_fd}<&-; return 4; }
@@ -244,9 +255,7 @@ thala_ctl_exec_user() {
       THALA_CONFIG=/opt/thala/daemon.default.json
     fi
     export THALA_CONFIG
-    "$@"
-    status=$?
-    case "$status" in 0|1|2|3|4|5) exit $((100 + status));; *) exit 106;; esac
+    '"$receipt"'
   ' thala-ctl thala "${command_args[@]}" <&"$ops_fd" || status=$?
   exec {ops_fd}<&-
   if (( status >= 100 && status <= 105 )); then
@@ -449,7 +458,7 @@ PY
 thala_ctl_cap_ok() {
   local cap="${1:-}"
   cap="$(printf '%s' "$cap" | tr 'A-F' 'a-f' | sed 's/^0x//; s/^0*//')"
-  [[ "${cap:-0}" == "eb" ]]
+  if thala_ctl_is_shared; then [[ "${cap:-0}" == 0 ]]; else [[ "${cap:-0}" == eb ]]; fi
 }
 
 # v7 host evidence parser compatibility is independent of SQLite schema.
@@ -463,7 +472,9 @@ thala_ctl_verify_image_contract() {
   if ! labels="$(docker image inspect --format '{{json .Config.Labels}}' "$image" 2>/dev/null)"; then
     printf 'FAILED 無法讀取 image label\n' >&2; return 4
   fi
-  if ! info="$(docker run --rm --network none --read-only --entrypoint /opt/thala/bin/thala-daemon "$image" --build-info 2>/dev/null)"; then
+  local -a identity=()
+  ! thala_ctl_is_shared || identity=(--user "$(id -u):$(id -g)" --cap-drop=ALL --security-opt no-new-privileges)
+  if ! info="$(docker run --rm --network none --read-only "${identity[@]}" --entrypoint /opt/thala/bin/thala-daemon "$image" --build-info 2>/dev/null)"; then
     printf 'FAILED 無法讀取 image binary 契約\n' >&2; return 4
   fi
   if [[ -n "$previous" && "$image" == "$previous" ]] && legacy="$(python3 -I -c '

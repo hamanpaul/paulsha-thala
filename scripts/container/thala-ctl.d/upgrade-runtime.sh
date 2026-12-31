@@ -11,7 +11,7 @@ thala_ctl_direct_upgrade_runtime() {
   if [[ $# != 0 || -z "$image" || "$image" == -* ]]; then echo 'FAILED 需要 image'; return 2; fi
   ctl="${THALA_CTL:-$THALA_CTL_DIR/thala-ctl}"
   output=$("$ctl" disk-guard 2>&1) || { rc=$?; thala_ctl_image_result "$rc" '磁碟檢查未通過' "$output"; return "$rc"; }
-  output=$(thala_ctl_direct_preflight_check 2>&1) || { rc=$?; thala_ctl_image_result "$rc" '主機檢查未通過' "$output"; return "$rc"; }
+  output=$(THALA_IMAGE="$image" thala_ctl_direct_preflight_check 2>&1) || { rc=$?; thala_ctl_image_result "$rc" '主機檢查未通過' "$output"; return "$rc"; }
   runtime=$(thala_ctl_runtime_build_id "$image" 2>&1) || { thala_ctl_image_result 4 '無法讀取 image Id' "$runtime"; return 4; }
   previous=$(thala_ctl_runtime_current) || { echo 'FAILED 無法讀取現役 runtime'; return 4; }
   [[ "$runtime" != "$previous" ]] || { echo 'REFUSED 已是現役 runtime'; return 3; }
@@ -63,7 +63,7 @@ PY
   previous_release=${previous_release##*/}
   mkdir -m 700 -p "$state_root/backups" || { echo 'FAILED 無法建立備份目錄'; return 4; }
   backup="runtime-upgrade-$(date -u +%Y%m%dT%H%M%SZ)-${RANDOM}.sqlite"
-  output=$(THALA_CONFIG="$THALA_DIRECT_CONFIG" "$release_root/current/thala-core" --backup-to "$state_root/backups/$backup" 2>&1) || { thala_ctl_image_result 4 '備份失敗；未停止服務' "$output"; return 4; }
+  output=$(THALA_CONFIG="$THALA_DIRECT_CONFIG" thala_ctl_direct_program "$release_root/current/thala-core" --backup-to "$state_root/backups/$backup" 2>&1) || { thala_ctl_image_result 4 '備份失敗；未停止服務' "$output"; return 4; }
   thala_ctl_runtime_upgrade_record write "$previous" "$runtime" "$image" "$image_id" "$backup" "$previous_release" "$owned" "$seq" "$force" "$(date +%s)" || { echo 'FAILED 無法寫入升級紀錄；未停止服務'; return 4; }
   note="備份=$backup；下一步：thala-ctl rollback-runtime；Drain 保持"
   output=$(thala_ctl_direct_systemctl stop "$THALA_DIRECT_UNIT" 2>&1) || { thala_ctl_image_result 4 "停止服務失敗；$note" "$output"; return 4; }

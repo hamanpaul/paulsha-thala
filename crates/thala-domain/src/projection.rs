@@ -482,7 +482,7 @@ pub fn derived_view_for(
             BlockedReason::RetryExhausted(stage) => {
                 let used = crate::retry::used(facts, stage);
                 *label = format!(
-                    "待處理：job {stage} 的重試已用完，已用 {used} 次，上限 {} 次。\
+                    "待處理：job {stage} 已達重試上限，已用 {used} 次，上限 {} 次。\
                      可用 `thala decide` 選擇下一步，或修訂授權：{}",
                     crate::retry::limit(facts, stage),
                     limit_hint(&facts.claim.id, "retry_limit", used)

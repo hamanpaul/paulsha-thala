@@ -3029,11 +3029,8 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
     // 修復產出的 candidate 沒有 lineage parent，只看 lineage 會讓輪數在每次修復後歸零（#26）。
     let repaired_from = current_source
         .as_ref()
-        .map(|source| crate::review::repair_chain(facts, source))
-        .unwrap_or_default()
-        .into_iter()
-        .map(|candidate| &candidate.id)
-        .collect::<BTreeSet<_>>();
+        .map(|source| repaired_from_ids(facts, source))
+        .unwrap_or_default();
     let adversarial_rounds = facts
         .evidence
         .iter()
@@ -6917,6 +6914,7 @@ fn candidate_lineage<'a>(
     })
 }
 
+#[cfg(test)]
 fn lineage_ids<'a>(source: &CandidateId, candidates: &'a [Candidate]) -> BTreeSet<&'a CandidateId> {
     candidate_lineage(source, candidates)
         .map(|candidate| &candidate.id)
@@ -10399,11 +10397,20 @@ fn model_independent_for_facts(
     true
 }
 
+/// 目前 candidate 與它修復自的每一個 candidate。
+fn repaired_from_ids<'a>(facts: &'a ClaimFacts, source: &CandidateId) -> BTreeSet<&'a CandidateId> {
+    crate::review::repair_chain(facts, source)
+        .into_iter()
+        .map(|candidate| &candidate.id)
+        .collect()
+}
+
 fn latest_reviewer_failed(facts: &ClaimFacts, reconciled: &Reconciled) -> bool {
     let Some(source) = reconciled.current_source.as_ref() else {
         return false;
     };
-    let lineage = lineage_ids(source, &facts.candidates);
+    // 剛修復、還沒審查的 candidate 沒有自己的 evidence，要看修復前那次審查，否則永遠不會到達上限。
+    let repaired_from = repaired_from_ids(facts, source);
     let reviewer_evidence = facts
         .evidence
         .iter()
@@ -10411,7 +10418,7 @@ fn latest_reviewer_failed(facts: &ClaimFacts, reconciled: &Reconciled) -> bool {
             evidence.accepted
                 && matches!(evidence.producer, EvidenceProducer::Reviewer { .. })
                 && subject_candidate(&evidence.subject)
-                    .is_some_and(|candidate| lineage.contains(&candidate))
+                    .is_some_and(|candidate| repaired_from.contains(&candidate))
         })
         .collect::<Vec<_>>();
     let order = evidence_order(facts, &reviewer_evidence);

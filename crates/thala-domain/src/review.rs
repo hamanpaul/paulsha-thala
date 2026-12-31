@@ -11,8 +11,7 @@ use crate::evidence::{
 };
 use crate::facts::ClaimFacts;
 use crate::ids::CandidateId;
-use crate::job::{Job, JobOutcome, ResultAcceptance};
-use crate::persona::Persona;
+use crate::job::{Job, JobOutcome};
 
 /// 審查失敗滿這個次數後，後續審查只有 high 會阻擋。
 pub const FAILED_REVIEWS_BEFORE_NARROWING: u32 = 2;
@@ -37,6 +36,13 @@ pub struct ReviewFindingRecord {
 
 impl ReviewFindingRecord {
     fn blocks(&self, failed_reviews: u32) -> bool {
+        // 規格問題與再審要由主 agent 或下一次審查處理，不能因為嚴重度而略過。
+        if matches!(
+            self.disposition,
+            FindingDisposition::SpecIssue | FindingDisposition::ReReview
+        ) {
+            return true;
+        }
         match self.severity {
             None | Some(FindingSeverityKind::High) => true,
             Some(FindingSeverityKind::Medium) => failed_reviews < FAILED_REVIEWS_BEFORE_NARROWING,
@@ -58,7 +64,7 @@ pub fn blocking_findings(findings: Vec<ReviewFindingRecord>, failed_reviews: u32
 }
 
 /// 這個 candidate 和它修復自的每一個 candidate，由新到舊。修復 job 產出的 candidate 沒有 lineage parent，
-/// 上一個記在產出它的 job 輸入。
+/// 上一個記在產出它的 job 輸入。遇到不適用目前 spec 的 candidate 就停止。
 pub fn repair_chain<'a>(facts: &'a ClaimFacts, candidate: &CandidateId) -> Vec<&'a Candidate> {
     let find = |id: &CandidateId| facts.candidates.iter().find(|value| &value.id == id);
     let mut visited = BTreeSet::new();
@@ -79,7 +85,9 @@ pub fn repair_chain<'a>(facts: &'a ClaimFacts, candidate: &CandidateId) -> Vec<&
             });
         find(previous?)
     })
-    .take_while(|current| visited.insert(&current.id))
+    .take_while(|current| {
+        visited.insert(&current.id) && crate::next_step::candidate_serves_spec(facts, current)
+    })
     .collect()
 }
 
@@ -125,52 +133,64 @@ pub fn previous_failure<'a>(
 }
 
 /// 目前 spec 版本下，reviewer 提出但沒有阻擋的 finding，依審查先後排列。相同內容只列一次。
+/// 只看審查已形成 evidence 的 job，所以沒有被採信的審查不會混進來。
 pub fn deferred_findings(facts: &ClaimFacts) -> Vec<ReviewFindingRecord> {
-    let mut results = facts
-        .pending_results
+    let mut reviews = facts
+        .evidence
         .iter()
-        .filter_map(|result| {
-            let job = facts
-                .jobs
+        .filter(|evidence| {
+            evidence.accepted && matches!(evidence.producer, EvidenceProducer::Reviewer { .. })
+        })
+        .filter_map(|evidence| {
+            let job = facts.jobs.iter().find(|job| job.r#ref == evidence.origin)?;
+            let result = facts
+                .pending_results
                 .iter()
-                .find(|job| job.r#ref == result.binding.job)?;
-            let applied = job.persona == Persona::Reviewer
-                && reviews_current_spec(facts, job)
-                && matches!(
-                    crate::agent::harvest_acceptance(job, result),
-                    ResultAcceptance::Applied
-                );
+                .find(|result| result.binding.job == job.r#ref)?;
             let JobOutcome::Completed { payload } = &result.outcome else {
                 return None;
             };
             let findings =
                 Vec::<ReviewFindingRecord>::deserialize(payload.get("findings")?).ok()?;
-            applied.then_some((result.result_seq, &result.binding.job, findings))
+            reviews_current_spec(facts, job).then_some((result.result_seq, evidence, findings))
         })
         .collect::<Vec<_>>();
-    results.sort_by_key(|(seq, _, _)| *seq);
+    reviews.sort_by_key(|(seq, _, _)| *seq);
     let mut listed = BTreeSet::new();
-    results
+    reviews
         .into_iter()
-        .flat_map(|(_, job, findings)| {
-            let blocked = facts
-                .evidence
-                .iter()
-                .filter(|evidence| &evidence.origin == job)
-                .filter_map(|evidence| match &evidence.verdict {
-                    EvidenceVerdict::Fail { findings } => Some(findings),
-                    _ => None,
-                })
-                .flatten()
-                .map(|finding| finding.id.as_str())
-                .collect::<BTreeSet<_>>();
+        .flat_map(|(_, evidence, findings)| {
+            let blocking: &[Finding] = match &evidence.verdict {
+                EvidenceVerdict::Fail { findings } => findings,
+                _ => &[],
+            };
             findings
                 .into_iter()
-                .filter(|finding| !blocked.contains(finding.id.as_str()))
+                .filter(|finding| !blocking.iter().any(|value| value.id == finding.id))
                 .collect::<Vec<_>>()
         })
         .filter(|finding| listed.insert(finding.id.clone()))
         .collect()
+}
+
+/// 核准 ship candidate 時接在問題後面的文字。內容是 reviewer 的原文，顯示前須先遮蔽憑證。
+pub fn deferred_note(facts: &ClaimFacts) -> Option<String> {
+    let deferred = deferred_findings(facts);
+    if deferred.is_empty() {
+        return None;
+    }
+    let mut note = format!("。另有 {} 則不阻擋的審查意見：", deferred.len());
+    for (index, finding) in deferred.iter().enumerate() {
+        let severity = match finding.severity {
+            Some(FindingSeverityKind::Low) => "low",
+            Some(FindingSeverityKind::Medium) => "medium",
+            Some(FindingSeverityKind::High) | None => "high",
+        };
+        // 收成一行，避免看起來像另一個欄位或問題。
+        let text = finding.id.split_whitespace().collect::<Vec<_>>().join(" ");
+        note.push_str(&format!(" ({}) [{severity}] {text}", index + 1));
+    }
+    Some(note)
 }
 
 fn reviews_current_spec(facts: &ClaimFacts, job: &Job) -> bool {

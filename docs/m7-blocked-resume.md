@@ -49,9 +49,11 @@ reviewer 為每項意見標示嚴重度，Core 決定要不要擋下 candidate�
 | `medium`：特定情境下的錯誤，或缺少必要的測試 | 前兩次審查失敗時阻擋，之後只記錄 |
 | `low`：可以更好，但不影響正確性 | 不阻擋 |
 
-修復後的審查會先確認前次意見，再看這次改動。沒有阻擋的意見在核准 ship candidate 時一併列出，請決定要開 issue 還是略過。
+規格問題（`spec_issue`）與要求再審（`re_review`）不看嚴重度，一律處理。
 
-`adversarial_review_limit` 累計同一份內容在修復過程中的失敗次數，修訂 spec 後重新計算。
+修復後的審查會先確認前次意見，再看這次改動。沒有阻擋的意見在核准 ship candidate 時一併列出，請決定要開 issue 還是略過。清單包含整段修復過程，較早的意見可能已被後來的修改處理。
+
+`adversarial_review_limit` 累計整段修復過程的失敗次數，多位 reviewer 各算一次。達到上限後，修復好的 candidate 會先停下來等你決定，不再繼續審查。修訂 spec 後重新計算。
 
 ## 修訂授權
 

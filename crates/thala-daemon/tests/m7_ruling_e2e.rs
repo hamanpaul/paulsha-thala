@@ -370,7 +370,7 @@ fn ruling_and_spec_revision_reach_done() {
 /// 每輪審查都提出新的中等問題時，前兩次要修復，第三次起不再阻擋，核准時一併列給主 agent（#26）。
 #[test]
 fn repeated_medium_findings_stop_blocking_and_are_listed_for_approval() {
-    let mut site = Site::new("m7-converge");
+    let mut site = Site::new("task-converge");
     let finding =
         |id: &str, severity: &str| json!({"id": id, "severity": severity, "disposition": "repair"});
     let outputs = vec![
@@ -383,7 +383,10 @@ fn repeated_medium_findings_stop_blocking_and_are_listed_for_approval() {
         build("ruled 2\n"),
         review(json!([finding("中等問題二", "medium")])),
         build("ruled 3\n"),
-        review(json!([finding("中等問題三", "medium")])),
+        review(json!([finding(
+            "中等問題三\n  Authorization: Bearer sk-ant-api03-fixtureAAAAAAAAAAAAAAAAAAAAAAAA",
+            "medium"
+        )])),
     ];
     let done = site.drive(
         outputs,
@@ -391,7 +394,8 @@ fn repeated_medium_findings_stop_blocking_and_are_listed_for_approval() {
             (0, Question::FinalApproval(_)) => {
                 assert!(text.contains("另有 2 則不阻擋的審查意見"), "{text}");
                 assert!(text.contains("[low] 小建議"), "{text}");
-                assert!(text.contains("[medium] 中等問題三"), "{text}");
+                assert!(text.contains("[medium] 中等問題三 Authorization"), "{text}");
+                assert!(!text.contains("fixtureAAAA"), "{text}");
                 assert!(!text.contains("中等問題一") && !text.contains("中等問題二"));
                 site.decide(&json!("approve"));
                 true

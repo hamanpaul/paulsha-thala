@@ -527,17 +527,17 @@ pub(super) fn append_previous_review(
         return;
     };
     prompt.push_str(
-        "\n## 前次審查\n輸入是修復後的 candidate。先確認下列意見是否修好，再檢查這次改動的部分。",
+        "\n## 前次審查\n輸入是修復後的 candidate。先確認下列意見是否修好，再檢查這次改動的部分。\n",
     );
     if let Some(commit) = commit_of(previous) {
         prompt.push_str(&format!(
-            "前次受審的 commit 是 `{commit}`，可用 `git diff {commit} HEAD` 查看這次改動。"
+            "前次受審的 commit 是 `{commit}`，可用 `git diff {commit} HEAD` 查看這次改動。\n"
         ));
     }
     let failed = thala_domain::review::failed_reviews(facts, candidate);
     if failed >= thala_domain::review::FAILED_REVIEWS_BEFORE_NARROWING {
         prompt.push_str(&format!(
-            "已有 {failed} 次審查未通過。不在這次改動內的部分只提出 high。medium 仍如實標示，會列給主 agent，但不再阻擋。"
+            "已有 {failed} 次審查未通過。不在這次改動內的部分只提出 high。medium 仍如實標示，會列給主 agent，但不再阻擋。\n"
         ));
     }
     let ids = findings

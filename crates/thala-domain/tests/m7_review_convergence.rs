@@ -146,32 +146,54 @@ fn review_limit_counts_rounds_before_each_repair() {
     );
     assert_eq!(step.trace.reconciled.adversarial_rounds, 3);
 
-    // 再修復一次之後，下一次審查會先停下來等決定。
+    let exhausted = |step: &NextStep, wanted: u32| {
+        step.actions().iter().any(|action| {
+            let (NextAction::Blocked { reason }
+            | NextAction::AskMainAgent(Question::ResolveBlocked(reason))) = action
+            else {
+                return false;
+            };
+            *reason == BlockedReason::AdversarialReviewExhausted { rounds: wanted }
+        })
+    };
+
+    // 第三個 candidate 剛修好、還沒審查。前兩次失敗已達上限時要停下來，未達上限則照常審查。
     let latest = facts.candidates[2].id.clone();
-    let review = facts.evidence.iter().position(|value| {
-        on(value, &latest) && matches!(value.producer, EvidenceProducer::Reviewer { .. })
+    facts.evidence.retain(|value| {
+        !(on(value, &latest) && matches!(value.producer, EvidenceProducer::Reviewer { .. }))
     });
-    let mut dismissed = facts.clone();
-    dismissed.evidence[review.unwrap()].verdict = EvidenceVerdict::Fail {
-        findings: vec![Finding {
-            id: "第 3 輪".into(),
-            disposition: FindingDisposition::ReReview,
-        }],
-    };
-    let step = derive(&dismissed);
-    let exhausted = |reason: &BlockedReason| {
-        matches!(
-            reason,
-            BlockedReason::AdversarialReviewExhausted { rounds: 3 }
-        )
-    };
+    facts.authorization.adversarial_review_limit = 2;
     assert!(
-        step.actions().iter().any(|action| match action {
-            NextAction::Blocked { reason } => exhausted(reason),
-            NextAction::AskMainAgent(Question::ResolveBlocked(reason)) => exhausted(reason),
-            _ => false,
-        }),
+        exhausted(&derive(&facts), 2),
         "{:?}",
-        step.actions()
+        derive(&facts).actions()
     );
+    facts.authorization.adversarial_review_limit = 3;
+    assert!(!exhausted(&derive(&facts), 2));
+}
+
+/// 規格問題與要求再審不能因為標成中低嚴重度而放過。
+#[test]
+fn spec_issues_and_re_reviews_always_block() {
+    for disposition in [FindingDisposition::SpecIssue, FindingDisposition::ReReview] {
+        let finding = ReviewFindingRecord {
+            id: "規則互相衝突".into(),
+            disposition: disposition.clone(),
+            severity: Some(FindingSeverityKind::Low),
+        };
+        let blocking = blocking_findings(vec![finding], 5);
+        assert_eq!(blocking[0].disposition, disposition);
+    }
+}
+
+/// 修訂 spec 之前的失敗不計入新版。
+#[test]
+fn failures_before_a_spec_revision_do_not_count() {
+    let mut facts = repaired_twice(EvidenceVerdict::Pass);
+    let latest = facts.candidates[2].id.clone();
+    facts.spec.version += 1;
+    facts.candidates[2].spec_version += 1;
+    assert_eq!(repair_chain(&facts, &latest).len(), 1);
+    assert_eq!(failed_reviews(&facts, &latest), 0);
+    assert!(previous_failure(&facts, &latest).is_none());
 }

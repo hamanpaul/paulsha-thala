@@ -1182,6 +1182,20 @@ fn process_claim(
     }
     let mut view =
         thala_domain::projection::derived_view_for(&effective_step, &facts, &facts.workflow, now);
+    for (action, label) in effective_step
+        .actions()
+        .iter()
+        .zip(&mut view.rendered.actions)
+    {
+        if matches!(
+            action,
+            NextAction::AskMainAgent(thala_domain::next_step::Question::FinalApproval(_))
+        ) {
+            if let Some(note) = thala_domain::review::deferred_note(&facts) {
+                label.push_str(&crate::feedback::scrub(&note, &BTreeMap::new()));
+            }
+        }
+    }
     if effective_step
         .trace
         .removed

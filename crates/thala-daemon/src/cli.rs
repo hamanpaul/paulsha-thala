@@ -1285,23 +1285,23 @@ fn revise_spec(
         return Err(CliError::Input("spec 必須至少包含一項有效的驗收標準"));
     }
     let connection = revision_connection(config, claim)?;
-    // 與最新已提交的版本比較，較舊的版本寫入後不會生效。
-    let current_spec: Option<(String, u32)> = connection
+    let spec_id: Option<String> = connection
         .query_row(
-            "SELECT spec_id, (SELECT max(version) FROM specs s WHERE s.spec_id = c.spec_id)
-             FROM claims c WHERE claim_id = ?1 AND closure_kind IS NULL",
+            "SELECT spec_id FROM claims WHERE claim_id = ?1 AND closure_kind IS NULL",
             [claim],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| row.get(0),
         )
         .optional()
         .map_err(|_| CliError::Store)?;
-    let Some((spec_id, version)) = current_spec else {
+    let Some(spec_id) = spec_id else {
         return Err(CliError::Rejected("找不到可修訂的 claim"));
     };
-    if spec.id.as_ref() != spec_id || spec.version <= version {
+    let accepted = spec.id.as_ref() == spec_id
+        && thala_store::write::insert_spec_revision(&connection, &spec)
+            .map_err(map_business_write_error)?;
+    if !accepted {
         return Err(CliError::Input("修訂 spec 必須沿用 spec id 並提高版本"));
     }
-    thala_store::write::insert_spec(&connection, &spec).map_err(map_business_write_error)?;
     if text {
         Ok(format!(
             "已提交 claim {claim} 的 spec 修訂。{SPEC_REVISION_EFFECT}"

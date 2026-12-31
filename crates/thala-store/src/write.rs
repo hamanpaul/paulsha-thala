@@ -2062,6 +2062,34 @@ pub fn insert_spec(connection: &rusqlite::Connection, spec: &Spec) -> Result<(),
     })
 }
 
+/// 寫入修訂後的 spec。版本不高於已提交的最高版本時不寫入並回傳 false，因為它不會生效。
+/// 比較與寫入在同一交易，同時送出的兩份修訂不會讓較舊的那份混進來。
+pub fn insert_spec_revision(
+    connection: &rusqlite::Connection,
+    spec: &Spec,
+) -> Result<bool, StoreError> {
+    immediate(connection, |tx| {
+        require_no_release_switch(tx)?;
+        let latest: Option<u32> = tx.query_row(
+            "SELECT max(version) FROM specs WHERE spec_id = ?1",
+            [spec.id.as_ref()],
+            |row| row.get(0),
+        )?;
+        if latest.is_some_and(|latest| spec.version <= latest) {
+            return Ok(false);
+        }
+        insert_spec_tx(tx, spec)?;
+        insert_notification_tx(
+            tx,
+            None,
+            NotificationKind::NextStepChanged,
+            current_facts_seq(tx)?,
+            current_unix_seconds(),
+        )?;
+        Ok(true)
+    })
+}
+
 pub(crate) fn insert_spec_tx(tx: &Transaction<'_>, spec: &Spec) -> Result<(), StoreError> {
     if let Some(candidate) = &spec.derived_from {
         let exists: bool = tx.query_row(

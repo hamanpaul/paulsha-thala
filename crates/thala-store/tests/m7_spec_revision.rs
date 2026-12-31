@@ -10,7 +10,7 @@ use thala_domain::ports::DeterministicFallback;
 use thala_domain::spec::Spec;
 use thala_store::connection::Connection;
 use thala_store::facts::load_claim_facts;
-use thala_store::write::{adopt_plan_with_review, insert_plan, insert_spec};
+use thala_store::write::{adopt_plan_with_review, insert_plan, insert_spec_revision};
 use thala_testkit::builders::{facts_git_for_test, write_claim_facts_fixture, ClaimFactsBuilder};
 
 fn site() -> (Connection, ClaimId) {
@@ -52,7 +52,7 @@ fn revise(db: &Connection, facts: &ClaimFacts, version: u32) -> Spec {
     let mut spec = facts.spec.clone();
     spec.version = version;
     spec.scope.push_str("（已依裁定修訂）");
-    insert_spec(db, &spec).unwrap();
+    assert!(insert_spec_revision(db, &spec).unwrap());
     spec
 }
 
@@ -165,6 +165,49 @@ fn jobs_dispatched_for_the_old_spec_are_no_longer_current_after_adoption() {
     assert!(current(&stale));
     adopt(&db, &stale, &spec);
     assert!(!current(&load_claim_facts(&db, &claim).unwrap()));
+}
+
+/// 已排定、還沒啟動的舊 job 在修訂後的第一次推導就會撤掉，不會等到採納後才以舊輸入啟動。
+#[test]
+fn reserved_job_for_the_old_spec_is_dropped_before_planning_starts() {
+    let (db, claim) = site();
+    let before = load_claim_facts(&db, &claim).unwrap();
+    let mut job = before.jobs[0].clone();
+    job.r#ref.job = "reserved-old-build".into();
+    job.reservation = ReservationId::from("reserved-old-build");
+    job.state = JobState::Ready;
+    job.current = true;
+    thala_store::write::insert_job(&db, &job).unwrap();
+    revise(&db, &before, 2);
+
+    let facts = load_claim_facts(&db, &claim).unwrap();
+    let step = derive(&facts);
+    assert_eq!(ready_stages(&step), [StageId::PLANNING]);
+    let outcome =
+        thala_domain::job::reconcile_pending_ready(&facts, step.actions(), step.actions());
+    assert_eq!(outcome.supersede, [job.r#ref]);
+}
+
+/// 較舊的版本寫入後不會生效，必須拒絕，不能默默收下。
+#[test]
+fn older_spec_revision_is_refused_and_not_stored() {
+    let (db, claim) = site();
+    let before = load_claim_facts(&db, &claim).unwrap();
+    revise(&db, &before, 3);
+    for version in [2, 3] {
+        let mut spec = before.spec.clone();
+        spec.version = version;
+        spec.scope.push_str("（較晚送出的舊版本）");
+        assert!(!insert_spec_revision(&db, &spec).unwrap());
+    }
+    let versions: String = db
+        .query_row(
+            "SELECT group_concat(version) FROM (SELECT version FROM specs WHERE spec_id = ?1 ORDER BY version)",
+            [before.spec.id.as_ref()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(versions, "1,3");
 }
 
 #[test]

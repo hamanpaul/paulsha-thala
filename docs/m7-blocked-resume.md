@@ -62,7 +62,7 @@ thala submit --revise-spec ID --file spec.json
 
 ## 回覆 builder 回報的阻礙
 
-修復時若審查意見與 spec 衝突（`spec_conflict`），或無法靠改檔解決（`not_fixable_by_file_changes`），builder 可以附理由回報，不扣重試次數。Core 確認檔案沒有變更後，會把問題交給你。用 `decide` 回答時，答案檔可以是以下任一種。
+修復時若審查意見與 spec 衝突（`spec_conflict`），或無法靠改檔解決（`not_fixable_by_file_changes`），builder 可以附理由回報，不扣重試次數。Core 確認檔案沒有變更後，會把問題交給你。builder 沒有回報、只新增了內容相同的 commit 時，Core 也會直接問你，不再一路重試。用 `decide` 回答時，答案檔可以是以下任一種。
 
 | 答案 | 結果 |
 |---|---|

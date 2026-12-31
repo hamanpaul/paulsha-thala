@@ -236,7 +236,8 @@ pub fn workflow_progress(workflow: &Workflow, facts: &ClaimFacts) -> WorkflowPro
             let mut has_candidate = next_step::candidate_stage_lookup(
                 &facts.jobs,
                 facts.candidates.iter().filter(|candidate| {
-                    candidate.accepted.is_some() && candidate.spec_version == facts.spec.version
+                    candidate.accepted.is_some()
+                        && next_step::candidate_serves_spec(facts, candidate)
                 }),
             );
             let done = workflow

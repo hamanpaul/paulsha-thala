@@ -8842,6 +8842,33 @@ pub fn builder_blocker_is_applicable(
     blocker_matches_repair(facts, job, blocker, &evaluate_criteria_for_progress(facts))
 }
 
+/// 修復只新增 commit、檔案內容與受審的 candidate 相同時，代 builder 回報這則審查意見無法靠改檔解決。
+/// gate 失敗另有重跑規則，不在此列。
+pub fn unchanged_repair_blocker(
+    facts: &ClaimFacts,
+    job: &Job,
+) -> Option<crate::job::BuilderBlockerRecord> {
+    let evaluations = evaluate_criteria_for_progress(facts);
+    evaluations
+        .iter()
+        .filter_map(|evaluation| match &evaluation.verdict {
+            CriterionVerdict::Failed { evidence, .. } => {
+                facts.evidence.iter().find(|item| &item.id == evidence)
+            }
+            _ => None,
+        })
+        .filter(|item| matches!(item.producer, EvidenceProducer::Reviewer { .. }))
+        .flat_map(|item| repair_findings(facts, item).map(move |finding| (item, finding)))
+        .map(|(item, finding)| crate::job::BuilderBlockerRecord {
+            kind: crate::job::BuilderBlockerKind::NotFixableByFileChanges,
+            evidence: item.id.clone(),
+            finding: finding.id,
+            reason: crate::ids::NonEmptyString::new("修復只新增 commit，檔案內容沒有變更")
+                .expect("固定文字不為空"),
+        })
+        .find(|blocker| blocker_matches_repair(facts, job, blocker, &evaluations))
+}
+
 fn blocker_matches_repair(
     facts: &ClaimFacts,
     job: &Job,
@@ -10509,6 +10536,39 @@ pub(crate) fn candidates_current_for_facts<'a>(
     candidates
 }
 
+/// builder 再次產出既有內容時，`CandidateNotRetained` 記下是哪一個 candidate。
+pub fn same_content_reason(candidate: &CandidateId) -> crate::ids::NonEmptyString {
+    crate::ids::NonEmptyString::new(&format!("檔案內容與既有 candidate {candidate} 相同"))
+        .expect("固定文字不為空")
+}
+
+/// candidate 是否可用於目前的 spec。內容相同的 candidate 不會重複建立，所以修訂 spec 後 builder
+/// 產出與舊 candidate 相同的內容時，沿用舊的那一個，依新版重新審查。
+pub fn candidate_serves_spec(facts: &ClaimFacts, candidate: &Candidate) -> bool {
+    if candidate.spec_version == facts.spec.version {
+        return true;
+    }
+    let reason = same_content_reason(&candidate.id);
+    facts
+        .decisions
+        .iter()
+        .filter(|decision| decision.claim.as_ref() == Some(&facts.claim.id))
+        .filter(|decision| {
+            matches!(&decision.kind, DecisionKind::SpecAdopted { spec, .. }
+                if spec.version == facts.spec.version)
+        })
+        .map(|decision| decision.seq)
+        .max()
+        .is_some_and(|adopted| {
+            facts.decisions.iter().any(|decision| {
+                decision.seq > adopted
+                    && decision.claim.as_ref() == Some(&facts.claim.id)
+                    && matches!(&decision.kind, DecisionKind::CandidateNotRetained { reason: text, .. }
+                        if *text == reason)
+            })
+        })
+}
+
 fn current_candidates_unordered<'a>(
     facts: &'a ClaimFacts,
     contract_violation_jobs: &BTreeSet<JobRef>,
@@ -10534,7 +10594,7 @@ fn current_candidates_unordered<'a>(
         .iter()
         .filter(|candidate| {
             candidate.claim == facts.claim.id
-                && candidate.spec_version == facts.spec.version
+                && candidate_serves_spec(facts, candidate)
                 && candidate.accepted.is_some()
                 && !excluded.contains(&candidate.id)
         })

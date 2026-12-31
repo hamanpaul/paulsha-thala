@@ -152,7 +152,9 @@ where
     let value = serde_json::Value::deserialize(deserializer)?;
     let parsed = FindingDisposition::deserialize(&value).map_err(D::Error::custom)?;
     if serde_json::to_value(&parsed).map_err(D::Error::custom)? != value {
-        return Err(D::Error::custom("disposition 含有不認得的欄位"));
+        return Err(D::Error::custom(format!(
+            "disposition 含有不認得的欄位：收到 {value}"
+        )));
     }
     Ok(parsed)
 }

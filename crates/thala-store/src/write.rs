@@ -3146,6 +3146,11 @@ fn adopt_plan_spec_tx(tx: &Transaction<'_>, plan: &Plan) -> Result<(), StoreErro
     if changed == 0 {
         return Ok(());
     }
+    // 還在跑的 builder 與 reviewer 依舊版派出，結果只留作歷史。
+    tx.execute(
+        "UPDATE jobs SET is_current = 0 WHERE claim_id = ?1 AND persona <> 'planner' AND state = 'launched' AND is_current = 1",
+        [plan.claim.as_ref()],
+    )?;
     let (spec_id, content): (String, String) = tx.query_row(
         "SELECT s.spec_id, s.content_json FROM claims c
          JOIN specs s ON s.spec_id = c.spec_id AND s.version = c.spec_version

@@ -349,7 +349,7 @@ fn m7_answer_rejects_fields_it_would_drop() {
         (r#"{"ruling":{"disposition":"repair"}}"#, "note"),
         (
             r#"{"disposition":{"disposition":{"dismissed":{"reason":"略過","note":"x"}}}}"#,
-            "disposition",
+            r#""note":"x""#,
         ),
         (r#"{"reject":{"reason":"不做","note":"x"}}"#, "note"),
     ] {

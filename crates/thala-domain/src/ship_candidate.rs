@@ -1057,7 +1057,7 @@ fn has_current_selection(facts: &ClaimFacts) -> bool {
                 && facts.candidates.iter().any(|candidate| {
                     candidate.id == *selected
                         && candidate.claim == facts.claim.id
-                        && candidate.spec_version == facts.spec.version
+                        && crate::next_step::candidate_serves_spec(facts, candidate)
                         && candidate.accepted.is_some()
                 }) =>
             {

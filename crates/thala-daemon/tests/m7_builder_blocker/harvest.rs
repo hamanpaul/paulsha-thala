@@ -7,9 +7,11 @@ use thala_domain::persona::Persona;
 use thala_testkit::builders::ClaimFactsBuilder;
 
 fn repair() -> (ClaimFacts, Job, Value) {
-    let mut facts = ClaimFactsBuilder::new("repair-report")
-        .accepted_candidate("repair-tree", "T0")
-        .build();
+    repair_on(ClaimFactsBuilder::new("repair-report").accepted_candidate("repair-tree", "T0"))
+}
+
+fn repair_on(builder: ClaimFactsBuilder) -> (ClaimFacts, Job, Value) {
+    let mut facts = builder.build();
     let mut job = facts
         .jobs
         .iter()
@@ -233,4 +235,188 @@ fn m7_builder_blocker_unchanged_head_needs_a_clean_measured_worktree() {
     std::fs::remove_file(path.join("new")).unwrap();
     assert_eq!(harvest(false), invalid);
     assert_eq!(harvest(true), result.outcome);
+}
+
+/// 審查意見只能靠改 commit 訊息滿足時，builder 會新增沒有內容變更的 commit（#118）。
+/// 這時直接交主 agent 決定，不能一路重試到用完。
+#[test]
+fn m7_repair_that_only_adds_a_commit_asks_the_main_agent() {
+    use thala_domain::agent::{BuildInputKind, BuildLocationFacts};
+    use thala_domain::decision::DecisionKind;
+    use thala_domain::ids::{BranchName, ClaimId, Seq, WorktreeId};
+    use thala_domain::job::{BuilderBlockerKind, TerminalRecord, WorkspaceCheckFacts};
+    use thala_domain::worktree::{WorktreeEvent, WorktreeIntent, WorktreeRecord};
+    use thala_git::fixture::RepoFixture;
+
+    let repo = RepoFixture::init(false);
+    let base = repo.cli.resolve_ref("refs/heads/main").unwrap().unwrap();
+    let source = repo.commit_file("tracked", b"before", "受審的 candidate");
+    let identity = repo
+        .cli
+        .candidate_identity_of(&ClaimId::from("repair-report"), &source, &base)
+        .unwrap();
+    let (mut facts, mut job, _) =
+        repair_on(ClaimFactsBuilder::new("repair-report").accepted_candidate_identity(identity));
+    let checkouts = tempfile::tempdir().unwrap();
+    let path = checkouts.path().join("repair");
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    };
+    let text = path.to_str().unwrap();
+    git(
+        repo.dir.path(),
+        &["worktree", "add", "-q", "--detach", text, source.as_ref()],
+    );
+    facts.worktrees.push(WorktreeRecord {
+        intent: WorktreeIntent {
+            id: WorktreeId("repair@2".into()),
+            job: job.r#ref.clone(),
+            claim: job.claim.clone(),
+            path: text.into(),
+            branch: Some(BranchName::from("thala/repair-2")),
+            temp_ref: None,
+        },
+        events: vec![(Seq(1), WorktreeEvent::Intended)],
+    });
+    job.reservation = "repair-reservation".into();
+    facts.jobs.push(job.clone());
+    let baseline = repo.cli.tracked_file_baseline(&path).unwrap();
+    let payload = json!({"summary": "以新的 commit 補上 trailer"});
+    let (_, mut launch, mut result) =
+        super::tests::reviewer_scenario(job.claim.as_ref(), payload.clone());
+    launch.persona = Persona::Builder;
+    launch.job = job.r#ref.clone();
+    launch.stage = job.stage.clone();
+    launch.worktree_path = Some(text.into());
+    launch.launch_commit = Some(source.clone());
+    launch.checkout_baseline_digest = Some(super::Digest::of_slice(&baseline));
+    job.last_runtime_envelope = Some(thala_domain::job::RuntimeEnvelope {
+        runtime_instance_id: launch.runtime_instance_id.clone(),
+        nonce: launch.nonce.clone(),
+        pid: 1,
+        process_start_time: 1,
+        process_group_id: 1,
+    });
+    result.binding.job = job.r#ref.clone();
+    result.binding.stage_contract_digest = job.stage_contract_digest;
+    result.binding.input_manifest_digest = job.input.digest();
+    result.binding.resolved_agent_model = job.agent_model.clone();
+    let harvest = |facts: &ClaimFacts| {
+        let db = thala_store::connection::open_fixture_in_memory().unwrap();
+        thala_testkit::builders::write_claim_facts_fixture(&db, facts).unwrap();
+        let head = repo.cli.head_commit(&path).unwrap();
+        let tree = repo.cli.tree_id_of(head.as_ref().unwrap()).unwrap();
+        let terminal = TerminalRecord {
+            format_version: 1,
+            job: job.r#ref.clone(),
+            runtime_instance_id: launch.runtime_instance_id.clone(),
+            nonce: launch.nonce.clone(),
+            exit_code: Some(0),
+            timed_out: false,
+            stragglers_killed: 0,
+            rate_limit_retry_after_secs: None,
+            quota_windows: vec![],
+            observed_agent_model: Some(job.agent_model.clone()),
+            payload: None,
+            failure_markers: Default::default(),
+            used_skills: vec![],
+            skill_usage_reported: false,
+            skills_after: vec![],
+            build_location: Some(BuildLocationFacts {
+                input: BuildInputKind::CurrentCandidate,
+                gate_job: false,
+                mutating_job: true,
+                measured_with_isolated_git: true,
+                cwd_in_worktree: true,
+                worktree_fresh_at_launch: true,
+                tracked_matches_baseline: repo.cli.tracked_file_baseline(&path).unwrap()
+                    == baseline,
+                runner: None,
+                executed_artifacts: None,
+                gate_build_succeeded: None,
+                artifacts_verified: None,
+                launch_tree: repo.cli.tree_id_of(&source).ok(),
+                head_tree: Some(tree),
+            }),
+            workspace_check: Some(WorkspaceCheckFacts {
+                head_branch: None,
+                head_commit: head,
+                head_descends_from_launch: true,
+                registered_branch: None,
+                worktrees_after: Default::default(),
+                seed_digests_after: Default::default(),
+            }),
+        };
+        let mut collected = result.clone();
+        let (candidate, _) = super::builder_candidate_at_harvest(
+            &db,
+            &repo.cli,
+            &crate::config::runtime_paths_from(&path, &path),
+            30,
+            facts,
+            &job,
+            &launch,
+            Some(&terminal),
+            &mut collected,
+        )
+        .unwrap();
+        let reasons = thala_store::facts::load_decisions(&db, &job.claim)
+            .unwrap()
+            .into_iter()
+            .filter_map(|decision| match decision.kind {
+                DecisionKind::CandidateNotRetained { reason, .. } => Some(reason),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        (candidate, collected.outcome, reasons)
+    };
+
+    git(
+        &path,
+        &["commit", "-q", "--allow-empty", "-m", "補 trailer"],
+    );
+    let (candidate, outcome, reasons) = harvest(&facts);
+    assert!(candidate.is_none());
+    let blocker = outcome.builder_blocker().expect("交主 agent 決定");
+    assert_eq!(blocker.kind, BuilderBlockerKind::NotFixableByFileChanges);
+    assert_eq!(blocker.finding, "修正要求");
+    let same = thala_domain::next_step::same_content_reason(&facts.candidates[0].id);
+    assert_eq!(reasons, [same]);
+
+    // 忘了提交的修改仍是 builder 的失誤，照常重試。
+    std::fs::write(path.join("tracked"), "忘了提交").unwrap();
+    assert_eq!(
+        harvest(&facts).1,
+        JobOutcome::Completed {
+            payload: payload.clone()
+        }
+    );
+    std::fs::write(path.join("tracked"), "before").unwrap();
+
+    // 沒有待修復的審查意見時不代為回報。
+    let mut passed = facts.clone();
+    for evidence in &mut passed.evidence {
+        evidence.verdict = EvidenceVerdict::Pass;
+    }
+    assert_eq!(harvest(&passed).1, JobOutcome::Completed { payload });
+
+    // 內容真的改了，就是新的 candidate。
+    std::fs::write(path.join("tracked"), "after").unwrap();
+    git(&path, &["commit", "-q", "-am", "修正內容"]);
+    assert!(harvest(&facts).0.is_some());
+
+    // 收取前已提交新版 spec 時，產出仍屬於建置當時的版本。
+    let mut revised = facts.spec.clone();
+    revised.version += 1;
+    facts.spec_latest_version = revised.version;
+    facts.latest_spec = Some(revised);
+    let candidate = harvest(&facts).0.unwrap();
+    assert_eq!(candidate.spec_version, facts.spec.version);
 }

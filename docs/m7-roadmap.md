@@ -10,12 +10,11 @@ M7 的第一項是多 repo，已隨 0.0.4 發版。這裡只列還沒做完的�
 
 owner 於 2026-12-31 決定 M7 只留下會卡住 claim 或一直耗用額度的項目，依序處理。
 
-1. #118：審查只要求改 commit 訊息時，修正形成不了新 candidate。
-2. #16：儲存錯誤可能讓 Core 直接結束。
-3. #122：輪換式登入憑證約 10 天失效。
-4. #26：審查逐輪提出新問題，無法收斂。
-5. 前四項完成後，評估 JEV 自動判斷要不要留在 M7。
-6. 跨主機管理：在一台主機查看與管理其他主機的 Thala。範圍待 owner 決定。
+1. #16：儲存錯誤可能讓 Core 直接結束。
+2. #122：輪換式登入憑證約 10 天失效。
+3. #26：審查逐輪提出新問題，無法收斂。
+4. 前三項完成後，評估 JEV 自動判斷要不要留在 M7。
+5. 跨主機管理：在一台主機查看與管理其他主機的 Thala。範圍待 owner 決定。
 
 其餘項目延後，不擋 M7 出關，包含 Hippo、PatchMUD、進階工作流程、完整成本分析、Windows 完整端到端、新 provider、自我升級與多 UID。
 
@@ -45,7 +44,7 @@ owner 於 2026-12-31 決定 M7 只留下會卡住 claim 或一直耗用額度的
 | 受控主機多 UID | unclear；是否有需求待 owner 裁決。 |
 | paulshaclaw／monitor 深化 | partial；深化項目未定義，寫入類整合不做。 |
 | M7 出關：多 repo 互不干擾，共享 global agent／quota／budget | 直接部署見 `m7_repo_queue`、`m7_repo_resources`、`m7_repo_fairness` 和 `m7_repo_upgrade` 測試。 |
-| JEV：每個判斷點獨立 qualification 與持續 audit | open；逐點建立資格與稽核。是否列入 M7 出關，待前四項完成後評估。 |
+| JEV：每個判斷點獨立 qualification 與持續 audit | open；逐點建立資格與稽核。是否列入 M7 出關，待前三項完成後評估。 |
 | 延後：所有新 provider 通過 C5／C6 | unclear；新增 provider 時才能判定。 |
 | M7 出關：C1～C9 持續 regression green | partial；穩定全綠，root 測試被 skip 部分需單測。 |
 | M7 限制 | fixed；不做 distributed Core、leader election、shared DB 或第二套 runtime state machine。 |
@@ -66,7 +65,6 @@ owner 於 2026-12-31 決定 M7 只留下會卡住 claim 或一直耗用額度的
 |---|---|
 | 控制流程 #26 | open L；收斂規則、超限 medium 帳本、檢查放寬斷言、planner 規則衝突均未做。 |
 | 控制流程 #46 | partial；builder 已能回報 spec 衝突，缺前置可行性調查與退回規劃。 |
-| 控制流程 #118 | open；審查只要求改 commit 訊息時仍形成不了新 candidate。 |
 | 控制流程 偵測原地打轉 | partial M；缺依輸出或 diff 重複判定，只有限於衝突修補及次數上限。 |
 | 控制流程 修 bug 類 plan 根因欄位 | open M；Plan schema、planner 契約及審查須增加根因欄位。 |
 | 控制流程 無變更卻回報完成 | partial S；首次空 commit 不攔，理由不具體且不帶進下次 prompt。 |

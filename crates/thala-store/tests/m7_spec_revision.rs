@@ -117,6 +117,56 @@ fn revised_spec_returns_to_build_after_one_new_plan() {
     assert_eq!(step.trace.reconciled.current_source, None);
 }
 
+/// 修訂前派出、採納後才結束的 job 依舊版執行，結果不能算成新版的 candidate 或 evidence。
+#[test]
+fn jobs_dispatched_for_the_old_spec_are_no_longer_current_after_adoption() {
+    use thala_domain::ids::ReservationId;
+    use thala_domain::job::{JobState, RuntimeEnvelope};
+
+    let (db, claim) = site();
+    let before = load_claim_facts(&db, &claim).unwrap();
+    let stage = before
+        .plan
+        .as_ref()
+        .unwrap()
+        .stages
+        .iter()
+        .find(|stage| stage.id.as_ref() == "review")
+        .unwrap();
+    let runtime = RuntimeEnvelope {
+        runtime_instance_id: "old-spec-runtime".into(),
+        pid: 1,
+        process_start_time: 1,
+        process_group_id: 1,
+        nonce: "old-spec".into(),
+    };
+    let mut job = before.jobs[0].clone();
+    job.r#ref.job = "old-spec-review".into();
+    job.stage = stage.id.clone();
+    job.persona = stage.persona;
+    job.stage_contract_digest = stage.contract_digest();
+    job.input.candidate_input = Some(before.candidates[0].id.clone());
+    job.reservation = ReservationId::from("old-spec-reservation");
+    job.state = JobState::Launched(runtime.clone());
+    job.last_runtime_envelope = Some(runtime);
+    job.current = true;
+    thala_store::write::insert_job(&db, &job).unwrap();
+    let current = |facts: &ClaimFacts| {
+        facts
+            .jobs
+            .iter()
+            .find(|value| value.r#ref == job.r#ref)
+            .unwrap()
+            .current
+    };
+
+    let spec = revise(&db, &before, 2);
+    let stale = load_claim_facts(&db, &claim).unwrap();
+    assert!(current(&stale));
+    adopt(&db, &stale, &spec);
+    assert!(!current(&load_claim_facts(&db, &claim).unwrap()));
+}
+
 #[test]
 fn spec_revised_again_while_planning_needs_a_plan_for_the_newest_version() {
     let (db, claim) = site();
@@ -196,4 +246,56 @@ fn risky_plan_for_a_revised_spec_is_reviewed_before_adoption() {
         BTreeSet::from([thala_domain::next_step::plan_review::review_stage(&plan).id]),
         "高風險 plan 應先送審，而不是再規劃一次"
     );
+}
+
+/// 修訂 spec 後，builder 可能再次產出與舊 candidate 相同的內容。相同內容不會重複建立 candidate，
+/// 所以沿用舊的那一個，依新版重新審查，否則這張 claim 只能一直重試（#118）。
+#[test]
+fn same_content_after_a_spec_revision_reuses_the_older_candidate() {
+    use thala_domain::evidence::{EvidenceProducer, EvidenceVerdict};
+    use thala_domain::ids::{CommitId, Seq};
+    use thala_domain::next_step::{candidate_serves_spec, same_content_reason};
+
+    let (db, claim) = site();
+    let before = load_claim_facts(&db, &claim).unwrap();
+    let old = before.candidates[0].clone();
+    // 記錄只能屬於沒有產出 candidate 的那次建置。
+    let produced = |name: &str| {
+        let facts = load_claim_facts(&db, &claim).unwrap();
+        let mut attempt = facts.jobs[0].r#ref.clone();
+        attempt.attempt += 1;
+        thala_store::write::insert_decision(
+            &db,
+            &thala_domain::decision::Decision {
+                id: DecisionId::from(name),
+                claim: Some(claim.clone()),
+                kind: DecisionKind::CandidateNotRetained {
+                    commit: CommitId::from(name),
+                    job: attempt,
+                    reason: same_content_reason(&old.id),
+                },
+                seq: Seq(facts.observed_seq.0 + 1),
+            },
+        )
+        .unwrap();
+    };
+    // 修訂前就產出過相同內容，不代表它符合新版。
+    produced("before-revision");
+    let spec = revise(&db, &before, 2);
+    adopt(&db, &load_claim_facts(&db, &claim).unwrap(), &spec);
+    let facts = load_claim_facts(&db, &claim).unwrap();
+    assert!(!candidate_serves_spec(&facts, &old));
+    assert_eq!(derive(&facts).trace.reconciled.current_source, None);
+
+    produced("after-revision");
+    let facts = load_claim_facts(&db, &claim).unwrap();
+    assert!(candidate_serves_spec(&facts, &old));
+    let step = derive(&facts);
+    assert_eq!(step.trace.reconciled.current_source.as_ref(), Some(&old.id));
+    // 依舊版通過的 gate 與審查不能沿用。
+    assert!(facts.evidence.iter().any(|item| matches!(
+        item.producer,
+        EvidenceProducer::Reviewer { .. }
+    ) && item.verdict == EvidenceVerdict::Pass));
+    assert_eq!(ready_stages(&step), ["unit-gate", "review"]);
 }

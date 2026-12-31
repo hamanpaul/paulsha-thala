@@ -255,7 +255,7 @@ fn append_repair_feedback(prompt: &mut String, facts: &ClaimFacts, stage: &Stage
                 .candidates
                 .iter()
                 // 舊版 spec 的 candidate 只留作歷史，它的審查意見不能要求新版 builder 修復。
-                .filter(|c| c.spec_version == facts.spec.version)
+                .filter(|c| thala_domain::next_step::candidate_serves_spec(facts, c))
                 .filter(|c| feedback_from_attempt(c, facts, &j.r#ref))
                 .map(|c| &c.id)
                 .collect();
@@ -632,7 +632,7 @@ pub(super) fn append(prompt: &mut String, facts: &ClaimFacts, stage: &Stage) {
             prompt.push_str("在本 job 的獨立 detached checkout 實作並驗證 scope（integrator 也遵循此契約；子產出見 Child outputs）。使用 git add <明確檔案> 與 git commit 交付新 commit；保留 detached HEAD，不切分支、不建額外 worktree、不 push、不直接 merge target。daemon 從實際 HEAD、lineage、workspace check 與物件匯入驗收 candidate，payload 不能自行宣告 candidate id 或 accepted。僅未提交的修改或 HEAD 未變不會成為 candidate。完成後寫入 {}（如須 skill 回報則加入那兩個 metadata 鍵）；可另附 summary 字串記錄驗證結果，無需 findings 或 quality。不得捏造測試成功。\n");
             append_gate_self_check(prompt, facts);
         }
-        Persona::Reviewer => prompt.push_str("只審查輸入 candidate／ship candidate／plan，不修改 checkout 或 commit。一般 reviewer 必須輸出 {\"findings\": []}；空陣列表示 Pass，有 finding 則 Fail。每個 finding 僅有 id（用可識別、含檔案位置與問題／修正建議的字串）與 disposition。disposition 可為 \"repair\"（需修正）、\"re_review\"（需再審）、\"spec_issue\"（規格問題）或 {\"dismissed\":{\"reason\":\"非空理由\"}}；Finding 使用 deny_unknown_fields，不要 severity、title、body、line 等額外鍵。quality 選填且只記錄品質，不改 findings/verdict；四欄均為 1..=5 整數。selector／comparison 另依 Candidates 段落輸出 recommended／preferred 的真 candidate id，不用 left／right 字面值；推薦不在 seed／pair 內會 OutputInvalid。\n"),
+        Persona::Reviewer => prompt.push_str("只審查輸入 candidate／ship candidate／plan，不修改 checkout 或 commit。一般 reviewer 必須輸出 {\"findings\": []}；空陣列表示 Pass，有 finding 則 Fail。每個 finding 僅有 id（用可識別、含檔案位置與問題／修正建議的字串）與 disposition。disposition 可為 \"repair\"（需修正）、\"re_review\"（需再審）、\"spec_issue\"（規格問題）或 {\"dismissed\":{\"reason\":\"非空理由\"}}；Finding 使用 deny_unknown_fields，不要 severity、title、body、line 等額外鍵。candidate 以檔案內容判定，除非驗收標準明確要求，不要對 commit 訊息、作者或 trailer 提出 finding。quality 選填且只記錄品質，不改 findings/verdict；四欄均為 1..=5 整數。selector／comparison 另依 Candidates 段落輸出 recommended／preferred 的真 candidate id，不用 left／right 字面值；推薦不在 seed／pair 內會 OutputInvalid。\n"),
     }
 }
 

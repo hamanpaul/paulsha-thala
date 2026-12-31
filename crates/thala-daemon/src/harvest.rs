@@ -819,6 +819,17 @@ fn record_candidate_not_retained(
     job: &Job,
     commit: &thala_domain::ids::CommitId,
 ) -> io::Result<()> {
+    let reason = thala_domain::ids::NonEmptyString::new("builder 輸出未保留為 candidate")
+        .map_err(|error| invalid_data(&error.to_string()))?;
+    record_not_retained(connection, job, commit, reason)
+}
+
+fn record_not_retained(
+    connection: &Connection,
+    job: &Job,
+    commit: &thala_domain::ids::CommitId,
+    reason: thala_domain::ids::NonEmptyString,
+) -> io::Result<()> {
     let id = DecisionId::from(format!(
         "core-not-retained-{}",
         &Digest::of(&(&job.claim, &job.r#ref, commit)).to_string()[..16]
@@ -846,8 +857,7 @@ fn record_candidate_not_retained(
         kind: DecisionKind::CandidateNotRetained {
             commit: commit.clone(),
             job: job.r#ref.clone(),
-            reason: thala_domain::ids::NonEmptyString::new("builder 輸出未保留為 candidate")
-                .map_err(|error| invalid_data(&error.to_string()))?,
+            reason,
         },
         seq: Seq(u64::try_from(next_seq).map_err(|_| invalid_data("facts sequence 超出範圍"))?),
     };
@@ -1154,14 +1164,29 @@ fn builder_candidate_at_harvest(
         ..
     } = &identity
     {
-        let already_held = facts.candidates.iter().any(|existing| {
+        let held = facts.candidates.iter().find(|existing| {
             matches!(
                 &existing.identity,
                 CandidateIdentity::Git { tree, base, .. } if tree == new_tree && base == new_base
             )
         });
-        if already_held {
-            record_candidate_not_retained(connection, job, head)?;
+        if let Some(held) = held {
+            // 審查意見只要求改 commit 訊息時，再派也不會有新內容，直接交主 agent 決定。
+            if job.input.candidate_input.as_ref() == Some(&held.id) && blocker_worktree_unchanged()
+            {
+                if let Some(blocker) = thala_domain::next_step::unchanged_repair_blocker(facts, job)
+                {
+                    result.outcome = JobOutcome::Completed {
+                        payload: serde_json::json!({ "blocker": blocker }),
+                    };
+                }
+            }
+            record_not_retained(
+                connection,
+                job,
+                head,
+                thala_domain::next_step::same_content_reason(&held.id),
+            )?;
             return Ok((None, None));
         }
     }
@@ -1202,7 +1227,8 @@ fn builder_candidate_at_harvest(
     let candidate = Candidate::new(
         job.claim.clone(),
         identity,
-        facts.latest_spec.as_ref().unwrap_or(&facts.spec).version,
+        // 建置依據是 claim 當下的 spec。收取前若已提交新版，產出仍屬於舊版。
+        facts.spec.version,
         lineage,
         Some(accepted),
     );
@@ -2703,11 +2729,8 @@ fn evidence_source(
     SubjectSurfaces,
     Option<thala_domain::candidate::CandidateOrigin>,
 )> {
-    let spec_digest = facts
-        .latest_spec
-        .as_ref()
-        .unwrap_or(&facts.spec)
-        .content_digest();
+    // job 依 claim 當下的 spec 執行。收取前若已提交新版，不能把結果算成新版的 evidence。
+    let spec_digest = facts.spec.content_digest();
     if let Some(id) = &job.input.ship_candidate_input {
         let ship = facts.ship_candidates.iter().find(|ship| &ship.id == id)?;
         let candidate = facts
@@ -2793,7 +2816,7 @@ pub(crate) fn comparison_seed_pair<'a>(
         let build = job.input.seed_inputs.get(key)?;
         let mut matches = facts.candidates.iter().filter(|candidate| {
             candidate.claim == facts.claim.id
-                && candidate.spec_version == facts.spec.version
+                && thala_domain::next_step::candidate_serves_spec(facts, candidate)
                 && candidate.accepted.is_some()
                 && BuildId::of_candidate(&candidate.identity).0 == *build
         });
@@ -2820,11 +2843,7 @@ fn selection_evidence_source(
         EvidenceVerdict,
     )>,
 > {
-    let spec_digest = facts
-        .latest_spec
-        .as_ref()
-        .unwrap_or(&facts.spec)
-        .content_digest();
+    let spec_digest = facts.spec.content_digest();
     if selector_selection(facts, job).is_some() {
         let recommended = payload
             .get("recommended")

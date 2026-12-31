@@ -111,7 +111,15 @@ thala_ctl_volumes() {
 
 thala_ctl_run_args() {
   local pids="${THALA_PIDS_LIMIT:-4096}"
-  local -a identity=(--cap-add=DAC_OVERRIDE --cap-add=SETUID --cap-add=SETGID --cap-add=CHOWN --cap-add=FOWNER --cap-add=KILL)
+  # 一項一行，供安全設定測試逐項核對。
+  local -a identity=(
+    --cap-add=DAC_OVERRIDE
+    --cap-add=SETUID
+    --cap-add=SETGID
+    --cap-add=CHOWN
+    --cap-add=FOWNER
+    --cap-add=KILL
+  )
   local run=mode=0755
   if thala_ctl_is_shared; then
     # 全部程序使用部署帳號，不需要切換身分，也就不需要任何 capability。

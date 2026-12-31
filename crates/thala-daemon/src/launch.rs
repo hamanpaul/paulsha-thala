@@ -2753,7 +2753,6 @@ fn workspace_seed_digests(
 ) -> BTreeMap<String, thala_domain::digest::Digest> {
     let selector = crate::harvest::selector_selection(facts, job).is_some();
     let pair = crate::harvest::comparison_seed_pair(facts, job);
-    let spec = facts.latest_spec.as_ref().unwrap_or(&facts.spec);
     job.input
         .seed_inputs
         .iter()
@@ -2769,7 +2768,7 @@ fn workspace_seed_digests(
             };
             !candidate.is_some_and(|candidate| {
                 candidate.claim == facts.claim.id
-                    && candidate.spec_version == spec.version
+                    && thala_domain::next_step::candidate_serves_spec(facts, candidate)
                     && candidate.accepted.is_some()
             })
         })

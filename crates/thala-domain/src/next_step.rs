@@ -10543,7 +10543,8 @@ pub fn same_content_reason(candidate: &CandidateId) -> crate::ids::NonEmptyStrin
 }
 
 /// candidate 是否可用於目前的 spec。內容相同的 candidate 不會重複建立，所以修訂 spec 後 builder
-/// 產出與舊 candidate 相同的內容時，沿用舊的那一個，依新版重新審查。
+/// 產出與舊 candidate 相同的內容時，沿用舊的那一個，依新版重新審查。只認仍有效的 job，修訂前派出、
+/// 採納後才收取的 builder 並沒有看過新版。
 pub fn candidate_serves_spec(facts: &ClaimFacts, candidate: &Candidate) -> bool {
     if candidate.spec_version == facts.spec.version {
         return true;
@@ -10563,8 +10564,9 @@ pub fn candidate_serves_spec(facts: &ClaimFacts, candidate: &Candidate) -> bool 
             facts.decisions.iter().any(|decision| {
                 decision.seq > adopted
                     && decision.claim.as_ref() == Some(&facts.claim.id)
-                    && matches!(&decision.kind, DecisionKind::CandidateNotRetained { reason: text, .. }
-                        if *text == reason)
+                    && matches!(&decision.kind, DecisionKind::CandidateNotRetained { reason: text, job, .. }
+                        if *text == reason
+                            && facts.jobs.iter().any(|value| &value.r#ref == job && value.current))
             })
         })
 }

@@ -2,7 +2,8 @@
 use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
 use thala_domain::decision::DecisionKind;
 use thala_domain::facts::ClaimFacts;
-use thala_domain::ids::{BudgetId, ClaimId, DecisionId, StageId};
+use thala_domain::ids::{BudgetId, ClaimId, DecisionId, ReservationId, StageId};
+use thala_domain::job::{JobRef, JobState, RuntimeEnvelope};
 use thala_domain::next_step::{derive_next_step, Derivation, NextAction, NextStep};
 use thala_domain::plan::Plan;
 use thala_domain::ports::DeterministicFallback;
@@ -117,47 +118,46 @@ fn revised_spec_returns_to_build_after_one_new_plan() {
     assert_eq!(step.trace.reconciled.current_source, None);
 }
 
-/// 修訂前派出、採納後才結束的 job 依舊版執行，結果不能算成新版的 candidate 或 evidence。
-#[test]
-fn jobs_dispatched_for_the_old_spec_are_no_longer_current_after_adoption() {
-    use thala_domain::ids::ReservationId;
-    use thala_domain::job::{JobState, RuntimeEnvelope};
-
-    let (db, claim) = site();
-    let before = load_claim_facts(&db, &claim).unwrap();
-    let stage = before
+/// 已派出、還在執行的 job。
+fn launch(db: &Connection, facts: &ClaimFacts, stage: &str, name: &str) -> JobRef {
+    let stage = facts
         .plan
         .as_ref()
         .unwrap()
         .stages
         .iter()
-        .find(|stage| stage.id.as_ref() == "review")
+        .find(|value| value.id.as_ref() == stage)
         .unwrap();
     let runtime = RuntimeEnvelope {
-        runtime_instance_id: "old-spec-runtime".into(),
+        runtime_instance_id: format!("runtime-{name}"),
         pid: 1,
         process_start_time: 1,
         process_group_id: 1,
-        nonce: "old-spec".into(),
+        nonce: name.into(),
     };
-    let mut job = before.jobs[0].clone();
-    job.r#ref.job = "old-spec-review".into();
+    let mut job = facts.jobs[0].clone();
+    job.r#ref.job = name.into();
     job.stage = stage.id.clone();
     job.persona = stage.persona;
     job.stage_contract_digest = stage.contract_digest();
-    job.input.candidate_input = Some(before.candidates[0].id.clone());
-    job.reservation = ReservationId::from("old-spec-reservation");
+    job.input.candidate_input = Some(facts.candidates[0].id.clone());
+    job.reservation = ReservationId::from(format!("reservation-{name}"));
     job.state = JobState::Launched(runtime.clone());
     job.last_runtime_envelope = Some(runtime);
     job.current = true;
-    thala_store::write::insert_job(&db, &job).unwrap();
+    thala_store::write::insert_job(db, &job).unwrap();
+    job.r#ref
+}
+
+/// 修訂前派出、採納後才結束的 job 依舊版執行，結果不能算成新版的 candidate 或 evidence。
+#[test]
+fn jobs_dispatched_for_the_old_spec_are_no_longer_current_after_adoption() {
+    let (db, claim) = site();
+    let before = load_claim_facts(&db, &claim).unwrap();
+    let job = launch(&db, &before, "review", "old-spec-review");
     let current = |facts: &ClaimFacts| {
-        facts
-            .jobs
-            .iter()
-            .find(|value| value.r#ref == job.r#ref)
-            .unwrap()
-            .current
+        let found = facts.jobs.iter().find(|value| value.r#ref == job);
+        found.unwrap().current
     };
 
     let spec = revise(&db, &before, 2);
@@ -190,7 +190,7 @@ fn spec_revised_again_while_planning_needs_a_plan_for_the_newest_version() {
 fn risky_plan_for_a_revised_spec_is_reviewed_before_adoption() {
     use std::collections::BTreeSet;
     use thala_domain::ids::Seq;
-    use thala_domain::job::{JobOutcome, JobResult, JobResultBinding, JobState, RuntimeEnvelope};
+    use thala_domain::job::{JobOutcome, JobResult, JobResultBinding};
     use thala_domain::persona::Persona;
 
     let (db, claim) = site();
@@ -259,11 +259,8 @@ fn same_content_after_a_spec_revision_reuses_the_older_candidate() {
     let (db, claim) = site();
     let before = load_claim_facts(&db, &claim).unwrap();
     let old = before.candidates[0].clone();
-    // 記錄只能屬於沒有產出 candidate 的那次建置。
-    let produced = |name: &str| {
+    let produced = |job: &JobRef, name: &str| {
         let facts = load_claim_facts(&db, &claim).unwrap();
-        let mut attempt = facts.jobs[0].r#ref.clone();
-        attempt.attempt += 1;
         thala_store::write::insert_decision(
             &db,
             &thala_domain::decision::Decision {
@@ -271,7 +268,7 @@ fn same_content_after_a_spec_revision_reuses_the_older_candidate() {
                 claim: Some(claim.clone()),
                 kind: DecisionKind::CandidateNotRetained {
                     commit: CommitId::from(name),
-                    job: attempt,
+                    job: job.clone(),
                     reason: same_content_reason(&old.id),
                 },
                 seq: Seq(facts.observed_seq.0 + 1),
@@ -279,15 +276,19 @@ fn same_content_after_a_spec_revision_reuses_the_older_candidate() {
         )
         .unwrap();
     };
-    // 修訂前就產出過相同內容，不代表它符合新版。
-    produced("before-revision");
+    // 依舊版派出的 builder，不論在採納前或採納後收取，都不代表內容符合新版。
+    let early = launch(&db, &before, "build", "old-spec-build");
+    let late = launch(&db, &before, "build", "old-spec-late-build");
+    produced(&early, "before-adoption");
     let spec = revise(&db, &before, 2);
     adopt(&db, &load_claim_facts(&db, &claim).unwrap(), &spec);
+    produced(&late, "after-adoption");
     let facts = load_claim_facts(&db, &claim).unwrap();
     assert!(!candidate_serves_spec(&facts, &old));
     assert_eq!(derive(&facts).trace.reconciled.current_source, None);
 
-    produced("after-revision");
+    let rebuilt = launch(&db, &before, "build", "new-spec-build");
+    produced(&rebuilt, "after-revision");
     let facts = load_claim_facts(&db, &claim).unwrap();
     assert!(candidate_serves_spec(&facts, &old));
     let step = derive(&facts);

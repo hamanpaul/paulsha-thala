@@ -149,6 +149,9 @@ pub(crate) fn run_loop(
     #[cfg(target_os = "linux")]
     let mut sampler_worker = crate::sampler_worker::EgressSamplerWorker::start(&config);
 
+    // A restart drain may be the only barrier for already-Ready jobs. Reconcile it after
+    // startup has recorded the current runtime, without waiting for a new ReadyJob.
+    crate::gates::reconcile_after_core_ready(&connection)?;
     m5_judgment_proxy_lifecycle(&config);
     m5_shadow_worker_lifecycle(&config);
 
@@ -167,8 +170,8 @@ pub(crate) fn run_loop(
         if stop_requested(&config.paths.state_dir) {
             break;
         }
-        // 重啟時的排空可能是既有 Ready job 唯一的阻擋，之後的對帳也可能才記下舊 runtime 最後一個
-        // 結束紀錄，所以不論有沒有 Ready job，每輪都重查。
+        // A down-origin drain can become safe to close after a later reconciliation records
+        // the final old-runtime exit. Recheck every tick even when there is no ReadyJob.
         keep_running(
             "gate reconciliation",
             crate::gates::reconcile_after_core_ready(&connection),

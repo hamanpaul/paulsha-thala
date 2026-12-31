@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- **權限有限的主機也能用一個容器管理多個 repo。** [單一帳號容器](docs/runbook/container-shared.md)以你的帳號執行，不需要 root 或額外的 capability，增減 repo、同步上游、暫停、升級與退回的操作和直接部署相同。原有的多 UID 容器不變。
+
 ### Changed
 
 - README 縮短為用途、安裝、常用指令、量測結果與文件入口。完整指令移到[CLI 參考](docs/cli.md)，欄位說明移到[設定](docs/configuration.md)，並新增[直接部署的首次安裝](docs/runbook/direct-install.md)。
@@ -14,6 +18,7 @@
 
 ### Fixed
 
+- 直接部署手動以 `up --fresh` 安裝時會建立安裝識別，之後的 `up --resume-fresh`、重啟與升級不再被拒絕。
 - 容器部署的 `thala-ctl --help` 會列出 `pause`、`resume` 與 `m5`。
 - `drain`、`intake`、`budget`、`retention`、`forge` 與 `volume` 的說明不再標示「尚未實作」。
 

@@ -20,7 +20,7 @@ M7 的第一項是多 repo，已隨 0.0.4 發版。這裡只列還沒做完的�
 
 | 範圍或出關條件 | 狀態與剩餘工作 |
 |---|---|
-| M7 多 repo 與 merge queue | 同 UID 直接部署支援各 repo 的路徑、gate、forge 與 merge queue。容器維持單 repo。 |
+| M7 多 repo 與 merge queue | 同 UID 直接部署支援各 repo 的路徑、gate、forge 與 merge queue。單一帳號容器亦同，多 UID 容器維持單 repo。 |
 | Windows 完整端到端 qualification | partial；缺 daemon 啟動、派工、收取的完整 e2e。 |
 | JEV 各判斷點 qualification、auto-adopt、持續 audit 與硬／軟降級 | partial；資格仍靠手動授權，缺持續稽核及降級。 |
 | Hippo 深化、research／A→B production | open；整項未開始。 |
@@ -108,7 +108,6 @@ M7 的第一項是多 repo，已隨 0.0.4 發版。這裡只列還沒做完的�
 | 量測 成本、重工及介入後續 | unclear M；需要明確後續清單。 |
 | 量測與測試工具精簡評估 | open L；評估報告及裁剪過度設計；待 G 裁決。 |
 | 量測 範圍外失敗處置 | open M；定義規則並接入 gate 與 plan；待 F 裁決。 |
-| 部署 #193 | open，優先；容器改用單一帳號執行並支援多 repo。跨主機查看與管理排在它之後。 |
 | 部署 UID 隔離直接部署完整重驗 | open L；system unit、a3uidexcl-b3x、A6 UID 矩陣、UID 彩排與 root 啟動器；待 D 裁決。 |
 | 部署 判斷服務直接部署接線 A2-4 | partial M；直接部署接線、非預設來源與快取、掃描範圍未驗證。 |
 | 部署 Container Docker 探測失敗停派 a3dockerct | open S；探測失敗關閉 DockerApiReachable gate。 |

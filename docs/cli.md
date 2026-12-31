@@ -4,7 +4,7 @@
 
 ## thala-ctl
 
-先設定 `THALA_HOST_ENV` 指向部署的 `ctl.env`。容器部署也可直接設定 `THALA_HOST_ROOT` 與 `THALA_IMAGE`。輸出的第一行固定是結論，以 `OK`、`REFUSED` 或 `FAILED` 開頭，後面縮排的是內層輸出。
+先設定 `THALA_HOST_ENV` 指向部署的 `ctl.env`。多 UID 容器也可直接設定 `THALA_HOST_ROOT` 與 `THALA_IMAGE`。輸出的第一行固定是結論，以 `OK`、`REFUSED` 或 `FAILED` 開頭，後面縮排的是內層輸出。
 
 | 退出碼 | 開頭 | 意思 |
 |---|---|---|
@@ -14,7 +14,7 @@
 | 4 | `FAILED` | 執行失敗 |
 | 5 | `FAILED` | 等待逾時。`pause --wait` 逾時仍保留請求 |
 
-### 兩種部署都能用
+### 各種部署都能用
 
 | 指令 | 用途 |
 |---|---|
@@ -34,7 +34,7 @@
 | `volume-key` | 顯示這份資料的識別 |
 | `restore-backup <檔名> [--accept-loss]` | 停機後還原資料庫備份 |
 
-### 只用於直接部署
+### 直接部署與單一帳號容器
 
 | 指令 | 用途 |
 |---|---|
@@ -43,7 +43,7 @@
 | `upgrade-runtime <image> [--force]` | 備份後升級，並提示設定差異 |
 | `rollback-runtime [--force]` | 用升級前的備份退回舊版 |
 
-### 只用於容器部署
+### 只用於多 UID 容器
 
 | 指令 | 用途 |
 |---|---|

@@ -39,6 +39,15 @@ thala status --claim ID --text
 
 若要修改需求，另用 `thala submit --revise-spec ID --file spec.json`。沿用 spec ID 並提高版本，送出完整 spec。
 
+## 回覆 builder 回報的阻礙
+
+修復時若審查意見與 spec 衝突（`spec_conflict`），或無法靠改檔解決（`not_fixable_by_file_changes`），builder 可以附理由回報，不扣重試次數。Core 確認檔案沒有變更後，會把問題交給你。用 `decide` 回答時，答案檔可以是以下任一種。
+
+| 答案 | 結果 |
+|---|---|
+| `{"disposition":{"disposition":"repair"}}` | 要求繼續修復 |
+| `{"disposition":{"disposition":{"dismissed":{"reason":"已確認不需修改"}}}}` | 略過這項意見。全部略過後仍要重新審查或重跑原 gate |
+
 ## 裁決隔離事故
 
 1. 用 `thala trial isolation list` 找出 `resolution` 為 `null` 的事故。核對 claim、job、attempt 及事故原因，記下 `incident`。保留現場直到完成檢查。

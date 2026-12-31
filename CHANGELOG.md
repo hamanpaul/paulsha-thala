@@ -19,6 +19,7 @@
 
 ### Changed
 
+- `CLAUDE.md` 的部署說明改為可直接部署或用容器部署。
 - [開發順序](docs/m7-roadmap.md)縮小 M7 的範圍，只留會卡住 claim 或一直耗用額度的項目。
 
 ### Fixed

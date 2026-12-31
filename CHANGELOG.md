@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+## [0.0.6] - 2026-12-31
+
+資料庫維持 schema 8，從 0.0.5 升級不需轉換資料。`rollback-runtime` 會還原升級前的備份，升級後寫入的資料會放棄。
+
 ### Added
 
 - **重試用完後由主 agent 決定下一步。** claim 改為待處理並立刻列入 `decision-queue`，可[再給幾次、換授權名單內的其他模型或撤回](docs/m7-blocked-resume.md#重試用完後的選擇)，不必修訂授權。等待期間讓出合併位置，已完成的 candidate 與 evidence 都保留。

@@ -28,7 +28,7 @@ def documents():
     return REVIEW.load(ARCH / "facts.json"), REVIEW.load(ARCH / "architecture.json")
 
 
-SOURCE_REVISION = "4316f601c3c3fb32796a71db4db081db32f2eb39"
+SOURCE_REVISION = "3cecd61659189a5bd18ef135e90221a56f1c098b"
 ARCHIFY_REVISION = "9045d28304f325409b5170198633bb653fc203b9"  # tt-a1i/archify v3.3.5
 EXPECTED_FEATURES = [
     "01-work-intake",
@@ -42,6 +42,7 @@ EXPECTED_FEATURES = [
     "09-container-ops",
     "10-state-audit",
     "11-external-integration",
+    "12-direct-multi-repo",
 ]
 
 
@@ -178,10 +179,10 @@ def test_pages_json_matches_feature_readme():
     pages, _ = _pages_and_toolchain()
     readme = (ARCH / "features/README.md").read_text(encoding="utf-8")
     REVIEW.check_pages_readme(pages, readme)
-    assert [f["order"] for f in pages["features"]] == list(range(1, 12))
+    assert [f["order"] for f in pages["features"]] == list(range(1, 13))
     assert [f["id"] for f in pages["features"]] == EXPECTED_FEATURES
     entries = REVIEW.page_entries(pages)
-    assert entries[0]["id"] == "overview" and sum(1 for e in entries if "parent" not in e) == 12
+    assert entries[0]["id"] == "overview" and sum(1 for e in entries if "parent" not in e) == 13
     broken = copy.deepcopy(pages)
     broken["features"][4]["title"] = "錯誤標題"
     with pytest.raises(ValueError):

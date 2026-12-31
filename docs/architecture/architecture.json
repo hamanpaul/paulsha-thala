@@ -8,7 +8,7 @@
     "quality_profile": "showcase",
     "repository": {
       "url": "https://github.com/hamanpaul/paulsha-thala",
-      "revision": "4316f601c3c3fb32796a71db4db081db32f2eb39",
+      "revision": "3cecd61659189a5bd18ef135e90221a56f1c098b",
       "provider": "github"
     }
   },
@@ -22,17 +22,17 @@
         {
           "path": "crates/thala-domain/src/resource.rs",
           "line": 10,
-          "end_line": 88
+          "end_line": 91
         },
         {
           "path": "crates/thala-domain/src/budget.rs",
-          "line": 206,
-          "end_line": 265
+          "line": 255,
+          "end_line": 550
         },
         {
           "path": "crates/thala-domain/src/next_step.rs",
-          "line": 352,
-          "end_line": 405
+          "line": 426,
+          "end_line": 479
         }
       ],
       "pos": [
@@ -57,13 +57,13 @@
         },
         {
           "path": "crates/thala-domain/src/next_step.rs",
-          "line": 6504,
-          "end_line": 6539
+          "line": 7805,
+          "end_line": 7840
         },
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 955,
-          "end_line": 961
+          "line": 1234,
+          "end_line": 1240
         }
       ],
       "pos": [
@@ -78,18 +78,18 @@
     {
       "id": "container-ops",
       "type": "frontend",
-      "label": "容器營運（Host）",
-      "sublabel": "thala-ctl 升級／rollback／評測",
+      "label": "部署維運（thala-ctl）",
+      "sublabel": "升級／退版／repo／暫停恢復",
       "sources": [
         {
           "path": "scripts/container/thala-ctl",
-          "line": 38,
-          "end_line": 102
+          "line": 46,
+          "end_line": 143
         },
         {
           "path": "scripts/container/thala-ctl.d/upgrade-image.sh",
-          "line": 113,
-          "end_line": 134
+          "line": 114,
+          "end_line": 135
         },
         {
           "path": "scripts/container/thala-ctl.d/capture-chain.py",
@@ -109,23 +109,23 @@
     {
       "id": "daemon-supervisor",
       "type": "backend",
-      "label": "Root 監督、重啟恢復與磁碟／gate 排程",
-      "sublabel": "root 監督／disk·probe 寫 gate／排程",
+      "label": "服務監督、重啟恢復與排程",
+      "sublabel": "監督 Core／磁碟與 probe 寫 gate",
       "sources": [
         {
           "path": "crates/thala-init/src/main.rs",
-          "line": 227,
-          "end_line": 272
+          "line": 264,
+          "end_line": 309
         },
         {
           "path": "crates/thala-daemon/src/bin/thala-daemon.rs",
-          "line": 469,
-          "end_line": 508
+          "line": 617,
+          "end_line": 656
         },
         {
           "path": "crates/thala-daemon/src/bin/thala-daemon.rs",
-          "line": 567,
-          "end_line": 583
+          "line": 756,
+          "end_line": 772
         }
       ],
       "pos": [
@@ -171,18 +171,18 @@
     {
       "id": "external-agents",
       "type": "external",
-      "label": "容器內 Agent CLI（支援 5 家）",
-      "sublabel": "/opt/harness/bin（建置取最新版／獨立 HOME）",
+      "label": "Agent CLI（支援 5 家）",
+      "sublabel": "隨 runtime 安裝／每 job 獨立 HOME",
       "sources": [
         {
           "path": "docker/Dockerfile",
-          "line": 255,
-          "end_line": 266
+          "line": 313,
+          "end_line": 324
         },
         {
           "path": "docker/build.sh",
-          "line": 52,
-          "end_line": 63
+          "line": 62,
+          "end_line": 73
         },
         {
           "path": "docker/generate-harness-versions.py",
@@ -203,17 +203,22 @@
       "id": "github-forge",
       "type": "external",
       "label": "GitHub Forge",
-      "sublabel": "forge UID 唯讀抓快照",
+      "sublabel": "唯讀抓取 issue 與 PR 快照",
       "sources": [
         {
           "path": "crates/thala-daemon/src/github.rs",
-          "line": 118,
-          "end_line": 145
+          "line": 126,
+          "end_line": 153
         },
         {
           "path": "crates/thala-daemon/src/github.rs",
-          "line": 1040,
-          "end_line": 1084
+          "line": 1076,
+          "end_line": 1120
+        },
+        {
+          "path": "crates/thala-daemon/src/github/repos.rs",
+          "line": 31,
+          "end_line": 36
         }
       ],
       "pos": [
@@ -233,8 +238,8 @@
       "sources": [
         {
           "path": "crates/thala-daemon/src/harvest.rs",
-          "line": 48,
-          "end_line": 84
+          "line": 47,
+          "end_line": 128
         },
         {
           "path": "crates/thala-daemon/src/objects_import.rs",
@@ -243,8 +248,8 @@
         },
         {
           "path": "crates/thala-domain/src/authorization.rs",
-          "line": 66,
-          "end_line": 72
+          "line": 104,
+          "end_line": 110
         }
       ],
       "pos": [
@@ -290,23 +295,23 @@
     {
       "id": "job-isolation",
       "type": "security",
-      "label": "5 隔離啟動（UID 池＋憑證＋probe）",
-      "sublabel": "獨立 UID／worktree／短效憑證",
+      "label": "5 隔離啟動（worktree＋憑證＋probe）",
+      "sublabel": "獨立 worktree／短效憑證／容器另租 UID",
       "sources": [
         {
           "path": "crates/thala-daemon/src/launch.rs",
-          "line": 262,
-          "end_line": 303
+          "line": 313,
+          "end_line": 375
         },
         {
           "path": "crates/thala-daemon/src/uid_lease.rs",
-          "line": 48,
-          "end_line": 102
+          "line": 47,
+          "end_line": 154
         },
         {
           "path": "crates/thala-daemon/src/cred_grant.rs",
           "line": 18,
-          "end_line": 49
+          "end_line": 45
         }
       ],
       "pos": [
@@ -326,8 +331,8 @@
       "sources": [
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 172,
-          "end_line": 174
+          "line": 179,
+          "end_line": 181
         },
         {
           "path": "crates/thala-daemon/src/sampler_worker.rs",
@@ -336,8 +341,8 @@
         },
         {
           "path": "crates/thala-daemon/src/cli_m5/trial_envelope.rs",
-          "line": 562,
-          "end_line": 580
+          "line": 564,
+          "end_line": 591
         }
       ],
       "pos": [
@@ -352,13 +357,13 @@
     {
       "id": "managed-repo",
       "type": "database",
-      "label": "受管 Git 儲存庫與隔離 Worktree（/git＋/claim）",
-      "sublabel": "/git + /claim 獨立倉庫",
+      "label": "受管 repo 與隔離 worktree",
+      "sublabel": "每個 repo 有自己的分支、gate、worktree",
       "sources": [
         {
           "path": "crates/thala-daemon/src/worktree.rs",
           "line": 54,
-          "end_line": 110
+          "end_line": 124
         },
         {
           "path": "crates/thala-git/src/git_env.rs",
@@ -384,7 +389,7 @@
       "id": "merge-ship",
       "type": "backend",
       "label": "7 合併佇列、最終簽核與出貨",
-      "sublabel": "ShipCandidate + FinalApproval",
+      "sublabel": "每個目標分支各自排隊／FinalApproval",
       "sources": [
         {
           "path": "crates/thala-domain/src/merge_queue.rs",
@@ -419,8 +424,8 @@
       "sources": [
         {
           "path": "scripts/container/thala-ctl.d/ops-log.sh",
-          "line": 534,
-          "end_line": 596
+          "line": 567,
+          "end_line": 633
         },
         {
           "path": "crates/thala-domain/src/intervention.rs",
@@ -429,8 +434,8 @@
         },
         {
           "path": "crates/thala-domain/src/intervention.rs",
-          "line": 899,
-          "end_line": 915
+          "line": 907,
+          "end_line": 923
         }
       ],
       "pos": [
@@ -450,13 +455,13 @@
       "sources": [
         {
           "path": "crates/thala-daemon/src/cli.rs",
-          "line": 959,
-          "end_line": 1002
+          "line": 1375,
+          "end_line": 1418
         },
         {
           "path": "crates/thala-domain/src/measurement.rs",
-          "line": 250,
-          "end_line": 259
+          "line": 251,
+          "end_line": 260
         },
         {
           "path": "crates/thala-domain/src/intervention.rs",
@@ -487,11 +492,11 @@
         {
           "path": "crates/thala-domain/src/plan.rs",
           "line": 199,
-          "end_line": 218
+          "end_line": 225
         },
         {
           "path": "crates/thala-daemon/src/skills.rs",
-          "line": 42,
+          "line": 43,
           "end_line": 75
         }
       ],
@@ -508,17 +513,17 @@
       "id": "planning-next-step",
       "type": "backend",
       "label": "2 Core 決策與六大 Workflow（Core Loop）",
-      "sublabel": "依綁定 6 workflow 純函數推導",
+      "sublabel": "依 6 種 workflow 推導／套用暫停恢復",
       "sources": [
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 1350,
-          "end_line": 1361
+          "line": 1677,
+          "end_line": 1695
         },
         {
           "path": "crates/thala-domain/src/next_step.rs",
-          "line": 1688,
-          "end_line": 1730
+          "line": 1880,
+          "end_line": 1932
         },
         {
           "path": "crates/thala-domain/src/workflow.rs",
@@ -539,7 +544,7 @@
       "id": "review-gates",
       "type": "backend",
       "label": "本地測試 gate",
-      "sublabel": "無網路測試 UID 跑 .thala/gates",
+      "sublabel": "執行各 repo 的 .thala/gates",
       "sources": [
         {
           "path": ".thala/gates/integration.json",
@@ -548,13 +553,13 @@
         },
         {
           "path": "crates/thala-daemon/src/gate_runner.rs",
-          "line": 584,
-          "end_line": 625
+          "line": 609,
+          "end_line": 650
         },
         {
           "path": "crates/thala-domain/src/gate.rs",
-          "line": 73,
-          "end_line": 125
+          "line": 83,
+          "end_line": 189
         }
       ],
       "pos": [
@@ -569,23 +574,23 @@
     {
       "id": "monitor-doctor",
       "type": "backend",
-      "label": "Monitor 唯讀服務（供 Doctor／CLI）",
-      "sublabel": "root 執行緒／monitor.sock（core 0600）",
+      "label": "Monitor 唯讀服務",
+      "sublabel": "供 CLI、doctor 與外部 consumer 查詢",
       "sources": [
         {
           "path": "crates/thala-daemon/src/bin/thala-daemon.rs",
-          "line": 488,
-          "end_line": 508
+          "line": 636,
+          "end_line": 656
         },
         {
           "path": "crates/thala-daemon/src/monitor/unix.rs",
-          "line": 55,
-          "end_line": 73
+          "line": 61,
+          "end_line": 79
         },
         {
           "path": "crates/thala-daemon/src/monitor/server.rs",
-          "line": 235,
-          "end_line": 295
+          "line": 245,
+          "end_line": 308
         }
       ],
       "pos": [
@@ -605,18 +610,18 @@
       "sources": [
         {
           "path": "crates/thala-store/src/connection.rs",
-          "line": 218,
-          "end_line": 265
+          "line": 301,
+          "end_line": 348
         },
         {
           "path": "crates/thala-store/src/facts.rs",
-          "line": 1259,
-          "end_line": 1281
+          "line": 1508,
+          "end_line": 1530
         },
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 617,
-          "end_line": 650
+          "line": 787,
+          "end_line": 820
         }
       ],
       "pos": [
@@ -641,13 +646,13 @@
         },
         {
           "path": "crates/thala-daemon/src/cli.rs",
-          "line": 684,
-          "end_line": 747
+          "line": 1003,
+          "end_line": 1107
         },
         {
           "path": "crates/thala-store/src/write.rs",
-          "line": 534,
-          "end_line": 560
+          "line": 675,
+          "end_line": 702
         }
       ],
       "pos": [
@@ -662,23 +667,23 @@
     {
       "id": "wrapper-sandbox",
       "type": "backend",
-      "label": "沙箱 Wrapper 執行（降權子行程）",
-      "sublabel": "每 attempt 獨立沙箱",
+      "label": "job-wrapper 執行與收尾",
+      "sublabel": "每 attempt 獨立執行／寫 terminal.json",
       "sources": [
         {
           "path": "crates/thala-daemon/src/bin/thala-daemon.rs",
-          "line": 216,
-          "end_line": 252
+          "line": 233,
+          "end_line": 269
         },
         {
           "path": "crates/thala-daemon/src/wrapper.rs",
-          "line": 199,
-          "end_line": 234
+          "line": 198,
+          "end_line": 233
         },
         {
           "path": "crates/thala-daemon/src/wrapper.rs",
-          "line": 308,
-          "end_line": 343
+          "line": 318,
+          "end_line": 356
         }
       ],
       "pos": [
@@ -694,7 +699,7 @@
   "boundaries": [
     {
       "kind": "region",
-      "label": "容器外（Host 與外部服務）：User／Main Agent、JEV 旁路、GitHub 與宿主營運（thala-ctl＋ops.jsonl）",
+      "label": "Thala 之外：你與主 agent、GitHub、JEV、主機端 thala-ctl 與操作紀錄",
       "wraps": [
         "container-ops",
         "github-forge",
@@ -707,7 +712,7 @@
     },
     {
       "kind": "region",
-      "label": "單一容器 thala-runtime 內部｜core UID 編排、Workflow、Decision、取樣包絡與狀態層（/state＋/git）",
+      "label": "Thala 服務｜Core：決定下一步、額度、判斷、合併與狀態",
       "wraps": [
         "agent-dispatch",
         "child-split",
@@ -724,7 +729,7 @@
     },
     {
       "kind": "security-group",
-      "label": "單一容器 thala-runtime 內部｜root UID 監督、啟動 gate、Monitor 與隔離啟動層",
+      "label": "Thala 服務｜daemon：監督、啟動檢查與監控（容器為 root，直接部署為部署帳號）",
       "wraps": [
         "daemon-supervisor",
         "job-isolation",
@@ -734,7 +739,7 @@
     },
     {
       "kind": "security-group",
-      "label": "單一容器 thala-runtime 內部｜租用 Job UID 沙箱執行層",
+      "label": "job 執行區（容器用獨立 UID，直接部署共用部署帳號）",
       "wraps": [
         "external-agents",
         "review-gates",
@@ -822,7 +827,7 @@
       "id": "ctl-to-daemon",
       "from": "container-ops",
       "to": "daemon-supervisor",
-      "label": "升級／退版／啟停容器",
+      "label": "升級／退版／啟停服務",
       "fromSide": "bottom",
       "toSide": "top"
     },
@@ -1007,7 +1012,7 @@
       "id": "wrapper-to-agents",
       "from": "wrapper-sandbox",
       "to": "external-agents",
-      "label": "降權由 stdin 餵 prompt",
+      "label": "由 stdin 餵 prompt",
       "variant": "emphasis",
       "fromSide": "bottom",
       "toSide": "top"

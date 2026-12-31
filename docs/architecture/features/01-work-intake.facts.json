@@ -9,7 +9,7 @@
   },
   "repository": {
     "url": "https://github.com/hamanpaul/paulsha-thala",
-    "revision": "4316f601c3c3fb32796a71db4db081db32f2eb39"
+    "revision": "3cecd61659189a5bd18ef135e90221a56f1c098b"
   },
   "diagram_type": "sequence",
   "scope": {
@@ -42,9 +42,9 @@
         },
         {
           "path": "crates/thala-daemon/src/cli.rs",
-          "line": 85,
-          "end_line": 134,
-          "excerpt_sha256": "29b15d523bd54528e1e3c34491a924c565cd354240252bf59ecf1f72ca4f520e",
+          "line": 144,
+          "end_line": 207,
+          "excerpt_sha256": "937b759375845a1720aa832ea1de5ad1b48ce1255e0cad898391413fd382e869",
           "claim": "Commands 列舉 submit 與修訂子命令。"
         }
       ]
@@ -55,22 +55,29 @@
       "type": "backend",
       "sublabel": "cli::submit 與修訂",
       "overview_component": "work-intake",
-      "responsibility": "解析並驗證命令列送入的 spec、authorization 與內建／自訂 workflow，組裝寫入請求。",
+      "responsibility": "解析並驗證命令列送入的 spec、authorization 與內建／自訂 workflow，組裝寫入請求。直接部署可用 repo 的授權範本補齊欄位（--from-template），以 --dry-run 預覽。",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/thala-daemon/src/cli.rs",
-          "line": 684,
-          "end_line": 747,
-          "excerpt_sha256": "39581dcb404652fb0895e6d5cb16eee9ac7fffaed664eca565f8e0dd72c1b47c",
+          "line": 1003,
+          "end_line": 1107,
+          "excerpt_sha256": "e2307e1e512111e2dabfbd1be160d3ab48066a9dd7e5a41805a6f14a346af82b",
           "claim": "submit 解析輸入檔案並呼叫 store 寫入新 claim。"
         },
         {
           "path": "crates/thala-daemon/src/cli.rs",
-          "line": 846,
-          "end_line": 905,
-          "excerpt_sha256": "e23f1a2a242a5ed0488dbd6a186c1b4250dbc1958d1d2ee77ece6a5b2965d03a",
+          "line": 1262,
+          "end_line": 1321,
+          "excerpt_sha256": "2ee4fb6dc7af3430fab84e0f7e24298c617b3d55d09fbc247f096f44ed112b56",
           "claim": "revise_spec 與 revise_authorization 處理規格及授權修訂。"
+        },
+        {
+          "path": "crates/thala-daemon/src/cli/submit_template.rs",
+          "line": 102,
+          "end_line": 129,
+          "excerpt_sha256": "48d7ddb6f7ee00ec3165758427db12cf37663d2b6e1021e0fe3610ccc0b9bc6f",
+          "claim": "以已登記 repo 的授權範本展開簡式送件。"
         }
       ]
     },
@@ -85,15 +92,15 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/cli.rs",
-          "line": 762,
-          "end_line": 815,
+          "line": 1155,
+          "end_line": 1208,
           "excerpt_sha256": "19026dce216c566b8c69ef3b7e837eaff3bc0953a3d06fe9caf824164a0a313a",
           "claim": "submit_placement 與 submit_issue_registry 檢查量測分流與名冊。"
         },
         {
           "path": "crates/thala-domain/src/measurement.rs",
-          "line": 467,
-          "end_line": 519,
+          "line": 475,
+          "end_line": 527,
           "excerpt_sha256": "1ff696f07c949e8a261bd956c7961fcc107f325ee2179b570a964d37791b00d7",
           "claim": "validate_submit_m5 驗證凍結期間的送件約束。"
         }
@@ -117,9 +124,9 @@
         },
         {
           "path": "crates/thala-store/src/write.rs",
-          "line": 551,
-          "end_line": 565,
-          "excerpt_sha256": "f8acc939f14bd4e9920f1d0f8eb4a094a6e494d93bc052f780297ac7afb75f39",
+          "line": 693,
+          "end_line": 707,
+          "excerpt_sha256": "02364f37b7219c23a271cea47ee1c0e4160a62ac24e316d20dbfbc84cdc88a34",
           "claim": "require_submit_open 在寫入交易內檢查收件開關。"
         }
       ]
@@ -135,8 +142,8 @@
       "evidence": [
         {
           "path": "crates/thala-store/src/write/m5.rs",
-          "line": 159,
-          "end_line": 219,
+          "line": 167,
+          "end_line": 227,
           "excerpt_sha256": "a61ae9026f3f50f04ecb9cf5389bf9c38b0c98d04b4adaed644d0a12c800a2fa",
           "claim": "submit_claim_m5 在交易內寫入 claim 與量測分類紀錄。"
         },
@@ -160,15 +167,15 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/github.rs",
-          "line": 475,
-          "end_line": 522,
-          "excerpt_sha256": "68aa4975d25ec277147fcee8a434c92ca963542047e7f7106cdeca1dcf1cdea1",
+          "line": 448,
+          "end_line": 521,
+          "excerpt_sha256": "6180de86659c605a1ac1bc578a053aeab143775e487e5cb65ebf99489c6094ef",
           "claim": "service_pending 處理待抓取的 GitHub issue 佇列。"
         },
         {
           "path": "crates/thala-daemon/src/github.rs",
-          "line": 813,
-          "end_line": 855,
+          "line": 831,
+          "end_line": 873,
           "excerpt_sha256": "2dcbad0fff137579e4fcf99b4f9f34290ff816425eca7bd8bee95b873c4c0af0",
           "claim": "service_issue_request 驗證並儲存遠端 issue 快照。"
         }
@@ -186,9 +193,9 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/cli.rs",
-          "line": 684,
-          "end_line": 747,
-          "excerpt_sha256": "39581dcb404652fb0895e6d5cb16eee9ac7fffaed664eca565f8e0dd72c1b47c",
+          "line": 1003,
+          "end_line": 1107,
+          "excerpt_sha256": "e2307e1e512111e2dabfbd1be160d3ab48066a9dd7e5a41805a6f14a346af82b",
           "claim": "CLI 接收並解析 submit 參數。"
         }
       ],
@@ -204,8 +211,8 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/cli.rs",
-          "line": 762,
-          "end_line": 815,
+          "line": 1155,
+          "end_line": 1208,
           "excerpt_sha256": "19026dce216c566b8c69ef3b7e837eaff3bc0953a3d06fe9caf824164a0a313a",
           "claim": "解析送件的量測 lane 與對應名冊。"
         }
@@ -221,8 +228,8 @@
       "evidence": [
         {
           "path": "crates/thala-domain/src/measurement.rs",
-          "line": 467,
-          "end_line": 519,
+          "line": 475,
+          "end_line": 527,
           "excerpt_sha256": "1ff696f07c949e8a261bd956c7961fcc107f325ee2179b570a964d37791b00d7",
           "claim": "驗證量測凍結下的目標分支與名冊規則。"
         }
@@ -239,8 +246,8 @@
       "evidence": [
         {
           "path": "crates/thala-store/src/write/m5.rs",
-          "line": 159,
-          "end_line": 219,
+          "line": 167,
+          "end_line": 227,
           "excerpt_sha256": "a61ae9026f3f50f04ecb9cf5389bf9c38b0c98d04b4adaed644d0a12c800a2fa",
           "claim": "啟動寫入交易執行送件落盤。"
         }
@@ -256,9 +263,9 @@
       "evidence": [
         {
           "path": "crates/thala-store/src/write.rs",
-          "line": 551,
-          "end_line": 565,
-          "excerpt_sha256": "f8acc939f14bd4e9920f1d0f8eb4a094a6e494d93bc052f780297ac7afb75f39",
+          "line": 693,
+          "end_line": 707,
+          "excerpt_sha256": "02364f37b7219c23a271cea47ee1c0e4160a62ac24e316d20dbfbc84cdc88a34",
           "claim": "交易內檢查收件開關，不套用 launch_allowed 的gate規則。"
         }
       ]
@@ -308,9 +315,9 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/github.rs",
-          "line": 475,
-          "end_line": 522,
-          "excerpt_sha256": "68aa4975d25ec277147fcee8a434c92ca963542047e7f7106cdeca1dcf1cdea1",
+          "line": 448,
+          "end_line": 521,
+          "excerpt_sha256": "6180de86659c605a1ac1bc578a053aeab143775e487e5cb65ebf99489c6094ef",
           "claim": "背景排程服務待抓取的 GitHub issue 請求。"
         }
       ],
@@ -326,8 +333,8 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/github.rs",
-          "line": 813,
-          "end_line": 855,
+          "line": 831,
+          "end_line": 873,
           "excerpt_sha256": "2dcbad0fff137579e4fcf99b4f9f34290ff816425eca7bd8bee95b873c4c0af0",
           "claim": "驗證回傳欄位並寫入 Snapshot。"
         }
@@ -343,9 +350,9 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/cli.rs",
-          "line": 750,
-          "end_line": 756,
-          "excerpt_sha256": "d1962202c9387a9bf9826e79067ae72d11250cd9c47cb34c6862848ea84c92b0",
+          "line": 1142,
+          "end_line": 1148,
+          "excerpt_sha256": "3cdd8360c3fa16861b8c919ad50e7c9400b6a4ea1e39ff9d21995122a1691e69",
           "claim": "CLI 回傳 claim 與已提交訊息，不包含 lane 或初始狀態。"
         }
       ]

@@ -5,11 +5,11 @@
     "id": "06-merge-ship",
     "order": 6,
     "title": "合併與出貨",
-    "summary": "集齊必備驗證的 Candidate 進入 FIFO MergeQueue，先形成 ShipCandidate，再檢查 FinalApproval；通過後於受管 /git 以 CAS 更新目標分支。"
+    "summary": "集齊必備驗證的 Candidate 進入該目標分支的 FIFO MergeQueue，先形成 ShipCandidate，再檢查 FinalApproval，通過後以 CAS 更新受管 repo 的目標分支。"
   },
   "repository": {
     "url": "https://github.com/hamanpaul/paulsha-thala",
-    "revision": "4316f601c3c3fb32796a71db4db081db32f2eb39"
+    "revision": "3cecd61659189a5bd18ef135e90221a56f1c098b"
   },
   "diagram_type": "sequence",
   "scope": {
@@ -35,15 +35,15 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 979,
-          "end_line": 1030,
-          "excerpt_sha256": "a661eb9ca116db689c86d44d3f1219af9b4bda345be91d7f0cbd64fe521b7511",
+          "line": 1277,
+          "end_line": 1326,
+          "excerpt_sha256": "041e78967a06ba9447aa5acfd088384323f1a8fc4a2ed44bc8ad2bddf1a6087f",
           "claim": "admit_merged_queue 推進合併佇列狀態。"
         },
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 2524,
-          "end_line": 2562,
+          "line": 3062,
+          "end_line": 3100,
           "excerpt_sha256": "202e5e55f66a6d9a2a08017a84b9953c923aed7d927f4c5b06c54e2cfdaff8ea",
           "claim": "record_core_git_result 在交易內記錄出貨候選與 GitOperation 結果。"
         }
@@ -55,7 +55,7 @@
       "type": "messagebus",
       "sublabel": "merge_queue::MergeQueue",
       "overview_component": "merge-ship",
-      "responsibility": "依目標分支維護 FIFO 合併佇列：確保同一時刻僅有佇列首位（head）執行最終合併，若候選失效則自動移出佇列。",
+      "responsibility": "每個 repo 的每個目標分支各有一條 FIFO 佇列，同一時刻只有首位能合併，候選失效或暫停時讓出位置。",
       "basis": "observed",
       "evidence": [
         {
@@ -85,22 +85,22 @@
       "evidence": [
         {
           "path": "crates/thala-domain/src/next_step.rs",
-          "line": 1826,
-          "end_line": 1834,
-          "excerpt_sha256": "0622b9ebb8933279413d9a5651c674eac2c1fbb3c19007211a30cbb168034199",
+          "line": 2031,
+          "end_line": 2044,
+          "excerpt_sha256": "bba837c444cabbcc0b18126c4898b311e727d0e9b60e2dc905a52a0317d0f0aa",
           "claim": "FinalApproval 是帶 ShipCandidateId 的 Question。"
         },
         {
           "path": "crates/thala-daemon/src/cli.rs",
-          "line": 959,
-          "end_line": 1002,
+          "line": 1375,
+          "end_line": 1418,
           "excerpt_sha256": "e372085e62a03bb8569a4d2b773ef4466d00b29192112bb76185b9df7ef0eb14",
           "claim": "decide 提交 AnswerRequest，等待 Core 處理。"
         },
         {
           "path": "crates/thala-domain/src/next_step.rs",
-          "line": 4822,
-          "end_line": 4856,
+          "line": 5394,
+          "end_line": 5428,
           "excerpt_sha256": "305cb6ba85ac9efb94df46b3b76ec3bef72446d7a98f16105b33cb68f97ffcb9",
           "claim": "DerivedApproval 需已採納範圍未變判斷與符合綁定條件的既有 FinalApproval。"
         }
@@ -135,9 +135,9 @@
       "id": "managed-git",
       "label": "受管 Git 儲存庫",
       "type": "database",
-      "sublabel": "/git 裸倉庫與 refs",
+      "sublabel": "目標分支與 refs",
       "overview_component": "managed-repo",
-      "responsibility": "容器內 /git 受管裸倉庫：保存 refs/thala/candidates/*、refs/thala/ship/* 與受管目標分支。",
+      "responsibility": "受管 checkout，保存 refs/thala/candidates/*、refs/thala/ship/* 與目標分支。合併只更新 ref，不重設工作檔。",
       "basis": "observed",
       "evidence": [
         {
@@ -167,16 +167,16 @@
       "evidence": [
         {
           "path": "crates/thala-store/src/facts.rs",
-          "line": 312,
-          "end_line": 356,
-          "excerpt_sha256": "d3379648a588dfd8f9b6e6386b309a9e43d2ae9040551a5de4833feaa656e613",
+          "line": 400,
+          "end_line": 444,
+          "excerpt_sha256": "c8bbccefa13d2e0bf8ff7419e82a65bbcd74a0a58f651693286d367e947b5c4e",
           "claim": "load_ship_candidates 載入出貨候選，尚不表示已簽核。"
         },
         {
           "path": "crates/thala-store/src/facts.rs",
-          "line": 770,
-          "end_line": 825,
-          "excerpt_sha256": "05fe3397a991c3ddf1e71179ed95d0338cd1e4d611a9fbdd2ad7103815ebbe4b",
+          "line": 966,
+          "end_line": 1021,
+          "excerpt_sha256": "f4447337b6ad1eb3722e3c3123f0d2f3fd501a25236f1413cafbe07c2f1a592a",
           "claim": "load_git_operations 載入歷史與在途 Git 操作紀錄。"
         }
       ]
@@ -228,15 +228,15 @@
       "evidence": [
         {
           "path": "crates/thala-domain/src/next_step.rs",
-          "line": 4588,
-          "end_line": 4605,
+          "line": 5195,
+          "end_line": 5212,
           "excerpt_sha256": "77786a4893c7724a9776531394e98f0d0ceafe48e24f5f022c027e53d705faf2",
           "claim": "沒有 active ShipCandidate 時先要求形成出貨候選。"
         },
         {
           "path": "crates/thala-domain/src/next_step.rs",
-          "line": 4922,
-          "end_line": 4933,
+          "line": 5494,
+          "end_line": 5505,
           "excerpt_sha256": "4d6877ba150623025278d13febb9ac14dbf5580792893a0edacb53b1f74a1c95",
           "claim": "缺少或需要更新簽核時提出帶 ShipCandidate ID 的 FinalApproval 問題。"
         }
@@ -253,16 +253,16 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/cli.rs",
-          "line": 985,
-          "end_line": 1002,
+          "line": 1401,
+          "end_line": 1418,
           "excerpt_sha256": "fb01433936e91e87019bc69153acd33bbbe53cf0384c6ba05216e835c9a60293",
           "claim": "CLI 只提交待處理的回答要求。"
         },
         {
           "path": "crates/thala-domain/src/decision.rs",
           "line": 125,
-          "end_line": 144,
-          "excerpt_sha256": "a6b8627e9d438cddcd5fcaf38461993cbc4922a1e25a768a9bedd596b649a4f7",
+          "end_line": 191,
+          "excerpt_sha256": "b221188e52ea063725222090e8f6e85b47a62e89006f9b8c66f1d80506409df6",
           "claim": "回答 FinalApproval 時查找既有 ShipCandidate 並建立簽核決策。"
         }
       ]
@@ -301,8 +301,8 @@
         },
         {
           "path": "crates/thala-git/src/operation.rs",
-          "line": 962,
-          "end_line": 983,
+          "line": 963,
+          "end_line": 984,
           "excerpt_sha256": "d8551845328961e40a00008892a099aea0fd5c0ae2c31c2ac4cbf27452228d21",
           "claim": "FormShipCandidate 階段先寫入 refs/thala/ship/*。"
         }
@@ -319,15 +319,15 @@
       "evidence": [
         {
           "path": "crates/thala-store/src/write.rs",
-          "line": 7717,
-          "end_line": 7741,
+          "line": 8386,
+          "end_line": 8410,
           "excerpt_sha256": "5929cd31d439654bb1bd417e9d7559dea062831665a4f635b5d6bfb7616cd353",
           "claim": "從成功結果的 MergeReceipt 取出 commit、tree、strategy。"
         },
         {
           "path": "crates/thala-store/src/write.rs",
-          "line": 7784,
-          "end_line": 7803,
+          "line": 8453,
+          "end_line": 8472,
           "excerpt_sha256": "34e4d48ffbc201ed5e49b28a1b3179e357877e10ce1b115dbf5ef427be6a481c",
           "claim": "將收據與完成序號持久化於 git_operations。"
         }

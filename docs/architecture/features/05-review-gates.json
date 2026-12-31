@@ -3,14 +3,14 @@
   "diagram_type": "sequence",
   "meta": {
     "title": "thala｜05 審查與測試 gate",
-    "subtitle": "收割 builder commit 建立 Candidate，以無憑證測試 UID 執行本地 gate，並依授權的 IndependenceRequirement 排程與核驗 review／adversary 審查。",
+    "subtitle": "收割 builder commit 建立 Candidate，執行該 repo 的 gate，並依授權的 IndependenceRequirement 排程與核驗 review／adversary 審查。",
     "locale": "zh-TW",
     "output": "docs/architecture/features/05-review-gates.html",
     "quality_profile": "showcase",
     "repository": {
       "url": "https://github.com/hamanpaul/paulsha-thala",
       "provider": "github",
-      "revision": "4316f601c3c3fb32796a71db4db081db32f2eb39"
+      "revision": "3cecd61659189a5bd18ef135e90221a56f1c098b"
     }
   },
   "participants": [
@@ -22,13 +22,13 @@
       "sources": [
         {
           "path": "crates/thala-domain/src/gate.rs",
-          "line": 15,
-          "end_line": 75
+          "line": 31,
+          "end_line": 85
         },
         {
           "path": "crates/thala-domain/src/plan.rs",
-          "line": 377,
-          "end_line": 420
+          "line": 398,
+          "end_line": 441
         }
       ]
     },
@@ -40,8 +40,8 @@
       "sources": [
         {
           "path": "crates/thala-daemon/src/gate_runner.rs",
-          "line": 555,
-          "end_line": 625
+          "line": 580,
+          "end_line": 650
         },
         {
           "path": ".thala/gates/unit.json",
@@ -63,13 +63,13 @@
       "sources": [
         {
           "path": "crates/thala-domain/src/authorization.rs",
-          "line": 66,
-          "end_line": 72
+          "line": 104,
+          "end_line": 110
         },
         {
           "path": "crates/thala-domain/src/next_step.rs",
-          "line": 6246,
-          "end_line": 6278
+          "line": 7363,
+          "end_line": 7395
         }
       ]
     },
@@ -81,13 +81,13 @@
       "sources": [
         {
           "path": "crates/thala-daemon/src/harvest.rs",
-          "line": 48,
-          "end_line": 86
+          "line": 47,
+          "end_line": 233
         },
         {
           "path": "crates/thala-daemon/src/harvest.rs",
-          "line": 1586,
-          "end_line": 1643
+          "line": 2008,
+          "end_line": 2065
         }
       ]
     },
@@ -104,8 +104,8 @@
         },
         {
           "path": "crates/thala-daemon/src/harvest.rs",
-          "line": 666,
-          "end_line": 726
+          "line": 973,
+          "end_line": 1054
         }
       ]
     },
@@ -117,13 +117,13 @@
       "sources": [
         {
           "path": "crates/thala-daemon/src/harvest.rs",
-          "line": 1896,
-          "end_line": 1953
+          "line": 2315,
+          "end_line": 2387
         },
         {
           "path": "crates/thala-store/src/facts.rs",
-          "line": 573,
-          "end_line": 625
+          "line": 744,
+          "end_line": 818
         }
       ]
     }
@@ -175,7 +175,7 @@
       "from": "core-loop",
       "to": "gate-runner",
       "y": 370,
-      "label": "依 .thala/gates 契約啟動測試 UID",
+      "label": "依目標分支的 .thala/gates 啟動測試",
       "variant": "default",
       "note": "同時檢查 gate_self_modification，防止候選版本竄改驗證門檻"
     },

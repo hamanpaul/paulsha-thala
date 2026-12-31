@@ -10,7 +10,7 @@
     "repository": {
       "url": "https://github.com/hamanpaul/paulsha-thala",
       "provider": "github",
-      "revision": "4316f601c3c3fb32796a71db4db081db32f2eb39"
+      "revision": "3cecd61659189a5bd18ef135e90221a56f1c098b"
     }
   },
   "participants": [
@@ -22,13 +22,13 @@
       "sources": [
         {
           "path": "crates/thala-store/src/write.rs",
-          "line": 74,
-          "end_line": 135
+          "line": 82,
+          "end_line": 169
         },
         {
           "path": "crates/thala-store/src/connection.rs",
-          "line": 143,
-          "end_line": 205
+          "line": 170,
+          "end_line": 238
         }
       ]
     },
@@ -40,13 +40,13 @@
       "sources": [
         {
           "path": "crates/thala-store/src/connection.rs",
-          "line": 218,
-          "end_line": 275
+          "line": 301,
+          "end_line": 359
         },
         {
           "path": "crates/thala-store/src/migrate.rs",
-          "line": 35,
-          "end_line": 115
+          "line": 44,
+          "end_line": 124
         }
       ]
     },
@@ -63,8 +63,8 @@
         },
         {
           "path": "crates/thala-store/src/connection.rs",
-          "line": 728,
-          "end_line": 765
+          "line": 836,
+          "end_line": 873
         }
       ]
     },
@@ -81,8 +81,8 @@
         },
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 617,
-          "end_line": 650
+          "line": 787,
+          "end_line": 820
         }
       ]
     },
@@ -94,18 +94,18 @@
       "sources": [
         {
           "path": "crates/thala-daemon/src/monitor/server.rs",
-          "line": 235,
-          "end_line": 295
+          "line": 245,
+          "end_line": 308
         },
         {
           "path": "crates/thala-daemon/src/monitor/server.rs",
-          "line": 583,
-          "end_line": 645
+          "line": 666,
+          "end_line": 748
         },
         {
           "path": "crates/thala-daemon/src/cli.rs",
-          "line": 1192,
-          "end_line": 1245
+          "line": 1754,
+          "end_line": 1806
         }
       ]
     }

@@ -9,7 +9,7 @@
   },
   "repository": {
     "url": "https://github.com/hamanpaul/paulsha-thala",
-    "revision": "4316f601c3c3fb32796a71db4db081db32f2eb39"
+    "revision": "3cecd61659189a5bd18ef135e90221a56f1c098b"
   },
   "diagram_type": "sequence",
   "scope": {
@@ -20,7 +20,8 @@
       "容器內 release 晉升另以 ReleasePromotionRecord 管理 Core：健康檢查失敗進入 RollingBack，切回前一 release；有備份時核對雜湊與排空條件後嘗試還原 DB。"
     ],
     "excludes": [
-      "日常單一 job attempt 的 UID 租用與沙箱執行，另見 04 Job 執行與隔離。"
+      "日常單一 job attempt 的 UID 租用與沙箱執行，另見 04 Job 執行與隔離。",
+      "直接部署的升級、repo 管理與暫停，另見 12 直接部署與多 repo。"
     ]
   },
   "participants": [
@@ -35,23 +36,23 @@
       "evidence": [
         {
           "path": "scripts/container/thala-ctl",
-          "line": 38,
-          "end_line": 102,
-          "excerpt_sha256": "b28e47494bd9ba8310119a0d303a799e06e8e79733608015f6d30255115bbf4d",
+          "line": 46,
+          "end_line": 143,
+          "excerpt_sha256": "8c82bd28e1d38fd8cfcea328313422dd794bdd54234d3feac168583d1d7f8a44",
           "claim": "thala-ctl 主命令分派。"
         },
         {
           "path": "scripts/container/thala-ctl.d/upgrade-image.sh",
-          "line": 113,
-          "end_line": 134,
-          "excerpt_sha256": "ff6d1dc756a2930d41514d66fecd7e33422f8f608ef1938ff8d563a660c11ccf",
+          "line": 114,
+          "end_line": 135,
+          "excerpt_sha256": "49f23231cfed04f94971aa129578b73a9b851fa1f08aca38e57a72734975dec6",
           "claim": "upgrade-image 停止、移除、重建容器；doctor 失敗提示人工 rollback-image，有 active 試跑凍結時才再跑 rc-subset。"
         },
         {
           "path": "scripts/container/thala-ctl.d/rollback-image.sh",
-          "line": 116,
-          "end_line": 131,
-          "excerpt_sha256": "ac8d0b1e85e45061d7bd52debb7d05369277ecbdbed89d222fbacbc1c35a0c26",
+          "line": 143,
+          "end_line": 167,
+          "excerpt_sha256": "ef438144a161e3ba104a3edfbc035e70aaf71954d7fc91a5890c4b111dc106c5",
           "claim": "rollback-image 保留最新 state volume；DB 災難還原另行處理。"
         }
       ]
@@ -67,9 +68,9 @@
       "evidence": [
         {
           "path": "scripts/container/thala-ctl.d/ops-log.sh",
-          "line": 534,
-          "end_line": 596,
-          "excerpt_sha256": "65b4897bf8227e75ea913351a93e207d2f48a3bfc6cf8ad61fe46accb004b9e4",
+          "line": 567,
+          "end_line": 633,
+          "excerpt_sha256": "f25bfd9ea0adea2e56634d150c67866b1fc61a93b57d32539a7b98ce995d0930",
           "claim": "thala_ctl_ops_hook 追加前項雜湊與 SHA-256，並簽收或暫存待簽收據。"
         },
         {
@@ -81,8 +82,8 @@
         },
         {
           "path": "crates/thala-domain/src/intervention.rs",
-          "line": 899,
-          "end_line": 915,
+          "line": 907,
+          "end_line": 923,
           "excerpt_sha256": "e2ba694e38fc861d5a574d9bc96fb9ee70299be11e456465605d7cdbd7710964",
           "claim": "ops_receipt_verdict 比對已簽收 op_id 與 head_hash，偵測收據不符。"
         }
@@ -99,16 +100,16 @@
       "evidence": [
         {
           "path": "crates/thala-init/src/main.rs",
-          "line": 148,
-          "end_line": 210,
-          "excerpt_sha256": "38c53caf297de131aacb97d1862a63301d85cf4aa56e8bdaf360eb3004b038af",
+          "line": 185,
+          "end_line": 247,
+          "excerpt_sha256": "50f7709b60d38a9bae90ddd70c6b4b69467a402da7a514f4f86b6ee3d89ce326",
           "claim": "supervise 迴圈監控 daemon 子行程並實作退避重啟。"
         },
         {
           "path": "crates/thala-init/src/main.rs",
-          "line": 317,
-          "end_line": 386,
-          "excerpt_sha256": "b090e02a1673bfda3ee93a4bc7d359d93e7aaa997a7cdf6ba6057bb1aab952a1",
+          "line": 354,
+          "end_line": 424,
+          "excerpt_sha256": "0ceaa9bfa2b7acf38998a3784ed6a1225211f7d9fbef87a69824d4e905c17ee1",
           "claim": "spawn_daemon_at 解析執行檔並產生新 runtime_instance_id。"
         }
       ]
@@ -124,15 +125,15 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/bin/thala-daemon.rs",
-          "line": 151,
-          "end_line": 188,
-          "excerpt_sha256": "ac96b84e47d5f74129cab2fdad9c3891592150fc90b9dffc3f05684facc33bc0",
+          "line": 153,
+          "end_line": 194,
+          "excerpt_sha256": "a16049d4fb278f89f491d214a56d8855b026b4d4586c1c9917ee074a17dd7b19",
           "claim": "thala-daemon 啟動入口。"
         },
         {
           "path": "crates/thala-daemon/src/bin/thala-daemon.rs",
-          "line": 567,
-          "end_line": 620,
+          "line": 756,
+          "end_line": 809,
           "excerpt_sha256": "4675913132a219ff8da5456124917687c32dcce75fb74150e8fbc8ebbe3bbabb",
           "claim": "run_daemon 主迴圈協調維護排程與版本切換。"
         }
@@ -149,23 +150,23 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/release.rs",
-          "line": 1888,
-          "end_line": 1948,
+          "line": 1970,
+          "end_line": 2030,
           "excerpt_sha256": "8c7b8f7f6f9822adc428e1600376b80b001e69a3ab92f207c87cae7213da859d",
           "claim": "核對 Core 身分與核准雜湊；三次後續 tick 才健康，三次退出或逾時判失敗。"
         },
         {
           "path": "crates/thala-daemon/src/release.rs",
-          "line": 1950,
-          "end_line": 2005,
+          "line": 2032,
+          "end_line": 2087,
           "excerpt_sha256": "dd3fe5c47ccc422045c855c38c7623913b0ee911d95a57fbb52a5a86feea0d92",
           "claim": "RollingBack 切回前版；有備份時驗雜湊、排空、呼叫 --restore-from，再檢查相容性與重啟。"
         },
         {
           "path": "crates/thala-daemon/src/release.rs",
-          "line": 356,
-          "end_line": 400,
-          "excerpt_sha256": "03d64d14dd39e3efa1b81962a58f3f4add109ba9219953b6f2b79f874724caaf",
+          "line": 360,
+          "end_line": 405,
+          "excerpt_sha256": "a2924941b4117325b76988c9dcc8cdb7c7dfc9c44da769c39a9b1fe288f58d04",
           "claim": "自動 DB 還原需 RollingBack、備份雜湊與前版 schema 相符，並持有維護鎖。"
         }
       ]
@@ -181,9 +182,9 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/gates.rs",
-          "line": 27,
-          "end_line": 75,
-          "excerpt_sha256": "474e422e74f98ee886a6ad3c7c6fa4b512717447394ab82ddc8f00bbe9d4ee31",
+          "line": 81,
+          "end_line": 129,
+          "excerpt_sha256": "2b51c4ae8636b6c168814d1cdd989932855bf9707f7b9badf95b49224a1da391",
           "claim": "reconcile_after_core_ready 在重啟復原完成後重開派工 gate。"
         },
         {
@@ -207,16 +208,16 @@
       "evidence": [
         {
           "path": "scripts/container/thala-ctl.d/ops-log.sh",
-          "line": 296,
-          "end_line": 321,
+          "line": 319,
+          "end_line": 344,
           "excerpt_sha256": "d18e2b649f1f7377b648dae4bf0671c8568c4c8a3c8f9a0455962b11af11a44b",
           "claim": "非唯讀白名單命令先進入稽核寫入；缺少 host root 時中止。"
         },
         {
           "path": "scripts/container/thala-ctl.d/ops-log.sh",
-          "line": 571,
-          "end_line": 596,
-          "excerpt_sha256": "03be6697c759e1ef4816cedfbda7bb9b1aa595aba9aa35dd0543aeeb44971c3d",
+          "line": 604,
+          "end_line": 633,
+          "excerpt_sha256": "6175fffc5b46c7cbe753ee0a680ffb48b0cf39a6790e1765fa074a47f3cdfe8c",
           "claim": "寫入 SHA-256 雜湊鏈，失敗中止並處理收據。"
         }
       ],
@@ -232,8 +233,8 @@
       "evidence": [
         {
           "path": "scripts/container/thala-ctl.d/upgrade-image.sh",
-          "line": 74,
-          "end_line": 90,
+          "line": 75,
+          "end_line": 91,
           "excerpt_sha256": "0204519a6fa7c9d55ec7a0737c1a996b9e72b52d4bf079be76886a21f9454c4a",
           "claim": "一般 upgrade-image 等待 Drain；--force 只關閉派工閘門、不等待；停止容器前先正規化共用物件權限並建立 DB 備份。"
         }
@@ -249,9 +250,9 @@
       "evidence": [
         {
           "path": "scripts/container/thala-ctl.d/upgrade-image.sh",
-          "line": 113,
-          "end_line": 134,
-          "excerpt_sha256": "ff6d1dc756a2930d41514d66fecd7e33422f8f608ef1938ff8d563a660c11ccf",
+          "line": 114,
+          "end_line": 135,
+          "excerpt_sha256": "49f23231cfed04f94971aa129578b73a9b851fa1f08aca38e57a72734975dec6",
           "claim": "停止與移除舊容器，再啟動新映像；驗證失敗不自動執行映像退版。"
         }
       ],
@@ -267,16 +268,16 @@
       "evidence": [
         {
           "path": "crates/thala-init/src/main.rs",
-          "line": 148,
-          "end_line": 210,
-          "excerpt_sha256": "38c53caf297de131aacb97d1862a63301d85cf4aa56e8bdaf360eb3004b038af",
+          "line": 185,
+          "end_line": 247,
+          "excerpt_sha256": "50f7709b60d38a9bae90ddd70c6b4b69467a402da7a514f4f86b6ee3d89ce326",
           "claim": "監督 daemon 並計算退避延遲與崩潰上限。"
         },
         {
           "path": "crates/thala-init/src/main.rs",
-          "line": 317,
-          "end_line": 386,
-          "excerpt_sha256": "b090e02a1673bfda3ee93a4bc7d359d93e7aaa997a7cdf6ba6057bb1aab952a1",
+          "line": 354,
+          "end_line": 424,
+          "excerpt_sha256": "0ceaa9bfa2b7acf38998a3784ed6a1225211f7d9fbef87a69824d4e905c17ee1",
           "claim": "產生新 runtime_instance_id 並啟動 daemon。"
         }
       ],
@@ -316,15 +317,15 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/gates.rs",
-          "line": 27,
-          "end_line": 75,
-          "excerpt_sha256": "474e422e74f98ee886a6ad3c7c6fa4b512717447394ab82ddc8f00bbe9d4ee31",
+          "line": 81,
+          "end_line": 129,
+          "excerpt_sha256": "2b51c4ae8636b6c168814d1cdd989932855bf9707f7b9badf95b49224a1da391",
           "claim": "待舊實例殘留 job 清算完成且 Core 就緒後重開gate。"
         },
         {
           "path": "crates/thala-daemon/src/uid_lease.rs",
-          "line": 391,
-          "end_line": 445,
+          "line": 654,
+          "end_line": 708,
           "excerpt_sha256": "3321ecd136a34fadfa0b34bb89571c42efcdc06f1abc9f4ebff1fc87a63eb038",
           "claim": "清理舊實例未完成啟動的租約與目錄。"
         }
@@ -340,8 +341,8 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/uid_lease.rs",
-          "line": 1037,
-          "end_line": 1095,
+          "line": 1392,
+          "end_line": 1450,
           "excerpt_sha256": "de40333ef8284fdc4d5d5dd004cddf5d55374bd5cdbdcbb7520f42ef4e7b1c40",
           "claim": "reclaim_worktree_build_cache 自動回收過期建置快取。"
         }
@@ -357,23 +358,23 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/release.rs",
-          "line": 1888,
-          "end_line": 1948,
+          "line": 1970,
+          "end_line": 2030,
           "excerpt_sha256": "8c7b8f7f6f9822adc428e1600376b80b001e69a3ab92f207c87cae7213da859d",
           "claim": "核對 Core 身分與核准雜湊；三次後續 tick 才健康，三次退出或逾時判失敗。"
         },
         {
           "path": "crates/thala-daemon/src/release.rs",
-          "line": 1950,
-          "end_line": 2005,
+          "line": 2032,
+          "end_line": 2087,
           "excerpt_sha256": "dd3fe5c47ccc422045c855c38c7623913b0ee911d95a57fbb52a5a86feea0d92",
           "claim": "RollingBack 切回前版；有備份時驗雜湊、排空、呼叫 --restore-from，再檢查相容性與重啟。"
         },
         {
           "path": "crates/thala-daemon/src/release.rs",
-          "line": 356,
-          "end_line": 400,
-          "excerpt_sha256": "03d64d14dd39e3efa1b81962a58f3f4add109ba9219953b6f2b79f874724caaf",
+          "line": 360,
+          "end_line": 405,
+          "excerpt_sha256": "a2924941b4117325b76988c9dcc8cdb7c7dfc9c44da769c39a9b1fe288f58d04",
           "claim": "自動 DB 還原需 RollingBack、備份雜湊與前版 schema 相符，並持有維護鎖。"
         }
       ],

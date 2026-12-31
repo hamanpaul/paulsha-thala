@@ -3,14 +3,14 @@
   "diagram_type": "sequence",
   "meta": {
     "title": "thala｜06 合併與出貨",
-    "subtitle": "集齊必備驗證的 Candidate 進入 FIFO MergeQueue，先形成 ShipCandidate，再檢查 FinalApproval；通過後於受管 /git 以 CAS 更新目標分支。",
+    "subtitle": "集齊必備驗證的 Candidate 進入該目標分支的 FIFO MergeQueue，先形成 ShipCandidate，再檢查 FinalApproval，通過後以 CAS 更新受管 repo 的目標分支。",
     "locale": "zh-TW",
     "output": "docs/architecture/features/06-merge-ship.html",
     "quality_profile": "showcase",
     "repository": {
       "url": "https://github.com/hamanpaul/paulsha-thala",
       "provider": "github",
-      "revision": "4316f601c3c3fb32796a71db4db081db32f2eb39"
+      "revision": "3cecd61659189a5bd18ef135e90221a56f1c098b"
     }
   },
   "participants": [
@@ -22,13 +22,13 @@
       "sources": [
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 979,
-          "end_line": 1030
+          "line": 1277,
+          "end_line": 1326
         },
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 2524,
-          "end_line": 2562
+          "line": 3062,
+          "end_line": 3100
         }
       ]
     },
@@ -58,18 +58,18 @@
       "sources": [
         {
           "path": "crates/thala-domain/src/next_step.rs",
-          "line": 1826,
-          "end_line": 1834
+          "line": 2031,
+          "end_line": 2044
         },
         {
           "path": "crates/thala-daemon/src/cli.rs",
-          "line": 959,
-          "end_line": 1002
+          "line": 1375,
+          "end_line": 1418
         },
         {
           "path": "crates/thala-domain/src/next_step.rs",
-          "line": 4822,
-          "end_line": 4856
+          "line": 5394,
+          "end_line": 5428
         }
       ]
     },
@@ -95,7 +95,7 @@
       "id": "managed-git",
       "type": "database",
       "label": "受管 Git 儲存庫",
-      "sublabel": "/git 裸倉庫與 refs",
+      "sublabel": "目標分支與 refs",
       "sources": [
         {
           "path": "crates/thala-git/src/git_env.rs",
@@ -117,13 +117,13 @@
       "sources": [
         {
           "path": "crates/thala-store/src/facts.rs",
-          "line": 312,
-          "end_line": 356
+          "line": 400,
+          "end_line": 444
         },
         {
           "path": "crates/thala-store/src/facts.rs",
-          "line": 770,
-          "end_line": 825
+          "line": 966,
+          "end_line": 1021
         }
       ]
     }

@@ -5,18 +5,19 @@
     "id": "04-job-isolation",
     "order": 4,
     "title": "Job 執行與隔離",
-    "summary": "為每個 job attempt 配置獨立 persona UID、隔離 worktree 與短效憑證，通過啟動前隔離 probe後以 job-wrapper 降權執行，結束後清場並撤銷憑證。"
+    "summary": "為每個 job attempt 準備獨立 worktree 與短效憑證，檢查通過才啟動 job-wrapper，結束後清場並撤銷憑證。容器部署另租用獨立 UID，同 UID 直接部署則共用部署帳號。"
   },
   "repository": {
     "url": "https://github.com/hamanpaul/paulsha-thala",
-    "revision": "4316f601c3c3fb32796a71db4db081db32f2eb39"
+    "revision": "3cecd61659189a5bd18ef135e90221a56f1c098b"
   },
   "diagram_type": "sequence",
   "scope": {
     "includes": [
       "daemon 從 UID 池租用獨立 persona UID（或無憑證的 candidate_test UID），建立 /claim 隔離 worktree 與私有 git 物件目錄。",
       "cred_grant 將目標 harness 憑證複製至該 attempt 私有 HOME（0600），並在啟動前執行隔離 probe驗證不可越權。",
-      "re-exec 啟動獨立 job-wrapper 子行程，降權至租用 UID 執行任務、寫出 runtime.json 與 terminal.json，結束後清掃殘留程序、撤銷憑證並釋放 UID 租約。"
+      "re-exec 啟動獨立 job-wrapper 子行程，降權至租用 UID 執行任務、寫出 runtime.json 與 terminal.json，結束後清掃殘留程序、撤銷憑證並釋放 UID 租約。",
+      "同 UID 直接部署略過 UID 租用與降權，其餘步驟相同。job 與部署帳號權限相同，每張 claim 要明確同意。"
     ],
     "excludes": [
       "terminal.json 寫出後由 harvest 收割 commit 與測試結果的流程，另見 05 審查與測試 gate。",
@@ -30,21 +31,21 @@
       "type": "backend",
       "sublabel": "launch::launch_ready_jobs",
       "overview_component": "job-isolation",
-      "responsibility": "daemon（root）每輪掃描 ReadyJob，協調 UID 租用、worktree 建立、憑證注入、隔離 probe與 wrapper 啟動。",
+      "responsibility": "daemon每輪掃描 ReadyJob，協調 UID 租用、worktree 建立、憑證注入、隔離 probe與 wrapper 啟動。",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/thala-daemon/src/launch.rs",
-          "line": 182,
-          "end_line": 217,
-          "excerpt_sha256": "be4878e794f2df1476d9cae358bdf76e0a645f5be2ae9c013be937c2ce82fda6",
+          "line": 209,
+          "end_line": 244,
+          "excerpt_sha256": "f6406e4dd9bea46828d0a1d184536ba03022e6c10668e3241c29c18f4d09ab98",
           "claim": "launch_ready_jobs 先確認沒有未裁決的隔離事故且 launch gate 開啟，再掃描並啟動所有就緒 job。"
         },
         {
           "path": "crates/thala-daemon/src/launch.rs",
-          "line": 665,
-          "end_line": 732,
-          "excerpt_sha256": "6e5c356e03fbcea823d1519fa209ba5d52acb8aa67453bd268beadbe41566a1b",
+          "line": 748,
+          "end_line": 806,
+          "excerpt_sha256": "d86c801d71736d61195abce9a572f6766a98a8b896f336d42f52993a01ab0541",
           "claim": "launch_one 執行單一 attempt 的完整隔離啟動步驟。"
         }
       ]
@@ -55,21 +56,21 @@
       "type": "security",
       "sublabel": "uid_lease::lease_apply",
       "overview_component": "job-isolation",
-      "responsibility": "以唯一索引確保每個 persona／test UID 同時僅被一個 attempt 租用，並於程序清零且收割完成後回收租約。",
+      "responsibility": "以唯一索引確保每個 persona／test UID 同時僅被一個 attempt 租用，並於程序清零且收割完成後回收租約。同 UID 直接部署不使用租約池。",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/thala-daemon/src/uid_lease.rs",
-          "line": 48,
-          "end_line": 115,
-          "excerpt_sha256": "47cdc616bae9b2c1ff1942f30d3ee5287447fd36a7a8ab9491e09f03be6355f7",
+          "line": 47,
+          "end_line": 167,
+          "excerpt_sha256": "6dd873f103736ef1701b5208d2b3ebce859e2c3639588870d09eb96cd5781fe9",
           "claim": "lease_apply 設定租用 UID 的檔案系統擁有權。"
         },
         {
           "path": "crates/thala-daemon/src/uid_lease.rs",
-          "line": 153,
-          "end_line": 210,
-          "excerpt_sha256": "9dcc8dea790b3cd853a08eb97d631edb665885e688ea79e57c1de637a8ed5ac3",
+          "line": 205,
+          "end_line": 441,
+          "excerpt_sha256": "3687a30abfc59e4784c75aba06090525ac9c2f44abafd3e1c379f002c95abcfc",
           "claim": "uid_lease::tick 週期檢查程序清零並推進租約回收。"
         },
         {
@@ -78,6 +79,13 @@
           "end_line": 76,
           "excerpt_sha256": "beb43de3e551c6759bbe89f4c27bb19bcaca3f45c5c3db77e76bc06a6a9222ba",
           "claim": "uid_leases_one_active_per_uid 以部分唯一索引限制每個 UID 同時一筆未釋放租約。"
+        },
+        {
+          "path": "crates/thala-daemon/src/bin/thala-daemon.rs",
+          "line": 1663,
+          "end_line": 1696,
+          "excerpt_sha256": "a386b8cf0496eb004851e783b8045c3d0992c8aadaa787fa89bbc7fc433c5da2",
+          "claim": "容器部署必須分離 UID，條件不足就拒絕啟動。直接部署可明確選擇以同一個非 root 帳號執行。"
         }
       ]
     },
@@ -93,22 +101,22 @@
         {
           "path": "crates/thala-daemon/src/cred_grant.rs",
           "line": 18,
-          "end_line": 75,
-          "excerpt_sha256": "55e4e36f1020f9313b5749da5d916f71d9bc4bf45c7a7791cd5c238ace4b6efc",
+          "end_line": 71,
+          "excerpt_sha256": "74a08f04ca990fc0f92fef44ae42a0499cd672ab241bda7851d7bca3f534b424",
           "claim": "materialize 複製憑證並拒絕任何 JEV 憑證外流。"
         },
         {
           "path": "crates/thala-daemon/src/cred_grant.rs",
-          "line": 83,
-          "end_line": 140,
-          "excerpt_sha256": "a0f4ee5db2325d0a5f1ca9c3a6c610d27476292aa35fdf067e43563833800463",
+          "line": 79,
+          "end_line": 133,
+          "excerpt_sha256": "2ec8de1fd1dc88ac98ff28ab63a2d023c86dbc4801679f97ce08008e04967264",
           "claim": "revoke 刪除已結束 attempt 的私有憑證檔案。"
         },
         {
           "path": "crates/thala-daemon/src/worktree.rs",
           "line": 54,
-          "end_line": 110,
-          "excerpt_sha256": "b403a449eef83b1df91c38aacbeff6731f21a247712ffce1d19bb4c9f056368f",
+          "end_line": 124,
+          "excerpt_sha256": "26279d809c7e2554cc103d73191219a9403ca73a235ae2ca83fd1267a25bbff9",
           "claim": "ensure_worktree_created 建立隔離 worktree。"
         }
       ]
@@ -124,22 +132,22 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/bin/thala-daemon.rs",
-          "line": 216,
-          "end_line": 252,
+          "line": 233,
+          "end_line": 269,
           "excerpt_sha256": "41d3b88a2f2d4473a19a11a79410e98f7edb3b1c819ddc857532959269df0efc",
           "claim": "以 job-wrapper 子命令啟動獨立 wrapper 行程。"
         },
         {
           "path": "crates/thala-daemon/src/wrapper.rs",
-          "line": 47,
-          "end_line": 115,
+          "line": 46,
+          "end_line": 114,
           "excerpt_sha256": "0aef2c6e6c19bc6345c84db3d7c0e7c5156c74373288851fafe22c680986d139",
           "claim": "run_wrapper 管理單一 attempt 的執行與收尾。"
         },
         {
           "path": "crates/thala-daemon/src/platform/unix.rs",
-          "line": 453,
-          "end_line": 482,
+          "line": 486,
+          "end_line": 515,
           "excerpt_sha256": "53c0a0cf279c24e121299a998dd94978d031284e082c0581e398415d9f464fc7",
           "claim": "Linux 收尾先送 SIGTERM，再送 SIGKILL；未清零時回傳錯誤。"
         }
@@ -156,16 +164,16 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/platform/unix.rs",
-          "line": 42,
-          "end_line": 95,
-          "excerpt_sha256": "8d941a9ecdc57d2a15f4ccfe0e009a3d2142691f7fa370f527868093a12befae",
+          "line": 63,
+          "end_line": 114,
+          "excerpt_sha256": "76a3bac3cadfa05d7bd2b5509bab1590539d5288c2eb3ace0dec80bf1b8614d4",
           "claim": "run_as_uid 切換至目標租用 UID 並啟動新 session。"
         },
         {
           "path": "crates/thala-daemon/src/wrapper.rs",
-          "line": 1228,
-          "end_line": 1275,
-          "excerpt_sha256": "b45d9f2ec9b439404106f007a83ac6ddc666e637673d283c54471b72cd31c78b",
+          "line": 1271,
+          "end_line": 1330,
+          "excerpt_sha256": "08f0614962b242d7bfb5be2b72b707ee1189340dc5fd4a6388ba353caf80ceb3",
           "claim": "run_child 由 stdin 餵入 prompt 並等待子行程完成。"
         }
       ]
@@ -181,15 +189,15 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/launch.rs",
-          "line": 1180,
-          "end_line": 1228,
-          "excerpt_sha256": "dd9c7e2fed58c262bc3ae19686aaaa9aa129b4c51ca7e61e3d4623538b082a57",
+          "line": 1281,
+          "end_line": 1329,
+          "excerpt_sha256": "3e2264caa10d1f5fa86552a6de46f8a7dd7325faf98a5f4d727e9d25a26435f7",
           "claim": "寫入啟動授權與 Launched 狀態轉移。"
         },
         {
           "path": "crates/thala-daemon/src/uid_lease.rs",
-          "line": 391,
-          "end_line": 445,
+          "line": 654,
+          "end_line": 708,
           "excerpt_sha256": "3321ecd136a34fadfa0b34bb89571c42efcdc06f1abc9f4ebff1fc87a63eb038",
           "claim": "clean_unlaunched_incidents 記錄並清理未成功啟動的殘留租約。"
         }
@@ -207,33 +215,41 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/uid_lease.rs",
-          "line": 48,
-          "end_line": 115,
-          "excerpt_sha256": "47cdc616bae9b2c1ff1942f30d3ee5287447fd36a7a8ab9491e09f03be6355f7",
+          "line": 47,
+          "end_line": 167,
+          "excerpt_sha256": "6dd873f103736ef1701b5208d2b3ebce859e2c3639588870d09eb96cd5781fe9",
           "claim": "分配 UID 並套用目錄擁有權隔離。"
+        },
+        {
+          "path": "crates/thala-daemon/src/bin/thala-daemon.rs",
+          "line": 1663,
+          "end_line": 1696,
+          "excerpt_sha256": "a386b8cf0496eb004851e783b8045c3d0992c8aadaa787fa89bbc7fc433c5da2",
+          "claim": "容器部署必須分離 UID，條件不足就拒絕啟動。直接部署可明確選擇以同一個非 root 帳號執行。"
         }
-      ]
+      ],
+      "note": "只用於容器部署，直接部署略過"
     },
     {
       "id": "s02-prepare-wt-cred",
       "from": "daemon-launcher",
       "to": "cred-worktree",
-      "label": "建立 /claim 下專屬 worktree 與私有物件目錄，並注入該 harness 所需憑證",
+      "label": "建立專屬 worktree 與私有物件目錄，並放入該 harness 所需憑證",
       "phase": "1. 租用獨立 UID 與準備隔離環境",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/thala-daemon/src/cred_grant.rs",
           "line": 18,
-          "end_line": 75,
-          "excerpt_sha256": "55e4e36f1020f9313b5749da5d916f71d9bc4bf45c7a7791cd5c238ace4b6efc",
+          "end_line": 71,
+          "excerpt_sha256": "74a08f04ca990fc0f92fef44ae42a0499cd672ab241bda7851d7bca3f534b424",
           "claim": "實體化憑證至私有 HOME。"
         },
         {
           "path": "crates/thala-daemon/src/worktree.rs",
           "line": 54,
-          "end_line": 110,
-          "excerpt_sha256": "b403a449eef83b1df91c38aacbeff6731f21a247712ffce1d19bb4c9f056368f",
+          "end_line": 124,
+          "excerpt_sha256": "26279d809c7e2554cc103d73191219a9403ca73a235ae2ca83fd1267a25bbff9",
           "claim": "建立 attempt 專屬 worktree。"
         }
       ],
@@ -249,15 +265,15 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/launch.rs",
-          "line": 745,
-          "end_line": 817,
-          "excerpt_sha256": "35d467dbb5acbe0c0077b33da97d21b1cf229134d4532348eca9a6e084efcf1c",
+          "line": 819,
+          "end_line": 933,
+          "excerpt_sha256": "1ac70b615d62c0c3e5bfff73d032ab6ab29a51e7a73682e28b6639c422f95b1d",
           "claim": "authorize_launch 執行啟動前隔離 probe驗證。"
         },
         {
           "path": "crates/thala-daemon/src/launch.rs",
-          "line": 1950,
-          "end_line": 1996,
+          "line": 2083,
+          "end_line": 2129,
           "excerpt_sha256": "4eb8fc0b4387f8cdc1851eeaa641a7638125f0e668afdc071f6e415c80157bc3",
           "claim": "refuse_for_isolation 處理隔離 probe失敗並阻擋啟動。"
         }
@@ -274,8 +290,8 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/bin/thala-daemon.rs",
-          "line": 216,
-          "end_line": 252,
+          "line": 233,
+          "end_line": 269,
           "excerpt_sha256": "41d3b88a2f2d4473a19a11a79410e98f7edb3b1c819ddc857532959269df0efc",
           "claim": "啟動獨立 job-wrapper 子行程。"
         }
@@ -291,16 +307,16 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/platform/unix.rs",
-          "line": 42,
-          "end_line": 95,
-          "excerpt_sha256": "8d941a9ecdc57d2a15f4ccfe0e009a3d2142691f7fa370f527868093a12befae",
+          "line": 63,
+          "end_line": 114,
+          "excerpt_sha256": "76a3bac3cadfa05d7bd2b5509bab1590539d5288c2eb3ace0dec80bf1b8614d4",
           "claim": "降權至租用 UID 並在新 session 執行。"
         },
         {
           "path": "crates/thala-daemon/src/wrapper.rs",
-          "line": 1228,
-          "end_line": 1275,
-          "excerpt_sha256": "b45d9f2ec9b439404106f007a83ac6ddc666e637673d283c54471b72cd31c78b",
+          "line": 1271,
+          "end_line": 1330,
+          "excerpt_sha256": "08f0614962b242d7bfb5be2b72b707ee1189340dc5fd4a6388ba353caf80ceb3",
           "claim": "啟動子行程並餵入 prompt。"
         }
       ]
@@ -315,8 +331,8 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/platform/unix.rs",
-          "line": 453,
-          "end_line": 482,
+          "line": 486,
+          "end_line": 515,
           "excerpt_sha256": "53c0a0cf279c24e121299a998dd94978d031284e082c0581e398415d9f464fc7",
           "claim": "清掃同 session 與被 wrapper 收養的子孫程序，未清零會回傳錯誤。"
         }
@@ -332,9 +348,9 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/wrapper.rs",
-          "line": 308,
-          "end_line": 343,
-          "excerpt_sha256": "7ba8f0ae39f157625a7e82fc549a16ea0210fb259a2016048dc3f362a62ed4e1",
+          "line": 318,
+          "end_line": 356,
+          "excerpt_sha256": "449160c385c75020d57f650984aa7dbfff175128dc5ec09f0c7f291138a31fc2",
           "claim": "原子寫出 terminal.json。"
         }
       ]
@@ -349,16 +365,16 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/uid_lease.rs",
-          "line": 153,
-          "end_line": 210,
-          "excerpt_sha256": "9dcc8dea790b3cd853a08eb97d631edb665885e688ea79e57c1de637a8ed5ac3",
+          "line": 205,
+          "end_line": 441,
+          "excerpt_sha256": "3687a30abfc59e4784c75aba06090525ac9c2f44abafd3e1c379f002c95abcfc",
           "claim": "確認程序清零後觸發憑證撤銷。"
         },
         {
           "path": "crates/thala-daemon/src/cred_grant.rs",
-          "line": 83,
-          "end_line": 140,
-          "excerpt_sha256": "a0f4ee5db2325d0a5f1ca9c3a6c610d27476292aa35fdf067e43563833800463",
+          "line": 79,
+          "end_line": 133,
+          "excerpt_sha256": "2ec8de1fd1dc88ac98ff28ab63a2d023c86dbc4801679f97ce08008e04967264",
           "claim": "revoke 刪除私有憑證並寫入撤銷紀錄。"
         }
       ]
@@ -373,9 +389,9 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/uid_lease.rs",
-          "line": 123,
-          "end_line": 152,
-          "excerpt_sha256": "0f36f41d4bcf4a25cda823ee88a915b9b1a95724915a74a3cb5f579ec3a730a8",
+          "line": 175,
+          "end_line": 204,
+          "excerpt_sha256": "fc7af30fb2da17498e486b8a23c0564abe20cf02e319f66e72df2ad5d2186b60",
           "claim": "collection_allowed 確認收割與清場完成後釋放租約。"
         }
       ]

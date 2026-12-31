@@ -9,7 +9,7 @@
   },
   "repository": {
     "url": "https://github.com/hamanpaul/paulsha-thala",
-    "revision": "4316f601c3c3fb32796a71db4db081db32f2eb39"
+    "revision": "3cecd61659189a5bd18ef135e90221a56f1c098b"
   },
   "diagram_type": "sequence",
   "scope": {
@@ -34,16 +34,16 @@
       "evidence": [
         {
           "path": "crates/thala-store/src/write.rs",
-          "line": 74,
-          "end_line": 135,
-          "excerpt_sha256": "ac18d93a93991121b8210b016097664b247b266ec8e2fb3057e8cf2e340e9eb3",
+          "line": 82,
+          "end_line": 169,
+          "excerpt_sha256": "8d2bcf97a4aee76211d5f9beb561dbeebfe4c75df68632fb1b2c068c1bc4020e",
           "claim": "寫入端安裝 busy_handler 並追蹤交易執行。"
         },
         {
           "path": "crates/thala-store/src/connection.rs",
-          "line": 143,
-          "end_line": 205,
-          "excerpt_sha256": "9cded109a3227c7f5f7a058dfdeff6ad3efd158ffefa97a99f2fc2cfea0b2a07",
+          "line": 170,
+          "end_line": 238,
+          "excerpt_sha256": "1b1b32cf9312b6b88875438838a729a03d12e66ce564dea27bdc05e2a99a9c5c",
           "claim": "install_mutation_attest 為受控連線安裝變更見證。"
         }
       ]
@@ -59,16 +59,16 @@
       "evidence": [
         {
           "path": "crates/thala-store/src/connection.rs",
-          "line": 218,
-          "end_line": 275,
-          "excerpt_sha256": "e845c0ad24958f6ff2665e7952dd7ad46a971817d9448d3fe20d219879cb8f8a",
+          "line": 301,
+          "end_line": 359,
+          "excerpt_sha256": "b2ef09f8e983994c5118aa240c79100f5235cc7a0c11ca99a73b728de648f7be",
           "claim": "open_checked 驗證維護鎖、UID 與 schema 相容性。"
         },
         {
           "path": "crates/thala-store/src/migrate.rs",
-          "line": 35,
-          "end_line": 115,
-          "excerpt_sha256": "e78783a9a6a041b79064023834b35cb5616778102a44eb277dbd3927489f732a",
+          "line": 44,
+          "end_line": 124,
+          "excerpt_sha256": "2d5010c0f39bb4005fd199f8833def5d5f57dcdce2a5cdfdaf0de17b6315d109",
           "claim": "apply_migrations 執行已註冊的 schema 遷移並檢查外鍵。"
         }
       ]
@@ -86,13 +86,13 @@
           "path": "crates/thala-store/src/schema.rs",
           "line": 6,
           "end_line": 65,
-          "excerpt_sha256": "4e18d461cf25cee02b2a676838de70a635bb2fc171d509ba4edded0194767b4f",
+          "excerpt_sha256": "963240f8030f229c96210a55d768f57b508f5a34a262228e9d00be0ea135f018",
           "claim": "SCHEMA 定義核心資料表與不可變約束。"
         },
         {
           "path": "crates/thala-store/src/connection.rs",
-          "line": 728,
-          "end_line": 765,
+          "line": 836,
+          "end_line": 873,
           "excerpt_sha256": "1b7eac663d488360a70821edccacc0e4c2911dfec7bd5ca752bb6b14998bd242",
           "claim": "configure 對檔案型資料庫啟用 WAL，並開啟與核對 foreign_keys。"
         }
@@ -116,8 +116,8 @@
         },
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 617,
-          "end_line": 650,
+          "line": 787,
+          "end_line": 820,
           "excerpt_sha256": "5ba14b5f943329077eef102f3f551b555915eee9171ee938e8b731432e349ec6",
           "claim": "witness_scan_tick 定期掃描並核對狀態見證。"
         }
@@ -129,29 +129,36 @@
       "type": "backend",
       "sublabel": "唯讀快照與事件訂閱",
       "overview_component": "monitor-doctor",
-      "responsibility": "以 open_read_only 唯讀連線提供一致性快照與增量事件流（events_after_snapshot），並彙整全系統健康診斷（doctor_view）。",
+      "responsibility": "以 open_read_only 唯讀連線提供一致性快照與增量事件流（events_after_snapshot），並彙整全系統健康診斷（doctor_view）。另可開放唯讀的 consumer 端點給 paulshaclaw 等程式查詢。",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/thala-daemon/src/monitor/server.rs",
-          "line": 235,
-          "end_line": 295,
-          "excerpt_sha256": "a9467f464ee0f9cf672c4ef21685333dafd8b9b5d3c54d09b9343c2eddaaaa3e",
+          "line": 245,
+          "end_line": 308,
+          "excerpt_sha256": "57be8b1b215b5bc1bf989f09a5053c35dedc03de7d571949ef73f952efd9b2a6",
           "claim": "serve_connection 處理唯讀查詢與訂閱連線。"
         },
         {
           "path": "crates/thala-daemon/src/monitor/server.rs",
-          "line": 583,
-          "end_line": 645,
-          "excerpt_sha256": "add452f4d3f3e867520d6e68c8c64783056a744905f029823939a5e4bc31ba77",
+          "line": 666,
+          "end_line": 748,
+          "excerpt_sha256": "de5c381c36984b1ceaf6ca3c9aa38899219351b44e822919a22d857e4cc94812",
           "claim": "events_after_snapshot 提供快照後的有序增量事件。"
         },
         {
           "path": "crates/thala-daemon/src/cli.rs",
-          "line": 1192,
-          "end_line": 1245,
-          "excerpt_sha256": "6bd1b500e9550e9676f85077478c68117d1ccd2db3149e0bf512220443b49cdf",
+          "line": 1754,
+          "end_line": 1806,
+          "excerpt_sha256": "50b63e75bb6ef4c370ea6af1e33b044abe6f16c0701119c0d2ea5d5b0fb53834",
           "claim": "doctor_view 彙整資料庫、容器與外部整合診斷。"
+        },
+        {
+          "path": "crates/thala-daemon/src/monitor/unix.rs",
+          "line": 96,
+          "end_line": 155,
+          "excerpt_sha256": "90e2d82b686c1bac616388389fc7d5106223281ead5de93cfeb583e4d0dc2478",
+          "claim": "consumer 端點使用獨立的 socket 與群組權限，只提供查詢。"
         }
       ]
     }
@@ -167,15 +174,15 @@
       "evidence": [
         {
           "path": "crates/thala-store/src/connection.rs",
-          "line": 218,
-          "end_line": 275,
-          "excerpt_sha256": "e845c0ad24958f6ff2665e7952dd7ad46a971817d9448d3fe20d219879cb8f8a",
+          "line": 301,
+          "end_line": 359,
+          "excerpt_sha256": "b2ef09f8e983994c5118aa240c79100f5235cc7a0c11ca99a73b728de648f7be",
           "claim": "open_checked 驗證連線權限與 schema。"
         },
         {
           "path": "crates/thala-store/src/connection.rs",
-          "line": 554,
-          "end_line": 605,
+          "line": 662,
+          "end_line": 713,
           "excerpt_sha256": "963b25df4def7ceb238a7046e5174d1898ec9dd2ffff6abbc2e629b36cc158d7",
           "claim": "lock_maintenance_shared 取得共享維護鎖。"
         }
@@ -191,16 +198,16 @@
       "evidence": [
         {
           "path": "crates/thala-store/src/connection.rs",
-          "line": 728,
-          "end_line": 765,
+          "line": 836,
+          "end_line": 873,
           "excerpt_sha256": "1b7eac663d488360a70821edccacc0e4c2911dfec7bd5ca752bb6b14998bd242",
           "claim": "設定 WAL 與驗證外鍵啟用。"
         },
         {
           "path": "crates/thala-store/src/migrate.rs",
-          "line": 86,
-          "end_line": 155,
-          "excerpt_sha256": "6e13bcd8be332735690f011aee93017742476f7e421d4ed707cd23a363adde54",
+          "line": 95,
+          "end_line": 172,
+          "excerpt_sha256": "5119339336a35c5a153390e98d5d1e194d2c1e87c06327f68376e6e73164a43c",
           "claim": "套用遷移並確認零外鍵違規。"
         }
       ]
@@ -217,14 +224,14 @@
           "path": "crates/thala-store/src/schema.rs",
           "line": 6,
           "end_line": 65,
-          "excerpt_sha256": "4e18d461cf25cee02b2a676838de70a635bb2fc171d509ba4edded0194767b4f",
+          "excerpt_sha256": "963240f8030f229c96210a55d768f57b508f5a34a262228e9d00be0ea135f018",
           "claim": "資料表定義與不可變觸發器保護。"
         },
         {
           "path": "crates/thala-store/src/connection.rs",
-          "line": 143,
-          "end_line": 205,
-          "excerpt_sha256": "9cded109a3227c7f5f7a058dfdeff6ad3efd158ffefa97a99f2fc2cfea0b2a07",
+          "line": 170,
+          "end_line": 238,
+          "excerpt_sha256": "1b1b32cf9312b6b88875438838a729a03d12e66ce564dea27bdc05e2a99a9c5c",
           "claim": "記錄受控交易的變更見證。"
         }
       ],
@@ -240,9 +247,9 @@
       "evidence": [
         {
           "path": "crates/thala-store/src/facts.rs",
-          "line": 133,
-          "end_line": 155,
-          "excerpt_sha256": "ffbf343aba15219ff257d26695aff6acc0bd20aa66e3bdd74148ab80e3b8800e",
+          "line": 78,
+          "end_line": 173,
+          "excerpt_sha256": "8bd48748d2bdd692b7dd390ee10a8d1f6385edab3a6b784ff7c78b2b1ee22a1a",
           "claim": "每筆事實與事件皆帶單調遞增 seq。"
         }
       ]
@@ -257,8 +264,8 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/core_loop.rs",
-          "line": 617,
-          "end_line": 650,
+          "line": 787,
+          "end_line": 820,
           "excerpt_sha256": "5ba14b5f943329077eef102f3f551b555915eee9171ee938e8b731432e349ec6",
           "claim": "週期執行狀態見證掃描。"
         },
@@ -282,8 +289,8 @@
       "evidence": [
         {
           "path": "crates/thala-store/src/write/m5.rs",
-          "line": 1075,
-          "end_line": 1130,
+          "line": 1081,
+          "end_line": 1136,
           "excerpt_sha256": "7ffabfd91703273b7eb65a44a2d178d636af80030ad4e8a8c86b8682385e72ac",
           "claim": "confirm_witness_baseline 確認見證基準一致。"
         }
@@ -299,16 +306,16 @@
       "evidence": [
         {
           "path": "crates/thala-store/src/connection.rs",
-          "line": 486,
-          "end_line": 530,
-          "excerpt_sha256": "9f265d41f795a47bcbc7dfa48d39e93c1d32a96f5dde131cd707201162e53df1",
+          "line": 567,
+          "end_line": 608,
+          "excerpt_sha256": "b156789574cda21477aaf835393349d60cfebcd8cff34671c8163a9c9ccbee6a",
           "claim": "open_read_only 建立唯讀資料庫連線。"
         },
         {
           "path": "crates/thala-daemon/src/monitor/server.rs",
-          "line": 583,
-          "end_line": 645,
-          "excerpt_sha256": "add452f4d3f3e867520d6e68c8c64783056a744905f029823939a5e4bc31ba77",
+          "line": 666,
+          "end_line": 748,
+          "excerpt_sha256": "de5c381c36984b1ceaf6ca3c9aa38899219351b44e822919a22d857e4cc94812",
           "claim": "讀取快照後的增量事件。"
         }
       ]
@@ -323,9 +330,9 @@
       "evidence": [
         {
           "path": "crates/thala-daemon/src/cli.rs",
-          "line": 1128,
-          "end_line": 1170,
-          "excerpt_sha256": "b7badf86d36d0005c5ee730b4a8cec6a77cd880423090cdb133c482d5c42c70c",
+          "line": 1647,
+          "end_line": 1689,
+          "excerpt_sha256": "84d331ea8955c9284f39393a042bce531e3078230060e00e761f3a3f2309cbd3",
           "claim": "status_fallback 在 monitor 無法連線時直接唯讀查詢 SQLite。"
         }
       ]

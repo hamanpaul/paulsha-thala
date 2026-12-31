@@ -89,6 +89,13 @@
       "title": "外部整合",
       "nav": "外部",
       "continuations": []
+    },
+    {
+      "id": "12-direct-multi-repo",
+      "order": 12,
+      "title": "直接部署與多 repo",
+      "nav": "多 repo",
+      "continuations": []
     }
   ]
 }

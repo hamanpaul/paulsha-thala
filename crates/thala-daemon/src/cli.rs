@@ -13,7 +13,9 @@ use clap::{Args, Parser, Subcommand};
 use rusqlite::OptionalExtension;
 use thala_domain::authorization::{ApiFallback, Authorization, IndependenceRequirement};
 use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
-use thala_domain::decision::{decision_for_answer, AnswerRecord, AnswerRequest, DecisionOrigin};
+use thala_domain::decision::{
+    decision_for_answer, AnswerError, AnswerRecord, AnswerRequest, DecisionOrigin,
+};
 use thala_domain::ids::{AcceptanceCriterionId, BudgetId, ClaimId, JobId, RepoId, Seq, SpecId};
 use thala_domain::intervention::{
     InterventionKind, InterventionSourceKind, OperatorActionRecord, WitnessVerdict,
@@ -1395,9 +1397,12 @@ fn decide(
         .ok_or(CliError::Rejected("問題索引不存在或已失效"))?;
     let facts =
         thala_store::facts::load_claim_facts(&connection, &claim).map_err(|_| CliError::Store)?;
-    if decision_for_answer(&question, &answer, &facts).is_err() {
-        return Err(CliError::Rejected("目前狀態不接受此回答"));
-    }
+    decision_for_answer(&question, &answer, &facts).map_err(|error| match error {
+        AnswerError::RetryCountOutOfRange | AnswerError::ModelNotAllowed => {
+            CliError::ConfigRejected(error.to_string())
+        }
+        _ => CliError::Rejected("目前狀態不接受此回答"),
+    })?;
     let request_id = thala_store::write::request_answer(
         &connection,
         &AnswerRequest {

@@ -33,6 +33,7 @@ pub mod projection;
 pub mod release;
 pub mod replacement_fence;
 pub mod resource;
+pub mod retry;
 pub mod scheduling;
 pub mod ship_candidate;
 pub mod skill;

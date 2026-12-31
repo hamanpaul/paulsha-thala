@@ -9,7 +9,7 @@
 | sizing 過大（sizing_not_green） | 讀 planner 的 `tasks`。實作內容還能分開（純函式與接線、不同使用點、不同測試群）就撤回並拆成依序的多張；實際改動已經很小、任務多半是 gate／cfg／review 等固定流程時，可依詢問選項回答 approve 繼續原 plan（仍須通過 plan review），並記錄理由 |
 | spec 有問題（ApproveSpecChange） | 讀 review 的 `spec_issue`。若是卡片前提錯誤，承認並撤回；若是驗收與既有測試衝突，先判斷既有行為是不是規格要求的，再決定改卡片或授權改測試；一律撤回後送 rN |
 | 對抗審查達上限 | 讀每一輪 review 的意見。常見原因是 builder 沒交出驗收要求的證據或命令輸出、或卡片要求的證據本身做不到。撤回後修正卡片（寫明已知根因、縮小或明確化驗收）送 rN |
-| 重試耗盡（RetryExhausted） | 讀最後一次 build 與 review；找出根因後撤回送 rN。環境問題已排除、需求不變時，可改用[修訂授權](../../../m7-blocked-resume.md#修訂授權)接續，不要只把重試上限調高 |
+| 待處理（重試用完，RetryExhausted） | 先讀最後一次 build 與 review 找出根因。暫時性失敗就再給幾次；同一個模型反覆犯同樣的錯就換授權名單內的其他模型；需求或卡片有問題就撤回，修正後送 rN。答案格式見[重試用完後的選擇](../../../m7-blocked-resume.md#重試用完後的選擇) |
 | 整合驗證失敗 | 見 `troubleshooting.md`；修正以新 claim 送，修好前不推備份 |
 | 事故或隔離 | 回報 owner，等裁決 |
 

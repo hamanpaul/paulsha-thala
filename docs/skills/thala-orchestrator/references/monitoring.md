@@ -26,7 +26,7 @@
 | 請主 agent 核准 ship candidate `<digest>` | 候選已形成、gate 已過 | 走 `approval-checklist.md` |
 | plan 的 sizing_not_green 且未授權拆分子 claim | planner 判定太大 | 見 `progression.md` 的「sizing 過大」 |
 | 請主 agent 核准 spec 變更 | reviewer 或 builder 認為 spec 有問題 | 讀審查意見；一律撤回後送 rN |
-| 目前受阻：job X 已達重試上限 | 重試耗盡 | 讀最後的 build／review 結果；撤回後依根因送 rN |
+| 待處理：job X 的重試已用完 | 等你決定，期間不占合併位置 | 依 `progression.md` 選擇再給幾次、換模型或撤回 |
 | 目前受阻：對抗審查已達 N 輪上限 | builder 與 reviewer 來回太多輪 | 讀審查意見找出卡點；撤回後送 rN |
 | 事故、隔離相關 | 隔離或安全事件 | 只能由 owner 裁決；先回報，不要自行解除 |
 

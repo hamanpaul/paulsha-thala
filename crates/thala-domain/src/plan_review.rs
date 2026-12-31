@@ -271,11 +271,12 @@ pub(super) fn producers(facts: &ClaimFacts, reconciled: &Reconciled) -> Option<V
     }])
 }
 
-fn repair(facts: &ClaimFacts, reconciled: &Reconciled, planner: &Job) -> Vec<Producer> {
+/// 該規劃 stage 交付後未通過審查或無法引用子 claim 的次數。
+pub(crate) fn failed_outputs(facts: &ClaimFacts, stage: &StageId) -> u32 {
     let outputs = planner_outputs(facts);
-    let failures = outputs
+    outputs
         .iter()
-        .filter(|(_, job, _)| job.stage == planner.stage)
+        .filter(|(_, job, _)| &job.stage == stage)
         .filter(|(output, _, _)| {
             // 與 latest_review 相同，獨立性以最先交付相同 plan 的 job 判定，包含其他 stage。
             let first = outputs
@@ -288,13 +289,18 @@ fn repair(facts: &ClaimFacts, reconciled: &Reconciled, planner: &Job) -> Vec<Pro
         })
         .map(|(_, job, _)| &job.r#ref)
         .collect::<BTreeSet<_>>()
-        .len();
+        .len() as u32
+}
+
+fn repair(facts: &ClaimFacts, reconciled: &Reconciled, planner: &Job) -> Vec<Producer> {
     let retries = reconciled
         .retry_counts
         .get(&planner.stage)
         .copied()
-        .unwrap_or(0) as usize;
-    if failures.saturating_add(retries) >= facts.authorization.retry_limit as usize {
+        .unwrap_or(0);
+    if failed_outputs(facts, &planner.stage).saturating_add(retries)
+        >= crate::retry::limit(facts, &planner.stage)
+    {
         return vec![Producer::Ask(Question::ResolveBlocked(
             BlockedReason::RetryExhausted(planner.stage.clone()),
         ))];
@@ -414,11 +420,22 @@ mod tests {
         assert!(matches!(&repair_step(&facts)[..], [Producer::Stage { .. }]));
         facts.pending_results.reverse();
         assert_eq!(latest_review(&facts, &plan), facts.evidence.first());
-        assert_eq!(
-            repair_step(&facts),
-            vec![Producer::Ask(Question::ResolveBlocked(
-                BlockedReason::RetryExhausted(last.stage.clone())
-            ))]
-        );
+        let exhausted = Question::ResolveBlocked(BlockedReason::RetryExhausted(last.stage.clone()));
+        assert_eq!(repair_step(&facts), vec![Producer::Ask(exhausted.clone())]);
+        // 未通過審查的 plan 也計入已用次數，再給次數後即可重新規劃。
+        assert_eq!(crate::retry::used(&facts, &last.stage), 1);
+        let answer = crate::decision::AnswerRecord::Retry(crate::retry::RetryAnswerRecord {
+            additional: 1,
+            agent_model: None,
+        });
+        let kind = crate::decision::decision_for_answer(&exhausted, &answer, &facts).unwrap();
+        facts.decisions.push(crate::decision::Decision {
+            id: "retry".into(),
+            claim: Some(facts.claim.id.clone()),
+            kind,
+            seq: facts.observed_seq,
+        });
+        assert_eq!(crate::retry::limit(&facts, &last.stage), 2);
+        assert!(matches!(&repair_step(&facts)[..], [Producer::Stage { .. }]));
     }
 }

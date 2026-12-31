@@ -1442,17 +1442,24 @@ fn launch_one_inner(
         )
         .map_err(store_io)?;
         append_ship_conflict_prompt(&mut prompt, initial_facts, job)?;
+        let commit_of = |candidate: &thala_domain::candidate::Candidate| {
+            let git = thala_git::cli::GitCli::open(Path::new(&config.repo_dir)).ok()?;
+            thala_domain::ports::GitHistoryPort::commit_of_candidate(&git, &candidate.identity)
+        };
         if job.persona == thala_domain::persona::Persona::Reviewer
             && stage.outputs.contains(&StageOutput::Review)
         {
             if let Some(candidate) = &job.input.candidate_input {
                 prompt_contract::append_confirmed_dismissals(&mut prompt, initial_facts, candidate);
+                prompt_contract::append_previous_review(
+                    &mut prompt,
+                    initial_facts,
+                    candidate,
+                    commit_of,
+                );
             }
         }
-        if let Some(section) = selection_prompt_section(initial_facts, job, |candidate| {
-            let git = thala_git::cli::GitCli::open(Path::new(&config.repo_dir)).ok()?;
-            thala_domain::ports::GitHistoryPort::commit_of_candidate(&git, &candidate.identity)
-        }) {
+        if let Some(section) = selection_prompt_section(initial_facts, job, commit_of) {
             prompt.push_str(&section);
         }
         prompt.push_str("\n## Job resources\n");
@@ -2570,16 +2577,18 @@ fn build_prompt(
         );
     }
 
+    // 修訂 spec 後，planner 在採納前就要看到新版。
+    let spec = facts.latest_spec.as_ref().unwrap_or(&facts.spec);
     prompt.push_str("\n# Goal\n");
-    prompt.push_str(&facts.spec.goal);
+    prompt.push_str(&spec.goal);
     prompt.push_str("\n\n# Scope\n");
-    prompt.push_str(&facts.spec.scope);
+    prompt.push_str(&spec.scope);
 
     prompt.push_str("\n\n# Constraints\n");
-    if facts.spec.constraints.is_empty() {
+    if spec.constraints.is_empty() {
         prompt.push('無');
     } else {
-        for constraint in &facts.spec.constraints {
+        for constraint in &spec.constraints {
             prompt.push_str("- ");
             prompt.push_str(constraint);
             prompt.push('\n');
@@ -2587,10 +2596,10 @@ fn build_prompt(
     }
 
     prompt.push_str("\n# Acceptance criteria\n");
-    if facts.spec.acceptance_criteria.is_empty() {
+    if spec.acceptance_criteria.is_empty() {
         prompt.push('無');
     } else {
-        for criterion in &facts.spec.acceptance_criteria {
+        for criterion in &spec.acceptance_criteria {
             prompt.push_str("- ");
             prompt.push_str(&criterion.statement);
             prompt.push('\n');
@@ -2751,7 +2760,6 @@ fn workspace_seed_digests(
 ) -> BTreeMap<String, thala_domain::digest::Digest> {
     let selector = crate::harvest::selector_selection(facts, job).is_some();
     let pair = crate::harvest::comparison_seed_pair(facts, job);
-    let spec = facts.latest_spec.as_ref().unwrap_or(&facts.spec);
     job.input
         .seed_inputs
         .iter()
@@ -2767,7 +2775,7 @@ fn workspace_seed_digests(
             };
             !candidate.is_some_and(|candidate| {
                 candidate.claim == facts.claim.id
-                    && candidate.spec_version == spec.version
+                    && thala_domain::next_step::candidate_serves_spec(facts, candidate)
                     && candidate.accepted.is_some()
             })
         })

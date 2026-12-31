@@ -54,7 +54,7 @@ CLI 子命令的完整語意見 `thala-usage`；本 skill 只寫操作流程與�
 
 - **安全**：不輸出 token、密碼或任何憑證；憑證檔與 env 檔只看是否存在、大小、時間與 hash 前綴。看 diff 時濾掉含 TOKEN、API KEY、SECRET、PASSWORD 的行。
 - **簽核**：`references/owner-signoff.md` 列出的動作一律先問 owner，答案要逐字記錄。對外動作（開 issue、PR、留言、推 main）同樣要先問。
-- **不改寫歷史**：不 force push 已推送的分支；拒絕或改規格一律撤回後以新的 claim 版本（rN）重送，不在進行中的 claim 上修訂 spec。
+- **不改寫歷史**：不 force push 已推送的分支。需求換了就撤回，以新的 claim 版本（rN）重送。只是釐清作法時先用裁定說明，要改驗收條文才[修訂 spec](../../m7-blocked-resume.md#修訂-spec)，它會重新規劃並重做。
 - **收斂**：用 Thala 開發會不斷發現新問題。只有擋住目前關鍵路徑的問題才立刻開卡，其餘記入待辦並依 `references/issue-reporting.md` 分類。
 - **重工作排隊**：建置、整合驗證、root 測試等重負載工作一次一個，並避開和其他使用同一台機器的工作者衝突。
 

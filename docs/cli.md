@@ -62,11 +62,11 @@
 | 指令 | 用途 |
 |---|---|
 | `submit --file F` | 送出 claim。`--from-template` 用 [repo 範本](m7-repo-template.md)補齊，`--dry-run` 只預覽 |
-| `submit --revise-spec ID`、`--revise-authorization ID` | 搭配 `--file` 修訂需求或授權 |
+| `submit --revise-spec ID`、`--revise-authorization ID` | 搭配 `--file` [修訂需求](m7-blocked-resume.md#修訂-spec)或[授權](m7-blocked-resume.md#修訂授權) |
 | `status [--claim ID]` | 列出未結案與最近 50 張已結案的 claim。`--runtime` 改看服務狀態與派工閘門 |
 | `next-step --claim ID` | 下一步、待答問題與驗收進度 |
 | `decision-queue` | 所有等你回答的問題 |
-| `decide --claim ID --question N --answer F` | 回答問題，`N` 從 0 起。核准時檔案內容為 `"approve"`，重試用完時可[再給幾次或換模型](m7-blocked-resume.md#重試用完後的選擇) |
+| `decide --claim ID --question N --answer F` | 回答問題，`N` 從 0 起。核准時檔案內容為 `"approve"`，重試用完時可[再給幾次或換模型](m7-blocked-resume.md#重試用完後的選擇)，審查意見可[附說明裁定](m7-blocked-resume.md#回覆-builder-回報的阻礙) |
 | `cancel ID --reason TEXT` | 撤回 claim，停止執行中的 job |
 | `pause`、`resume` | 同 `thala-ctl`，請求會排隊，目前步驟照常做完 |
 | `inspect --claim ID JOB@ATTEMPT` | 單一 job 的用量與選模紀錄 |

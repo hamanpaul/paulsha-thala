@@ -2916,10 +2916,6 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
         latest_ship_for_current_source(facts, source)
             .or_else(|| nearest_unresolved_conflict_ship_for_source(facts, source))
     });
-    let current_lineage = current_source
-        .as_ref()
-        .map(|source| lineage_ids(source, &facts.candidates))
-        .unwrap_or_default();
     let conflict_resolution_candidates = active_ship
         .as_ref()
         .map(|ship| {
@@ -3030,13 +3026,18 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
             child.closure.as_ref().and(child.terminal_candidate.clone()),
         );
     }
+    // 修復產出的 candidate 沒有 lineage parent，只看 lineage 會讓輪數在每次修復後歸零（#26）。
+    let repaired_from = current_source
+        .as_ref()
+        .map(|source| repaired_from_ids(facts, source))
+        .unwrap_or_default();
     let adversarial_rounds = facts
         .evidence
         .iter()
         .filter(|evidence| {
             evidence.accepted
                 && subject_candidate(&evidence.subject).is_some_and(|candidate| {
-                    current_lineage.contains(&candidate)
+                    repaired_from.contains(&candidate)
                         || conflict_resolution_candidates.contains(&candidate)
                 })
                 && matches!(evidence.producer, EvidenceProducer::Reviewer { .. })
@@ -6913,6 +6914,7 @@ fn candidate_lineage<'a>(
     })
 }
 
+#[cfg(test)]
 fn lineage_ids<'a>(source: &CandidateId, candidates: &'a [Candidate]) -> BTreeSet<&'a CandidateId> {
     candidate_lineage(source, candidates)
         .map(|candidate| &candidate.id)
@@ -7515,6 +7517,35 @@ fn all_dismissed(dispositions: &[FindingDisposition]) -> bool {
             .all(|d| matches!(d, FindingDisposition::Dismissed { .. }))
 }
 
+/// 目前 spec 版本下仍有效的裁定，依先後排列。同一筆 finding 只看最後一次回答。
+/// 採納新版 spec 後，先前的裁定不再帶入，仍需要的內容應寫進 spec。
+pub fn main_agent_rulings(facts: &ClaimFacts) -> Vec<&crate::decision::FindingRulingRecord> {
+    let mut decisions = facts
+        .decisions
+        .iter()
+        .filter(|decision| decision.claim.as_ref() == Some(&facts.claim.id))
+        .collect::<Vec<_>>();
+    decisions.sort_by_key(|decision| decision.seq);
+    let mut answered = BTreeSet::new();
+    let mut rulings = decisions
+        .into_iter()
+        .rev()
+        .take_while(|decision| !matches!(decision.kind, DecisionKind::SpecAdopted { .. }))
+        .filter(|decision| {
+            decision
+                .kind
+                .finding_disposition()
+                .is_some_and(|(evidence, finding, _)| answered.insert((evidence, finding)))
+        })
+        .filter_map(|decision| match &decision.kind {
+            DecisionKind::FindingRuling(ruling) => Some(ruling),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    rulings.reverse();
+    rulings
+}
+
 /// 重新審查只帶這個 candidate 目前仍有效、且主 agent 逐筆確認的處置。
 pub fn confirmed_dismissals<'a>(
     facts: &'a ClaimFacts,
@@ -7525,11 +7556,8 @@ pub fn confirmed_dismissals<'a>(
     let mut confirmed = BTreeMap::new();
     if !facts.decisions.iter().any(|decision| {
         matches!(
-            decision.kind,
-            DecisionKind::FindingDispositionOverride {
-                disposition: FindingDisposition::Dismissed { .. },
-                ..
-            }
+            decision.kind.finding_disposition(),
+            Some((_, _, FindingDisposition::Dismissed { .. }))
         )
     }) {
         return confirmed;
@@ -7664,19 +7692,14 @@ fn findings_with_override<'a>(
     evidence: &'a EvidenceId,
     findings: &'a [crate::evidence::Finding],
 ) -> impl Iterator<Item = (&'a crate::evidence::Finding, Option<&'a FindingDisposition>)> {
-    let changes = facts
-        .decisions
-        .iter()
-        .filter_map(move |decision| match &decision.kind {
-            DecisionKind::FindingDispositionOverride {
-                evidence: target,
-                finding,
-                disposition,
-            } if target == evidence && decision.claim.as_ref() == Some(&facts.claim.id) => {
-                Some((finding.as_str(), decision.seq, disposition))
-            }
-            _ => None,
-        });
+    let changes = facts.decisions.iter().filter_map(move |decision| {
+        let (target, finding, disposition) = decision.kind.finding_disposition()?;
+        (target == evidence && decision.claim.as_ref() == Some(&facts.claim.id)).then_some((
+            finding,
+            decision.seq,
+            disposition,
+        ))
+    });
     let mut latest = None;
     findings.iter().enumerate().map(move |(index, finding)| {
         // 第一個未處理的 SpecIssue 就可能結束查找，少量 finding 也不必建立索引。
@@ -8821,6 +8844,33 @@ pub fn builder_blocker_is_applicable(
     blocker_matches_repair(facts, job, blocker, &evaluate_criteria_for_progress(facts))
 }
 
+/// 修復只新增 commit、檔案內容與受審的 candidate 相同時，代 builder 回報這則審查意見無法靠改檔解決。
+/// gate 失敗另有重跑規則，不在此列。
+pub fn unchanged_repair_blocker(
+    facts: &ClaimFacts,
+    job: &Job,
+) -> Option<crate::job::BuilderBlockerRecord> {
+    let evaluations = evaluate_criteria_for_progress(facts);
+    evaluations
+        .iter()
+        .filter_map(|evaluation| match &evaluation.verdict {
+            CriterionVerdict::Failed { evidence, .. } => {
+                facts.evidence.iter().find(|item| &item.id == evidence)
+            }
+            _ => None,
+        })
+        .filter(|item| matches!(item.producer, EvidenceProducer::Reviewer { .. }))
+        .flat_map(|item| repair_findings(facts, item).map(move |finding| (item, finding)))
+        .map(|(item, finding)| crate::job::BuilderBlockerRecord {
+            kind: crate::job::BuilderBlockerKind::NotFixableByFileChanges,
+            evidence: item.id.clone(),
+            finding: finding.id,
+            reason: crate::ids::NonEmptyString::new("修復只新增 commit，檔案內容沒有變更")
+                .expect("固定文字不為空"),
+        })
+        .find(|blocker| blocker_matches_repair(facts, job, blocker, &evaluations))
+}
+
 fn blocker_matches_repair(
     facts: &ClaimFacts,
     job: &Job,
@@ -8881,10 +8931,11 @@ fn builder_blocker_question<'a>(
         || facts.decisions.iter().any(|d| {
             d.claim.as_ref() == Some(&facts.claim.id)
                 && d.seq > result.result_seq
-                && matches!(&d.kind,
-                    DecisionKind::FindingDispositionOverride {evidence, finding, ..}
-                        if evidence == &blocker.evidence && finding == &blocker.finding
-                )
+                && d.kind
+                    .finding_disposition()
+                    .is_some_and(|(evidence, finding, _)| {
+                        evidence == &blocker.evidence && finding == blocker.finding
+                    })
         })
     {
         return None;
@@ -10346,11 +10397,20 @@ fn model_independent_for_facts(
     true
 }
 
+/// 目前 candidate 與它修復自的每一個 candidate。
+fn repaired_from_ids<'a>(facts: &'a ClaimFacts, source: &CandidateId) -> BTreeSet<&'a CandidateId> {
+    crate::review::repair_chain(facts, source)
+        .into_iter()
+        .map(|candidate| &candidate.id)
+        .collect()
+}
+
 fn latest_reviewer_failed(facts: &ClaimFacts, reconciled: &Reconciled) -> bool {
     let Some(source) = reconciled.current_source.as_ref() else {
         return false;
     };
-    let lineage = lineage_ids(source, &facts.candidates);
+    // 剛修復、還沒審查的 candidate 沒有自己的 evidence，要看修復前那次審查，否則永遠不會到達上限。
+    let repaired_from = repaired_from_ids(facts, source);
     let reviewer_evidence = facts
         .evidence
         .iter()
@@ -10358,7 +10418,7 @@ fn latest_reviewer_failed(facts: &ClaimFacts, reconciled: &Reconciled) -> bool {
             evidence.accepted
                 && matches!(evidence.producer, EvidenceProducer::Reviewer { .. })
                 && subject_candidate(&evidence.subject)
-                    .is_some_and(|candidate| lineage.contains(&candidate))
+                    .is_some_and(|candidate| repaired_from.contains(&candidate))
         })
         .collect::<Vec<_>>();
     let order = evidence_order(facts, &reviewer_evidence);
@@ -10487,6 +10547,41 @@ pub(crate) fn candidates_current_for_facts<'a>(
     candidates
 }
 
+/// builder 再次產出既有內容時，`CandidateNotRetained` 記下是哪一個 candidate。
+pub fn same_content_reason(candidate: &CandidateId) -> crate::ids::NonEmptyString {
+    crate::ids::NonEmptyString::new(&format!("檔案內容與既有 candidate {candidate} 相同"))
+        .expect("固定文字不為空")
+}
+
+/// candidate 是否可用於目前的 spec。內容相同的 candidate 不會重複建立，所以修訂 spec 後 builder
+/// 產出與舊 candidate 相同的內容時，沿用舊的那一個，依新版重新審查。只認仍有效的 job，修訂前派出、
+/// 採納後才收取的 builder 並沒有看過新版。
+pub fn candidate_serves_spec(facts: &ClaimFacts, candidate: &Candidate) -> bool {
+    if candidate.spec_version == facts.spec.version {
+        return true;
+    }
+    let reason = same_content_reason(&candidate.id);
+    facts
+        .decisions
+        .iter()
+        .filter(|decision| decision.claim.as_ref() == Some(&facts.claim.id))
+        .filter(|decision| {
+            matches!(&decision.kind, DecisionKind::SpecAdopted { spec, .. }
+                if spec.version == facts.spec.version)
+        })
+        .map(|decision| decision.seq)
+        .max()
+        .is_some_and(|adopted| {
+            facts.decisions.iter().any(|decision| {
+                decision.seq > adopted
+                    && decision.claim.as_ref() == Some(&facts.claim.id)
+                    && matches!(&decision.kind, DecisionKind::CandidateNotRetained { reason: text, job, .. }
+                        if *text == reason
+                            && facts.jobs.iter().any(|value| &value.r#ref == job && value.current))
+            })
+        })
+}
+
 fn current_candidates_unordered<'a>(
     facts: &'a ClaimFacts,
     contract_violation_jobs: &BTreeSet<JobRef>,
@@ -10512,7 +10607,7 @@ fn current_candidates_unordered<'a>(
         .iter()
         .filter(|candidate| {
             candidate.claim == facts.claim.id
-                && candidate.spec_version == facts.spec.version
+                && candidate_serves_spec(facts, candidate)
                 && candidate.accepted.is_some()
                 && !excluded.contains(&candidate.id)
         })

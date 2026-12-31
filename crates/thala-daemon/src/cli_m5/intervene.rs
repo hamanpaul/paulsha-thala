@@ -940,7 +940,7 @@ fn build_manual_recovery_decision(
     let facts = load_claim_facts(receipt, claim).map_err(|_| CliError::Store)?;
     let bytes = fs::read(answer_path).map_err(|_| CliError::Input("回答檔無法讀取"))?;
     let answer: AnswerRecord =
-        serde_json::from_slice(&bytes).map_err(|_| CliError::Input("AnswerRecord 格式錯誤"))?;
+        serde_json::from_slice(&bytes).map_err(|error| CliError::invalid_answer(&error))?;
     let kind = decision_for_answer(&question, &answer, &facts)
         .map_err(|_| CliError::Rejected("目前狀態不接受此回答"))?;
 

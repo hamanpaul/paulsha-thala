@@ -39,6 +39,22 @@ claim 會立刻列入 `thala decision-queue`，等你決定。等待期間讓出
 - 換過的模型會一直用到這個 stage 完成，或下次再換。之後只填次數也會沿用。再次用完就再次等待決定。
 - 指定的模型後來被停用而顯示 `NoEligibleAgentModel` 時，修訂授權把它移出名單，就會改用其他模型。
 
+## 審查怎麼收斂
+
+reviewer 為每項意見標示嚴重度，Core 決定要不要擋下 candidate。
+
+| 嚴重度 | 是否阻擋 |
+|---|---|
+| `high`：違反驗收標準、破壞既有行為、遺失資料或有安全問題 | 一律阻擋。沒有標示嚴重度時也視為 `high` |
+| `medium`：特定情境下的錯誤，或缺少必要的測試 | 前兩次審查失敗時阻擋，之後只記錄 |
+| `low`：可以更好，但不影響正確性 | 不阻擋 |
+
+規格問題（`spec_issue`）與要求再審（`re_review`）不看嚴重度，一律處理。
+
+修復後的審查會先確認前次意見，再看這次改動。沒有阻擋的意見在核准 ship candidate 時一併列出，請決定要開 issue 還是略過。清單包含整段修復過程，較早的意見可能已被後來的修改處理。
+
+`adversarial_review_limit` 累計整段修復過程的失敗次數，多位 reviewer 各算一次。達到上限後，修復好的 candidate 會先停下來等你決定，不再繼續審查。修訂 spec 後重新計算。
+
 ## 修訂授權
 
 以現行完整授權為底稿，保留仍需要的欄位與限制，把 `version` 提高到大於已提交的最高版本。將完整授權物件存為 `auth.json`，檔案最外層直接放 `version`、`allowed_agent_models` 等授權欄位。不要包成 `SubmitRecord`，也不要只送有修改的欄位。
@@ -52,16 +68,25 @@ thala status --claim ID --text
 - **環境失敗**在修好後可以只提高授權版本。Core 比較失敗結果和授權的寫入順序。授權必須晚於該次失敗。到期自動還原、父授權收窄及核准子 claim 所補的額度不會觸發重派。再失敗就再停，仍須重新處理。
 - **衝突後未產生變更與量測失敗**只計本版授權生效後的相關結果。一般重試與審查上限仍然有效。任何修訂都保留其他派工檢查，包括模型資格、budget 與隔離事故。
 
-若要修改需求，另用 `thala submit --revise-spec ID --file spec.json`。沿用 spec ID 並提高版本，送出完整 spec。
+## 修訂 spec
+
+```sh
+thala submit --revise-spec ID --file spec.json
+```
+
+沿用 spec ID，版本要高於已提交的最高版本，並送出完整 spec。Core 會依新版重新規劃一次，採納新 plan 後新版才生效，接著重新建置與審查。舊 candidate、審查與裁定說明只留作紀錄，仍需要的裁定請寫進新版 spec。重試與審查上限沿用既有計數。
 
 ## 回覆 builder 回報的阻礙
 
-修復時若審查意見與 spec 衝突（`spec_conflict`），或無法靠改檔解決（`not_fixable_by_file_changes`），builder 可以附理由回報，不扣重試次數。Core 確認檔案沒有變更後，會把問題交給你。用 `decide` 回答時，答案檔可以是以下任一種。
+修復時若審查意見與 spec 衝突（`spec_conflict`），或無法靠改檔解決（`not_fixable_by_file_changes`），builder 可以附理由回報，不扣重試次數。Core 確認檔案沒有變更後，會把問題交給你。builder 沒有回報、只新增了內容相同的 commit 時，Core 也會直接問你，不再一路重試。用 `decide` 回答時，答案檔可以是以下任一種。
 
 | 答案 | 結果 |
 |---|---|
 | `{"disposition":{"disposition":"repair"}}` | 要求繼續修復 |
 | `{"disposition":{"disposition":{"dismissed":{"reason":"已確認不需修改"}}}}` | 略過這項意見。全部略過後仍要重新審查或重跑原 gate |
+| `{"ruling":{"disposition":"repair","note":"保留 AC-2 的行為，只補錯誤訊息"}}` | 處置相同，另把 `note` 交給之後的 builder 與 reviewer |
+
+意見與 spec 衝突時請用 `ruling` 寫明作法，否則 builder 收到同一則意見，會再次回報同樣的衝突。`FindingDisposition` 與 `ApproveSpecChange` 的問題也接受這三種答案。同一項意見以最後一次回答為準。裁定不改變 spec、授權、模型與上限，reviewer 仍依驗收標準獨立審查。答案檔有不認得的欄位時會拒絕，並指出是哪一個。
 
 ## 裁決隔離事故
 

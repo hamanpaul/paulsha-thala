@@ -2062,6 +2062,34 @@ pub fn insert_spec(connection: &rusqlite::Connection, spec: &Spec) -> Result<(),
     })
 }
 
+/// 寫入修訂後的 spec。版本不高於已提交的最高版本時不寫入並回傳 false，因為它不會生效。
+/// 比較與寫入在同一交易，同時送出的兩份修訂不會讓較舊的那份混進來。
+pub fn insert_spec_revision(
+    connection: &rusqlite::Connection,
+    spec: &Spec,
+) -> Result<bool, StoreError> {
+    immediate(connection, |tx| {
+        require_no_release_switch(tx)?;
+        let latest: Option<u32> = tx.query_row(
+            "SELECT max(version) FROM specs WHERE spec_id = ?1",
+            [spec.id.as_ref()],
+            |row| row.get(0),
+        )?;
+        if latest.is_some_and(|latest| spec.version <= latest) {
+            return Ok(false);
+        }
+        insert_spec_tx(tx, spec)?;
+        insert_notification_tx(
+            tx,
+            None,
+            NotificationKind::NextStepChanged,
+            current_facts_seq(tx)?,
+            current_unix_seconds(),
+        )?;
+        Ok(true)
+    })
+}
+
 pub(crate) fn insert_spec_tx(tx: &Transaction<'_>, spec: &Spec) -> Result<(), StoreError> {
     if let Some(candidate) = &spec.derived_from {
         let exists: bool = tx.query_row(
@@ -3126,6 +3154,7 @@ fn adopt_plan_tx(
         let target: Plan = serde_json::from_str(&target_json)?;
         invalidate_changed_gate_jobs_tx(tx, &claim_id, &previous, &target)?;
     }
+    adopt_plan_spec_tx(tx, &plan)?;
     insert_notification_tx(
         tx,
         Some(&ClaimId::from(claim_id)),
@@ -3134,6 +3163,46 @@ fn adopt_plan_tx(
         current_unix_seconds(),
     )?;
     Ok(())
+}
+
+/// 修訂後的 spec 隨第一個以它為準的 plan 一起採納，claim 從此以新版驗收。
+fn adopt_plan_spec_tx(tx: &Transaction<'_>, plan: &Plan) -> Result<(), StoreError> {
+    let changed = tx.execute(
+        "UPDATE claims SET spec_version = ?1 WHERE claim_id = ?2 AND spec_version < ?1",
+        params![plan.spec_version, plan.claim.as_ref()],
+    )?;
+    if changed == 0 {
+        return Ok(());
+    }
+    // 還在跑的 builder 與 reviewer 依舊版派出，結果只留作歷史。
+    tx.execute(
+        "UPDATE jobs SET is_current = 0 WHERE claim_id = ?1 AND persona <> 'planner' AND state = 'launched' AND is_current = 1",
+        [plan.claim.as_ref()],
+    )?;
+    let (spec_id, content): (String, String) = tx.query_row(
+        "SELECT s.spec_id, s.content_json FROM claims c
+         JOIN specs s ON s.spec_id = c.spec_id AND s.version = c.spec_version
+         WHERE c.claim_id = ?1",
+        [plan.claim.as_ref()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let spec: Spec = serde_json::from_str(&content)?;
+    let decision = Decision {
+        id: DecisionId::from(format!(
+            "core-spec-{}",
+            &Digest::of(&(&plan.claim, &spec_id, plan.spec_version)).to_string()[..16]
+        )),
+        claim: Some(plan.claim.clone()),
+        kind: DecisionKind::SpecAdopted {
+            spec: thala_domain::ids::SpecVersionRef {
+                spec_id: spec.id,
+                version: spec.version,
+            },
+            derived_from: spec.derived_from,
+        },
+        seq: Seq(allocate_seq(tx)? as u64),
+    };
+    insert_decision_tx(tx, &decision)
 }
 
 fn validate_plan_for_adoption_tx(
@@ -7825,7 +7894,11 @@ fn insert_decision_with_origin_tx(
     decision: &Decision,
     origin: Option<&str>,
 ) -> Result<(), StoreError> {
-    let kind = enum_tag(&decision.kind)?;
+    // 附說明的裁定仍是 finding 處置，沿用既有 kind，不需更新 schema。
+    let kind = match &decision.kind {
+        DecisionKind::FindingRuling(_) => "finding_disposition_override".to_owned(),
+        kind => enum_tag(kind)?,
+    };
     let (
         original,
         source,

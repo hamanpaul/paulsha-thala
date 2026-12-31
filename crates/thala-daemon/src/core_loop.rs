@@ -156,8 +156,14 @@ pub(crate) fn run_loop(
     m5_shadow_worker_lifecycle(&config);
 
     loop {
-        if config.reload_repos() {
-            git = single_git(&config)?;
+        // 進入迴圈後，任何一步失敗都不結束 Core：儲存類錯誤交給故障閂退避，其餘下一輪再試。
+        let mut round = Ok(());
+        let reloaded = config.reload_repos();
+        if reloaded || (git.is_none() && config.repos.is_empty()) {
+            // 重新開啟失敗時沿用原本的 checkout，還沒有的話下一輪再試。
+            if let Some(opened) = keep_running("repo reload", single_git(&config), &mut round) {
+                git = opened;
+            }
         }
         #[cfg(target_os = "linux")]
         sampler_worker.supervise(&config);
@@ -166,17 +172,27 @@ pub(crate) fn run_loop(
         }
         // A down-origin drain can become safe to close after a later reconciliation records
         // the final old-runtime exit. Recheck every tick even when there is no ReadyJob.
-        crate::gates::reconcile_after_core_ready(&connection)?;
-        if let Err(error) = m5_hold_checkpoint(&connection, unix_now()) {
-            eprintln!("Core hold 檢查點失敗：{error}");
-        }
+        keep_running(
+            "gate reconciliation",
+            crate::gates::reconcile_after_core_ready(&connection),
+            &mut round,
+        );
+        keep_running(
+            "hold checkpoint",
+            m5_hold_checkpoint(&connection, unix_now()),
+            &mut round,
+        );
         let started = Instant::now();
-        if let Err(error) =
-            service_due_discoveries(&connection, &config, &mut discovery_work, unix_now())
-        {
-            eprintln!("Core discovery scheduling failed: {error}");
-        }
-        periodic_skill_scan::tick(&connection, &config, unix_now())?;
+        keep_running(
+            "discovery scheduling",
+            service_due_discoveries(&connection, &config, &mut discovery_work, unix_now()),
+            &mut round,
+        );
+        keep_running(
+            "skill scan",
+            periodic_skill_scan::tick(&connection, &config, unix_now()),
+            &mut round,
+        );
         m5_trial_sampler_tick(&connection, &config, unix_now());
         witness_scan_tick(&connection, &mut witness_pacer);
         let tick = run_tick_with_timing(
@@ -188,34 +204,26 @@ pub(crate) fn run_loop(
             &mut target_tips,
             &slowest_claim_ms,
         );
-        storage_fault_wiring::observe_tick(&tick, &config);
-        if let Err(error) = tick {
-            eprintln!("Core tick failed: {error}");
-        }
+        keep_running("tick", tick, &mut round);
         let elapsed = tick_elapsed(started, &config);
         slow_tick_streak = next_slow_tick_streak(slow_tick_streak, elapsed);
-        let slot_usage = thala_store::facts::load_slot_usage(&connection).map_err(store_error)?;
-        let stats = TickStatsView {
-            last_tick_ms: duration_millis(elapsed),
-            slowest_claim_ms: slowest_claim_ms.get(),
-            open_claims: u32::try_from(
-                thala_store::facts::load_open_claims(&connection)
-                    .map_err(store_error)?
-                    .len(),
-            )
-            .unwrap_or(u32::MAX),
-            live_jobs: slot_usage.launched_global,
-            live_worktrees: slot_usage.live_worktrees,
-            tick_unix: unix_now(),
+        let written = tick_stats(
+            &connection,
+            elapsed,
+            slowest_claim_ms.get(),
             slow_tick_streak,
-        };
-        write_json_atomic(&tick_path, &stats)?;
+        )
+        .and_then(|stats| write_tick_stats(&tick_path, &stats, &config));
+        keep_running("tick report", written, &mut round);
         config.report_repos(crate::repo_reload::CORE_REPOS);
+        let current_data_version =
+            keep_running("data version query", data_version(&connection), &mut round)
+                .unwrap_or(previous_data_version);
+        storage_fault_wiring::observe_tick(&round, &config);
         if stop_requested(&config.paths.state_dir) {
             break;
         }
 
-        let current_data_version = data_version(&connection)?;
         if current_data_version != previous_data_version && immediate_rounds < 8 {
             previous_data_version = current_data_version;
             immediate_rounds += 1;
@@ -228,6 +236,53 @@ pub(crate) fn run_loop(
         }
     }
     Ok(())
+}
+
+/// 印出這一步的錯誤並記入本輪結果，讓迴圈繼續。一輪只回報一個錯誤，儲存類優先。
+fn keep_running<T>(step: &str, result: io::Result<T>, round: &mut io::Result<()>) -> Option<T> {
+    let error = match result {
+        Ok(value) => return Some(value),
+        Err(error) => error,
+    };
+    eprintln!("Core {step} failed: {error}");
+    let storage = |error: &io::Error| crate::storage_fault::classify_io(error).is_some();
+    if !round.as_ref().is_err_and(storage) {
+        *round = Err(error);
+    }
+    None
+}
+
+fn tick_stats(
+    connection: &Connection,
+    elapsed: Duration,
+    slowest_claim_ms: u64,
+    slow_tick_streak: u32,
+) -> io::Result<TickStatsView> {
+    let slot_usage = thala_store::facts::load_slot_usage(connection).map_err(store_error)?;
+    let open_claims = thala_store::facts::load_open_claims(connection).map_err(store_error)?;
+    Ok(TickStatsView {
+        last_tick_ms: duration_millis(elapsed),
+        slowest_claim_ms,
+        open_claims: u32::try_from(open_claims.len()).unwrap_or(u32::MAX),
+        live_jobs: slot_usage.launched_global,
+        live_worktrees: slot_usage.live_worktrees,
+        tick_unix: unix_now(),
+        slow_tick_streak,
+    })
+}
+
+fn write_tick_stats(path: &Path, stats: &TickStatsView, _config: &DaemonConfig) -> io::Result<()> {
+    // 測試以檔案內容指定 OS 錯誤碼，檔案移除後恢復正常寫入。
+    #[cfg(feature = "test-support")]
+    if let Some(code) = _config
+        .inherited_env
+        .get("THALA_TEST_CORE_TICK_WRITE_ERROR")
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| text.trim().parse().ok())
+    {
+        return Err(io::Error::from_raw_os_error(code));
+    }
+    write_json_atomic(path, stats)
 }
 
 /// Sleeps for `duration` in short slices and returns `true` as soon as a stop request is seen.
@@ -1132,6 +1187,20 @@ fn process_claim(
     }
     let mut view =
         thala_domain::projection::derived_view_for(&effective_step, &facts, &facts.workflow, now);
+    for (action, label) in effective_step
+        .actions()
+        .iter()
+        .zip(&mut view.rendered.actions)
+    {
+        if matches!(
+            action,
+            NextAction::AskMainAgent(thala_domain::next_step::Question::FinalApproval(_))
+        ) {
+            if let Some(note) = thala_domain::review::deferred_note(&facts) {
+                label.push_str(&crate::feedback::scrub(&note, &BTreeMap::new()));
+            }
+        }
+    }
     if effective_step
         .trace
         .removed

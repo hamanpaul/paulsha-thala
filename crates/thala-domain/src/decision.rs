@@ -78,6 +78,35 @@ pub enum DecisionKind {
         finding: String,
         disposition: FindingDisposition,
     },
+    /// 附說明的 finding 處置。資料庫的 kind 欄位沿用 `finding_disposition_override`。
+    FindingRuling(FindingRulingRecord),
+}
+
+/// 主 agent 對一筆 finding 的裁定。`note` 會帶進後續 builder 與 reviewer 的輸入。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FindingRulingRecord {
+    pub evidence: EvidenceId,
+    pub finding: String,
+    pub disposition: FindingDisposition,
+    pub note: NonEmptyString,
+}
+
+impl DecisionKind {
+    /// 主 agent 對某筆 finding 的處置，不論有沒有附說明。
+    pub fn finding_disposition(&self) -> Option<(&EvidenceId, &str, &FindingDisposition)> {
+        match self {
+            Self::FindingDispositionOverride {
+                evidence,
+                finding,
+                disposition,
+            } => Some((evidence, finding, disposition)),
+            Self::FindingRuling(ruling) => {
+                Some((&ruling.evidence, &ruling.finding, &ruling.disposition))
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,14 +119,44 @@ pub enum DecisionOrigin {
     ManualRecovery,
 }
 
+/// 不認得的欄位必須拒絕，否則主 agent 附上的內容會被默默捨棄。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum AnswerRecord {
     Approve,
-    Reject { reason: NonEmptyString },
-    Select { candidate: CandidateId },
-    Disposition { disposition: FindingDisposition },
+    Reject {
+        reason: NonEmptyString,
+    },
+    Select {
+        candidate: CandidateId,
+    },
+    Disposition {
+        #[serde(deserialize_with = "complete_disposition")]
+        disposition: FindingDisposition,
+    },
+    /// 與 `Disposition` 相同，另附裁定說明。
+    Ruling {
+        #[serde(deserialize_with = "complete_disposition")]
+        disposition: FindingDisposition,
+        note: NonEmptyString,
+    },
     Retry(crate::retry::RetryAnswerRecord),
+}
+
+/// `FindingDisposition` 也用來解析 reviewer 輸出，那裡容許多餘的鍵。主 agent 的回答則要整份保留。
+fn complete_disposition<'de, D>(deserializer: D) -> Result<FindingDisposition, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+    let value = serde_json::Value::deserialize(deserializer)?;
+    let parsed = FindingDisposition::deserialize(&value).map_err(D::Error::custom)?;
+    if serde_json::to_value(&parsed).map_err(D::Error::custom)? != value {
+        return Err(D::Error::custom(format!(
+            "disposition 含有不認得的欄位：收到 {value}"
+        )));
+    }
+    Ok(parsed)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -311,25 +370,27 @@ pub fn decision_for_answer(
                         },
                     ..
                 },
-                AnswerRecord::Disposition { disposition },
-            ) => Ok(DecisionKind::FindingDispositionOverride {
-                evidence: evidence.clone(),
-                finding: finding.clone(),
-                disposition: disposition.clone(),
-            }),
+                AnswerRecord::Disposition { disposition }
+                | AnswerRecord::Ruling { disposition, .. },
+            ) => Ok(finding_decision(
+                evidence,
+                finding.clone(),
+                disposition,
+                answer,
+            )),
             // M5 出關 P1（B-06，issue #41）：spec_issue 以 Disposition 回答，覆寫該 evidence 中仍為
             // SpecIssue 的第一筆 finding；回答本身是 SpecIssue 或已無 SpecIssue 時不寫 decision。
-            (Q::ApproveSpecChange { evidence }, AnswerRecord::Disposition { disposition }) => {
+            (
+                Q::ApproveSpecChange { evidence },
+                AnswerRecord::Disposition { disposition }
+                | AnswerRecord::Ruling { disposition, .. },
+            ) => {
                 if *disposition == FindingDisposition::SpecIssue {
                     return Err(AnswerError::AnswerNotApplicable);
                 }
                 let finding = crate::next_step::first_spec_issue_finding(facts, evidence)
                     .ok_or(AnswerError::AnswerNotApplicable)?;
-                Ok(DecisionKind::FindingDispositionOverride {
-                    evidence: evidence.clone(),
-                    finding,
-                    disposition: disposition.clone(),
-                })
+                Ok(finding_decision(evidence, finding, disposition, answer))
             }
             (
                 Q::ApproveSpecChange { .. }
@@ -338,6 +399,28 @@ pub fn decision_for_answer(
                 AnswerRecord::Approve,
             ) => Err(AnswerError::Unsupported),
             _ => Err(AnswerError::AnswerNotApplicable),
+        },
+    }
+}
+
+fn finding_decision(
+    evidence: &EvidenceId,
+    finding: String,
+    disposition: &FindingDisposition,
+    answer: &AnswerRecord,
+) -> DecisionKind {
+    let (evidence, disposition) = (evidence.clone(), disposition.clone());
+    match answer {
+        AnswerRecord::Ruling { note, .. } => DecisionKind::FindingRuling(FindingRulingRecord {
+            evidence,
+            finding,
+            disposition,
+            note: note.clone(),
+        }),
+        _ => DecisionKind::FindingDispositionOverride {
+            evidence,
+            finding,
+            disposition,
         },
     }
 }

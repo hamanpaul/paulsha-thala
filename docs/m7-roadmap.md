@@ -6,6 +6,16 @@ M7 的第一項是多 repo，已隨 0.0.4 發版。這裡只列還沒做完的�
 - S、M、L 是估計規模。
 - 每個 plan 都要為 machine gate 驗收新增持久的自動化測試。
 
+## M7 接下來的順序
+
+owner 於 2026-12-31 決定 M7 只留下會卡住 claim 或一直耗用額度的項目，依序處理。
+
+1. #122：輪換式登入憑證約 10 天失效。
+2. 完成後，評估 JEV 自動判斷要不要留在 M7。
+3. 跨主機管理：在一台主機查看與管理其他主機的 Thala。範圍待 owner 決定。
+
+其餘項目延後，不擋 M7 出關，包含 Hippo、PatchMUD、進階工作流程、完整成本分析、Windows 完整端到端、新 provider、自我升級與多 UID。
+
 ## 需要 owner 裁決
 
 | 題目 | 選項、影響與建議 |
@@ -32,8 +42,8 @@ M7 的第一項是多 repo，已隨 0.0.4 發版。這裡只列還沒做完的�
 | 受控主機多 UID | unclear；是否有需求待 owner 裁決。 |
 | paulshaclaw／monitor 深化 | partial；深化項目未定義，寫入類整合不做。 |
 | M7 出關：多 repo 互不干擾，共享 global agent／quota／budget | 直接部署見 `m7_repo_queue`、`m7_repo_resources`、`m7_repo_fairness` 和 `m7_repo_upgrade` 測試。 |
-| M7 出關：每個 JEV 判斷點獨立 qualification 與持續 audit | open；逐點建立資格與稽核。 |
-| M7 出關：所有新 provider 通過 C5／C6 | unclear；新增 provider 時才能判定。 |
+| JEV：每個判斷點獨立 qualification 與持續 audit | open；逐點建立資格與稽核。是否列入 M7 出關，待 #122 完成後評估。 |
+| 延後：所有新 provider 通過 C5／C6 | unclear；新增 provider 時才能判定。 |
 | M7 出關：C1～C9 持續 regression green | partial；穩定全綠，root 測試被 skip 部分需單測。 |
 | M7 限制 | fixed；不做 distributed Core、leader election、shared DB 或第二套 runtime state machine。 |
 | M8 遠端 job 與 candidate 傳遞 | open；整項未開始。 |
@@ -51,13 +61,9 @@ M7 的第一項是多 repo，已隨 0.0.4 發版。這裡只列還沒做完的�
 
 | 主題／編號 | 狀態、規模、剩餘工作；重複或一起做 |
 |---|---|
-| 控制流程 #26 | open L；收斂規則、超限 medium 帳本、檢查放寬斷言、planner 規則衝突均未做。 |
 | 控制流程 #46 | partial；builder 已能回報 spec 衝突，缺前置可行性調查與退回規劃。 |
-| 控制流程 #118 | open；審查只要求改 commit 訊息時仍形成不了新 candidate。 |
-| 控制流程 #189 | open；主 agent 的裁定傳不到 builder，修訂 spec 後會反覆規劃。 |
 | 控制流程 偵測原地打轉 | partial M；缺依輸出或 diff 重複判定，只有限於衝突修補及次數上限。 |
 | 控制流程 修 bug 類 plan 根因欄位 | open M；Plan schema、planner 契約及審查須增加根因欄位。 |
-| 控制流程 修訂 spec 後無限重新規劃 | unclear S；實測 plan 失效至重新規劃是否有界。 |
 | 控制流程 無變更卻回報完成 | partial S；首次空 commit 不攔，理由不具體且不帶進下次 prompt。 |
 | 控制流程 reviewer 要求審查後才產生的 gate 證據 | unclear M；實測死結，決定不要求或 Core 補跑 gate。 |
 | 控制流程 candidate 修改規格原則或放寬 lint、gate | partial M；缺原則條文與 lint 變更偵測及升級主 agent。 |
@@ -65,8 +71,7 @@ M7 的第一項是多 repo，已隨 0.0.4 發版。這裡只列還沒做完的�
 | CLI #10 | open M；失敗刪除本次 generation，只保留有 .complete 者並保護 current。 |
 | CLI #12 | open S；CLI 加 previous_registered／previous_hint，wire 不變並測兩情況；一起 #13。 |
 | CLI #13 | open M；consider_image 依 symlink、DB current、None 決定來源，禁止 from==to 並測三情況；一起 #12。 |
-| CLI #14 | open M；增加 WriteLockTimeout、映射訊息並排除 storage_fault；一起 #16。 |
-| CLI #16 | open L；tick 外步驟同一觀察點，儲存故障上閂退避，其他重試，補 ENOSPC 整合測試。 |
+| CLI #14 | open M；增加 WriteLockTimeout、映射訊息並排除 storage_fault。 |
 | CLI #20 | open S；metadata 限一般檔與 4 MiB，以限額加一讀取，錯誤退出 2，測四呼叫點。 |
 | 驗證 #17 | partial M；補 test-support clippy、windows-test-support、crash-points gate，對齊註解並測 CI／gates 命令一致；一起 #42。 |
 | 驗證 #18 | open M；scan-final 接收 host 輸出位元組，在容器比對 seen-values，限制大小並 fail-closed。 |
@@ -101,7 +106,7 @@ M7 的第一項是多 repo，已隨 0.0.4 發版。這裡只列還沒做完的�
 | 營運 子 claim 等待父整合告警 | open S；新增等待起點、門檻及告警。 |
 | 營運 CHANGELOG 並行衝突 | partial S；CLAUDE.md 仍要求同步修改 Unreleased，與片段機制衝突；刪除兩條要求需另行處理。 |
 | 量測 pair-run 自動化 | partial M；缺批次及自動配對排程。 |
-| 量測 修訂 spec 命令分類 | open S；加入 revise-spec／revise-authorization，銜接核准 spec 變更回答。 |
+| 量測 修訂 spec 命令分類 | open S；加入 revise-spec／revise-authorization，銜接核准 spec 變更與附說明的裁定。 |
 | 量測 取樣工具自我測試 | unclear S；確認是執行期自檢或更多測試。 |
 | 量測 判斷服務四個相鄰缺陷 | unclear M；回查 m6-backlog 原文。 |
 | 量測 成本、重工及介入後續 | unclear M；需要明確後續清單。 |

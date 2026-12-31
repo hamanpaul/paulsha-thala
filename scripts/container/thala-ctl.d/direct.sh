@@ -13,7 +13,8 @@
 # thala_ctl_runtime_upgrade_record write <previous_runtime> <runtime> <image> <image_id> <backup> <previous_release> <drain_owned> <drain_opened_seq> <force> <created_unix>：前六項為字串，drain_owned、force 為 true／false，序號及時間為非負整數。
 # thala_ctl_runtime_upgrade_record get <欄位>：僅接受上述十個欄位；不存在、格式錯誤或缺欄位回傳非 0。
 # thala_ctl_runtime_upgrade_record consume：封存紀錄，成功回傳 0；檔案不存在或封存失敗回傳非 0。
-thala_ctl_is_direct() { [[ "${THALA_DEPLOYMENT:-container}" == direct ]]; }
+# 單一帳號容器沿用同一套布局與流程，差異集中在 shared.sh。
+thala_ctl_is_direct() { [[ "${THALA_DEPLOYMENT:-container}" == direct ]] || thala_ctl_is_shared; }
 
 thala_ctl_direct_require_env() {
   local name
@@ -44,7 +45,15 @@ except (OSError, ValueError, KeyError, TypeError):
 PY
 }
 
-thala_ctl_direct_systemctl() { systemctl --user "$@"; }
+thala_ctl_direct_systemctl() {
+  if thala_ctl_is_shared; then thala_ctl_shared_systemctl "$@"; else systemctl --user "$@"; fi
+}
+
+# 直接部署在主機執行程式；單一帳號容器在執行中的容器內執行，已停止時改用一次性容器。
+thala_ctl_direct_program() {
+  if ! thala_ctl_is_shared; then "$@"; return; fi
+  if thala_ctl_container_running; then docker exec "$(thala_ctl_shared_name)" "$@"; else thala_ctl_shared_run '' "$@"; fi
+}
 
 thala_ctl_direct_export_script() {
   if [[ -n "${THALA_DIRECT_EXPORT_SCRIPT:-}" ]]; then
@@ -74,6 +83,10 @@ thala_ctl_runtime_export() {
   id=$(docker image inspect --format '{{.Id}}' "$1") || return
   [[ "$id" =~ ^sha256:([0-9a-f]{64})$ ]] || { echo 'image Id 格式不符' >&2; return 1; }
   build="img-${BASH_REMATCH[1]:0:16}"
+  if thala_ctl_is_shared; then
+    thala_ctl_shared_export "$id" "$build" && printf '%s\n' "$build"
+    return
+  fi
   script=$(thala_ctl_direct_export_script) || return
   # 保留結尾換行，才能檢查完整 stdout。
   output=$(python3 -I "$script" export --image "$1" --runtimes-dir "$THALA_DIRECT_RUNTIMES"; rc=$?; printf '\001'; exit "$rc") || return
@@ -103,8 +116,13 @@ thala_ctl_runtime_current() {
 
 thala_ctl_runtime_validate() {
   local dir="$THALA_DIRECT_RUNTIMES/$1" file
+  local -a programs=(thala/bin/thala thala/bin/thala-core)
   [[ "$1" =~ ^img-[0-9a-f]{16}$ ]] || return 1
-  for file in export.json thala/bin/thala thala/bin/thala-core thala/builtin-release/manifest.json thala/harness-versions.json; do
+  if thala_ctl_is_shared; then
+    programs=()
+    docker image inspect "$(thala_ctl_shared_image "$1")" >/dev/null 2>&1 || return 1
+  fi
+  for file in export.json "${programs[@]}" thala/builtin-release/manifest.json thala/harness-versions.json; do
     [[ -f "$dir/$file" ]] || return 1
   done
   python3 -I - "$dir/export.json" <<'PYCODE'
@@ -201,6 +219,7 @@ PYCODE
 thala_ctl_direct_systemctl_until() {
   local remaining=$((stop_deadline - SECONDS))
   (( remaining > 0 )) || return 1
+  if thala_ctl_is_shared; then thala_ctl_shared_systemctl "$@"; return; fi
   timeout --kill-after=1s "${remaining}s" systemctl --user "$@"
 }
 

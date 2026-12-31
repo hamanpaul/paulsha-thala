@@ -90,7 +90,7 @@ def main(config, run_dir, runtimes, previous, runtime):
     paths = {
         "/__data__/": Path(installed["paths"]["state_dir"]).parent,
         "/__run__/": Path(run_dir),
-        "/__program__/": root / "current",
+        "/__program__/": Path(installed["paths"].get("program_root", root / "current/thala")).parent,
     }
 
     def expand(fields):

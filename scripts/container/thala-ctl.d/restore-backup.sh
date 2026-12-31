@@ -50,11 +50,17 @@ thala_ctl_direct_restore_backup() {
   else
     root=$(thala_ctl_config_value paths.program_root) || { echo 'FAILED 無法讀取程式根目錄' >&2; return 4; }
   fi
-  if [[ "$root" != /* || ! -x "$root/bin/thala" || ! -f "$root/bin/thala" ]]; then
+  if ! thala_ctl_is_shared && [[ "$root" != /* || ! -x "$root/bin/thala" || ! -f "$root/bin/thala" ]]; then
     echo 'REFUSED 還原程式根目錄無效' >&2; return 3
   fi
   state_dir=$(thala_ctl_config_value paths.state_dir) || { echo 'FAILED 無法讀取狀態目錄' >&2; return 4; }
-  output=$(env THALA_CONFIG="$THALA_DIRECT_CONFIG" THALA_RUN_DIR="$THALA_DIRECT_RUN_DIR" PATH="$root/bin:$PATH" LANG="${LANG:-C.UTF-8}" USER="${USER:-operator}" "$root/bin/thala" volume restore-backup "$state_dir/backups/$backup" "${accept[@]}" 2>&1) || rc=$?
+  if thala_ctl_is_shared; then
+    # 退回時指定的是舊 runtime，其餘使用 current。
+    root="${THALA_RESTORE_PROGRAM_ROOT:-current/thala}"; root="${root%/thala}"
+    output=$(thala_ctl_shared_run "${root##*/}" /opt/thala/bin/thala volume restore-backup "$state_dir/backups/$backup" "${accept[@]}" 2>&1) || rc=$?
+  else
+    output=$(env THALA_CONFIG="$THALA_DIRECT_CONFIG" THALA_RUN_DIR="$THALA_DIRECT_RUN_DIR" PATH="$root/bin:$PATH" LANG="${LANG:-C.UTF-8}" USER="${USER:-operator}" "$root/bin/thala" volume restore-backup "$state_dir/backups/$backup" "${accept[@]}" 2>&1) || rc=$?
+  fi
   case "$rc" in
     0) echo 'OK 備份已還原' ;;
     3) echo 'REFUSED 備份還原遭拒絕' >&2 ;;

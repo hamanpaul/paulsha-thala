@@ -472,7 +472,9 @@ thala_ctl_verify_image_contract() {
   if ! labels="$(docker image inspect --format '{{json .Config.Labels}}' "$image" 2>/dev/null)"; then
     printf 'FAILED 無法讀取 image label\n' >&2; return 4
   fi
-  if ! info="$(docker run --rm --network none --read-only --entrypoint /opt/thala/bin/thala-daemon "$image" --build-info 2>/dev/null)"; then
+  local -a identity=()
+  ! thala_ctl_is_shared || identity=(--user "$(id -u):$(id -g)" --cap-drop=ALL --security-opt no-new-privileges)
+  if ! info="$(docker run --rm --network none --read-only "${identity[@]}" --entrypoint /opt/thala/bin/thala-daemon "$image" --build-info 2>/dev/null)"; then
     printf 'FAILED 無法讀取 image binary 契約\n' >&2; return 4
   fi
   if [[ -n "$previous" && "$image" == "$previous" ]] && legacy="$(python3 -I -c '

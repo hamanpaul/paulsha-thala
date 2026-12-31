@@ -47,7 +47,7 @@ echo -- >> '{0}/docker'
 case "$1" in
   ps) [ ! -e '{0}/down' ] || exit 1; [ ! -s '{0}/state' ] || printf '%s|%s\n' "$(cat '{0}/state')" "$(cat '{0}/owner')" ;;
   run) case "$*" in *" -d "*) echo running > '{0}/state' ;; esac; [ "$2" != --rm ] || exit 100 ;;
-  exec) for arg in "$@"; do case "$arg" in */.inbox-*) cp "$arg" '{0}/received' ;; esac; done; exit 100 ;;
+  exec) for arg in "$@"; do case "$arg" in */.inbox-*) cp "${{arg#--file=}}" '{0}/received' ;; esac; done; exit 100 ;;
 esac
 "#,
             root.display()
@@ -116,12 +116,19 @@ fn running_container_receives_copies_of_host_files_and_leaves_nothing_behind() {
     let f = fixture("running\n");
     let request = f.tmp.path().join("request.json");
     fs::write(&request, "{\"claim\":\"a\"}").unwrap();
-    let out = run(&f, &["exec", "submit", "--file", request.to_str().unwrap()]);
-    assert!(out.status.success(), "{out:?}");
-    assert_eq!(
-        fs::read_to_string(f.tmp.path().join("received")).unwrap(),
-        "{\"claim\":\"a\"}"
-    );
+    let joined = format!("--file={}", request.display());
+    for args in [
+        &["exec", "submit", "--file", request.to_str().unwrap()][..],
+        &["exec", "submit", &joined][..],
+    ] {
+        let _ = fs::remove_file(f.tmp.path().join("received"));
+        let out = run(&f, args);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            fs::read_to_string(f.tmp.path().join("received")).unwrap(),
+            "{\"claim\":\"a\"}"
+        );
+    }
     let calls = docker(&f);
     let submit = calls
         .iter()
@@ -332,11 +339,11 @@ fn environment_file_requires_every_data_path_under_one_directory() {
     let root = dir.path();
     fs::create_dir(root.join("config")).unwrap();
     let config = root.join("config/daemon.json");
-    let write = |git: &str| {
+    let write = |git: &str, extra: &str| {
         fs::write(
             &config,
             format!(
-                r#"{{"deployment":"local","same_uid_execution_enabled":true,"managed_release":true,"paths":{{"program_root":"/opt/thala","credential_cache_dir":"/run/thala/cred","state_dir":"{0}/data/state","import_quarantine_root":"{git}"}}}}"#,
+                r#"{{"deployment":"local","same_uid_execution_enabled":true,"managed_release":true,"paths":{{"program_root":"/opt/thala","credential_cache_dir":"/run/thala/cred","state_dir":"{0}/data/state","import_quarantine_root":"{git}"}}{extra}}}"#,
                 root.display()
             ),
         )
@@ -357,10 +364,26 @@ fn environment_file_requires_every_data_path_under_one_directory() {
             .output()
             .unwrap()
     };
-    let refused = write("/srv/elsewhere");
+    let refused = write("/srv/elsewhere", "");
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("import_quarantine_root"));
-    let accepted = write(&format!("{}/data/git/import", root.display()));
+    let inside = format!("{}/data/git/import", root.display());
+    for (extra, name) in [
+        (r#","repo_dir":"/srv/one""#, "repo_dir"),
+        (
+            r#","repos":[{"repo_id":"team/beta","repo_dir":"/srv/two"}]"#,
+            "repos.team/beta",
+        ),
+        (
+            r#","monitor_consumer":{"endpoint":"/run/other/monitor.sock"}"#,
+            "monitor_consumer.endpoint",
+        ),
+    ] {
+        let refused = write(&inside, extra);
+        assert!(!refused.status.success(), "{name}");
+        assert!(String::from_utf8_lossy(&refused.stderr).contains(name));
+    }
+    let accepted = write(&inside, "");
     assert!(accepted.status.success(), "{accepted:?}");
     // ctl.env 會由主機執行，不可放在掛進容器的目錄。
     let env = fs::read_to_string(root.join("ctl.env")).unwrap();

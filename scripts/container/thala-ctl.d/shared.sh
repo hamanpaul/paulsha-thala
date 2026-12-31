@@ -114,7 +114,8 @@ thala_ctl_shared_export() {
   mkdir -p -- "$root" && staging="$(mktemp -d -- "$root/.staging-XXXXXX")" || return
   # 較早的 image 沒有直接部署的出貨預設，設定比對會改用容器預設。
   # shellcheck disable=SC2016
-  if docker run --rm --network none --read-only --entrypoint sh "$id" \
+  THALA_DOCKER_NETWORK="" thala_ctl_run_args
+  if docker run --rm --network none "${THALA_CTL_RUN_ARGS[@]}" --entrypoint sh "$id" \
       -c 'cd /opt && exec tar -cf - thala/builtin-release thala/harness-versions.json thala/daemon*.json' \
       | tar -x --no-same-owner -C "$staging" \
     && printf '{"Id": "%s"}\n' "$id" > "$staging/export.json" \
@@ -126,11 +127,15 @@ thala_ctl_shared_export() {
 # 容器看不到主機上的其他檔案。把參數指定的檔案或 repo 複製到資料目錄，命令結束後刪除。
 # 設定 THALA_CTL_SHARED_COMMAND 與 THALA_CTL_SHARED_INBOX。
 thala_ctl_shared_import() {
-  local state previous="" arg source index=0 target
+  local state previous="" arg source option index=0 target
   local -a args=("$@")
   THALA_CTL_SHARED_COMMAND=("$@"); THALA_CTL_SHARED_INBOX=""
   for arg in "${args[@]}"; do
-    source=""
+    source="" option=""
+    # 選項與路徑可分開寫，也可用等號連接。
+    case "$arg" in
+      --file=*|--answer=*|--forge-config=*) option="${arg%%=*}="; previous="${arg%%=*}"; arg="${arg#*=}" ;;
+    esac
     case "$previous" in
       --file|--answer|--forge-config) [[ ! -f "$arg" ]] || source=file ;;
       --repo|--target-branch|--branch|--timeout|--config) ;;
@@ -151,7 +156,7 @@ thala_ctl_shared_import() {
       else
         cp -- "$arg" "$target" || return 1
       fi
-      THALA_CTL_SHARED_COMMAND[index]="$target"
+      THALA_CTL_SHARED_COMMAND[index]="$option$target"
     fi
     previous="$arg"; index=$((index + 1))
   done

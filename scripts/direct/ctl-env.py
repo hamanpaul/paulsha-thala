@@ -48,7 +48,7 @@ def build(args, uid):
         if paths.get(key) != expected:
             fail("daemon.json paths." + key + " 不符")
     if args.container:
-        check_container_paths(args.config, paths)
+        check_container_paths(args.config, config)
         return environment(args, "container-shared", unit, run_dir)
     result = subprocess.run([args.systemctl, "--user", "show", "-p", "LoadState", "-p", "Environment", unit], capture_output=True, text=True, check=False)
     if result.returncode:
@@ -71,16 +71,22 @@ def build(args, uid):
     return environment(args, "direct", unit, run_dir)
 
 
-def check_container_paths(config, paths):
+def check_container_paths(path, config):
     # 只有設定目錄與資料目錄會掛進容器，其他路徑在容器內不存在。
+    paths = config["paths"]
     data = os.path.dirname(str(paths.get("state_dir", "")))
-    outside = [key for key, value in paths.items()
-               if key not in ("program_root", "credential_cache_dir") and not str(value).startswith(data + "/")]
+    used = {key: value for key, value in paths.items() if key not in ("program_root", "credential_cache_dir")}
+    used["repo_dir"] = config.get("repo_dir")
+    used["monitor_consumer.endpoint"] = (config.get("monitor_consumer") or {}).get("endpoint")
+    for repo in config.get("repos") or []:
+        used["repos." + str(repo.get("repo_id"))] = repo.get("repo_dir")
+    outside = [key for key, value in used.items()
+               if value and not os.path.normpath(str(value)).startswith(data + "/")]
     if not data.startswith("/") or data == "/" or outside:
         fail("daemon.json 的資料路徑必須在同一個目錄下: " + ", ".join(outside))
     if not re.fullmatch(r"/[A-Za-z0-9._/@+-]+", data):
         fail("資料目錄路徑格式不符")
-    root = os.path.dirname(config)
+    root = os.path.dirname(path)
     if os.path.basename(root) != "config":
         fail("daemon.json 必須放在專用的 config 目錄，例如 C/config/daemon.json")
     if os.path.commonpath([root, data]) in (root, data):

@@ -273,7 +273,8 @@ const COMMANDS: &[&str] = &[
     "reload",
     "init-reset",
     "exec",
-    "exec-root",
+    "pause",
+    "resume",
     "health",
     "logs",
     "sync-creds",
@@ -282,11 +283,13 @@ const COMMANDS: &[&str] = &[
     "volume-key",
     "disk-guard",
     "doctor",
-    "replace",
     "restore-backup",
-    "advance-target",
+    "exec-root",
+    "replace",
     "upgrade-image",
     "rollback-image",
+    "advance-target",
+    "m5",
 ];
 
 // F-CTL2：首行結論、退出碼 0/2/3/4/5、--help 集合等於 §3.5。

@@ -6,10 +6,11 @@ set -uo pipefail
 old="${1:?需要 image}"; new="${2:-}"
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 [[ "$(id -u)" != 0 ]] || { echo '請用一般帳號執行' >&2; exit 2; }
-work="$(mktemp -d /tmp/thala-shared.XXXXXX)"; config="$work/config"; data="$work/data"; runtimes="$work/runtimes"
-instance="ci-$$"; container="thala-$instance"; derived=""; failed=0
+work="$(mktemp -d /tmp/thala-shared.XXXXXX)"; host="$work/host"; config="$host/config"; data="$work/data"; runtimes="$work/runtimes"
+instance="ci-$$"; container="thala-$instance"; derived=""; broken="thala-shared-broken:$instance"; failed=0
 cleanup() {
   docker rm -f "$container" >/dev/null 2>&1
+  docker rmi "$broken" >/dev/null 2>&1
   [[ -z "$derived" ]] || docker rmi "$derived" >/dev/null 2>&1
   chmod -R u+w "$work" 2>/dev/null; rm -rf -- "$work"
 }
@@ -18,6 +19,14 @@ if [[ -z "$new" ]]; then
   derived="thala-shared-next:$instance"; new="$derived"
   printf 'FROM %s\nLABEL thala.test-next=1\n' "$old" | docker build -q -t "$derived" - >/dev/null || exit 1
 fi
+
+# 契約檢查會通過、但服務無法啟動的 image。
+docker build -q -t "$broken" - >/dev/null <<DOCKERFILE || exit 1
+FROM $old
+RUN mv /opt/thala/bin/thala-daemon /opt/thala/bin/thala-daemon.real && \\
+  printf '#!/bin/sh\\n[ "\$1" = --build-info ] || { echo unusable-version >&2; exit 1; }\\nexec /opt/thala/bin/thala-daemon.real "\$@"\\n' > /opt/thala/bin/thala-daemon && \\
+  chmod 0555 /opt/thala/bin/thala-daemon
+DOCKERFILE
 
 out=""
 expect() { # <退出碼> <說明> <命令...>
@@ -38,12 +47,12 @@ loaded() { # 等 daemon 與 Core 都載入 beta
   return 1
 }
 
-umask 077; mkdir "$config" "$data" "$runtimes"
+umask 077; mkdir -p "$config" "$data" "$runtimes"
 for name in alpha beta; do git init -q -b main "$work/$name"; commit "$work/$name" one; done
 docker run --rm --entrypoint python3 "$old" /usr/share/thala/generate-default-config.py /usr/share/thala/harness /dev/stdout \
   --repo-id alpha --managed-release --same-uid-root "$data" --same-uid-run /run/thala --program-prefix /opt > "$config/daemon.json" || exit 1
 python3 -I "$repo/scripts/direct/ctl-env.py" write --container --instance "$instance" --config "$config/daemon.json" --runtimes-dir "$runtimes" || exit 1
-export THALA_HOST_ENV="$config/ctl.env" THALA_HOST_DISK_CRITICAL_GIB="${THALA_HOST_DISK_CRITICAL_GIB:-1}" THALA_HOST_DISK_HYSTERESIS_GIB=0
+export THALA_HOST_ENV="$host/ctl.env" THALA_HOST_DISK_CRITICAL_GIB="${THALA_HOST_DISK_CRITICAL_GIB:-1}" THALA_HOST_DISK_HYSTERESIS_GIB=0
 
 THALA_IMAGE="$old" expect 0 '主機與映像檢查' ctl preflight
 THALA_IMAGE="$old" expect 0 '首次安裝' ctl up --fresh
@@ -53,6 +62,8 @@ expect 0 '重新載入' ctl reload
 # shellcheck disable=SC2016
 expect 0 '一般帳號且沒有 capability' docker exec "$container" sh -c \
   '[ "$(id -u)" != 0 ] && ! grep -E "^Cap(Eff|Prm|Bnd|Amb):" /proc/self/status | grep -v 0000000000000000'
+# shellcheck disable=SC2016
+expect 0 '容器看不到 ctl.env 與操作紀錄' docker exec "$container" sh -c '[ ! -e "$1/ctl.env" ] && [ ! -e "$1/audit" ]' sh "$host"
 expect 0 '健康檢查' ctl health
 expect 0 '嚴格診斷' ctl exec doctor --strict
 expect 0 '加入主機上的第二個 repo' ctl repo add --repo team/beta --target-branch main "$work/beta"
@@ -82,13 +93,18 @@ check '重新加入後可派工' loaded
 check '增減 repo 沒有重啟容器' [ "$started" = "$(docker inspect --format '{{.State.StartedAt}}' "$container")" ]
 expect 0 '升級' ctl upgrade-runtime "$new"
 check '升級後 beta 仍可派工' loaded
-expect 0 '停止' ctl down
+expect 0 '停止升級後的版本' ctl down
 expect 0 '停止後仍可查詢' ctl exec status --json
 expect 3 '停止後不可加入 repo' ctl repo add --repo other "$work/beta"
 expect 0 '再次啟動' ctl up --resume-fresh
 expect 0 '重新啟動' ctl restart
 expect 0 '退回' ctl rollback-runtime
 check '退回後 beta 仍可派工' loaded
+THALA_HEALTH_TIMEOUT_SECS=15 expect 4 '升級到無法啟動的版本會失敗' ctl upgrade-runtime "$broken"
+expect 0 '停止無法啟動的版本' ctl down --crash
+expect 0 '從無法啟動的版本退回' ctl rollback-runtime
+check '退回後兩個 repo 仍可派工' loaded
+check '保留無法啟動時的紀錄' grep -q unusable-version "$host/previous-container.log"
 expect 0 '資料識別' ctl volume-key; check '資料識別不變' [ "$out" = "$key" ]
 backup="$(basename -- "$(find "$data/state/backups" -name 'runtime-upgrade-*.sqlite' | head -1)")"
 expect 3 '執行中拒絕還原' ctl restore-backup "$backup" --accept-loss
@@ -96,6 +112,9 @@ expect 0 '停止' ctl down
 expect 0 '還原備份' ctl restore-backup "$backup" --accept-loss
 expect 0 '還原後啟動' ctl up --resume-fresh
 expect 0 '還原後嚴格診斷' ctl exec doctor --strict
-out="$(find "$data" "$config" ! -user "$(id -u)"; find "$data" -maxdepth 1 -name '.inbox-*')"
+docker rm -f "$container" >/dev/null; docker create --name "$container" "$old" >/dev/null
+expect 4 '不動用同名的其他容器' ctl up --resume-fresh
+expect 0 '其他容器仍在' docker inspect "$container"
+out="$(find "$data" "$host" ! -user "$(id -u)"; find "$data" -maxdepth 1 -name '.inbox-*')"
 check '檔案都屬於部署帳號且沒有殘留的收件暫存' [ -z "$out" ]
 exit "$failed"

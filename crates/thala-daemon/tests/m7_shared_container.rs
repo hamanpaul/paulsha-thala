@@ -36,6 +36,8 @@ fn fixture(state: &str) -> direct_ctl::Fixture {
     .unwrap();
     std::os::unix::fs::symlink(RUNTIME, root.join("runtimes/current")).unwrap();
     fs::write(root.join("state"), state).unwrap();
+    let owner = root.join("config/daemon.json").display().to_string();
+    fs::write(root.join("owner"), owner).unwrap();
     direct_ctl::executable(
         &root.join("fakebin/docker"),
         &format!(
@@ -43,7 +45,7 @@ fn fixture(state: &str) -> direct_ctl::Fixture {
 for arg in "$@"; do printf '%s\n' "$arg"; done >> '{0}/docker'
 echo -- >> '{0}/docker'
 case "$1" in
-  inspect) [ -s '{0}/state' ] || exit 1; cat '{0}/state' ;;
+  ps) [ ! -e '{0}/down' ] || exit 1; [ ! -s '{0}/state' ] || printf '%s|%s\n' "$(cat '{0}/state')" "$(cat '{0}/owner')" ;;
   run) case "$*" in *" -d "*) echo running > '{0}/state' ;; esac; [ "$2" != --rm ] || exit 100 ;;
   exec) for arg in "$@"; do case "$arg" in */.inbox-*) cp "$arg" '{0}/received' ;; esac; done; exit 100 ;;
 esac
@@ -58,7 +60,7 @@ fn run(f: &direct_ctl::Fixture, args: &[&str]) -> Output {
     let root = f.tmp.path();
     f.command(args)
         .env("THALA_DEPLOYMENT", "container-shared")
-        .env("THALA_HOST_ROOT", root.join("config"))
+        .env("THALA_HOST_ROOT", root)
         .env("THALA_DIRECT_CONFIG", root.join("config/daemon.json"))
         .env("THALA_DIRECT_RUN_DIR", "/run/thala")
         .output()
@@ -182,6 +184,104 @@ fn local_repo_source_is_sent_as_a_bundle_but_urls_and_ids_are_unchanged() {
 }
 
 #[test]
+fn remote_names_are_not_mistaken_for_folders() {
+    let f = fixture("running\n");
+    fs::create_dir(f.tmp.path().join("origin")).unwrap();
+    let out = f
+        .command(&["sync-target", "--repo", "team/beta", "origin"])
+        .current_dir(f.tmp.path())
+        .env("THALA_DEPLOYMENT", "container-shared")
+        .env(
+            "THALA_DIRECT_CONFIG",
+            f.tmp.path().join("config/daemon.json"),
+        )
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(!f.tmp.path().join("received").exists());
+}
+
+#[test]
+fn unknown_or_foreign_container_is_never_treated_as_stopped() {
+    for case in ["down", "owner"] {
+        let f = fixture("running\n");
+        fs::write(f.tmp.path().join(case), "other").unwrap();
+        for command in ["down", "health", "up"] {
+            let args: &[&str] = match command {
+                "down" => &["down", "--crash"],
+                "up" => &["up", "--resume-fresh"],
+                _ => &["health"],
+            };
+            let out = run(&f, args);
+            assert!(!out.status.success(), "{case} {command}: {out:?}");
+        }
+        assert!(docker(&f)
+            .iter()
+            .all(|call| !["rm", "stop", "kill"].contains(&call[0].as_str())));
+        assert!(!docker(&f)
+            .iter()
+            .any(|call| call.iter().any(|arg| arg == "-d")));
+    }
+}
+
+#[test]
+fn interrupted_command_removes_the_copied_files() {
+    let f = fixture("running\n");
+    let root = f.tmp.path().to_owned();
+    let request = root.join("request.json");
+    fs::write(&request, "{}").unwrap();
+    // 容器內的命令卡住時中斷主機端的 thala-ctl。
+    let body = fs::read_to_string(root.join("fakebin/docker")).unwrap();
+    direct_ctl::executable(
+        &root.join("fakebin/docker"),
+        &body.replace("/received' ;;", "/received'; exec sleep 30 ;;"),
+    );
+    let mut child = Command::new("setsid")
+        .arg("bash")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../scripts/container/thala-ctl"
+        ))
+        .args(["exec", "submit", "--file"])
+        .arg(&request)
+        .env_clear()
+        .env("PATH", format!("{}/fakebin:/usr/bin:/bin", root.display()))
+        .env("HOME", &root)
+        .env("USER", "test")
+        .env("THALA_DEPLOYMENT", "container-shared")
+        .env("THALA_HOST_ROOT", &root)
+        .env("THALA_DIRECT_CONFIG", root.join("config/daemon.json"))
+        .env("THALA_DIRECT_RUN_DIR", "/run/thala")
+        .env("THALA_DIRECT_RUNTIMES", root.join("runtimes"))
+        .env("THALA_DIRECT_UNIT", "thala-test.service")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let wait = |ready: &dyn Fn() -> bool| {
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !ready() {
+            assert!(std::time::Instant::now() < limit);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    };
+    wait(&|| root.join("received").exists());
+    // 與終端機的 Ctrl-C 相同，送給整個程序群組。
+    let group = format!("-{}", child.id());
+    assert!(Command::new("kill")
+        .args(["-s", "TERM", "--", &group])
+        .status()
+        .unwrap()
+        .success());
+    child.wait().unwrap();
+    wait(&|| {
+        fs::read_dir(root.join("data"))
+            .unwrap()
+            .all(|entry| entry.unwrap().file_name() == "state")
+    });
+}
+
+#[test]
 fn commands_of_the_isolated_container_are_refused() {
     let f = fixture("running\n");
     for command in [
@@ -204,7 +304,7 @@ fn preflight_refuses_a_container_that_still_has_capabilities() {
         let out = f
             .command(&["preflight"])
             .env("THALA_DEPLOYMENT", "container-shared")
-            .env("THALA_HOST_ROOT", f.tmp.path().join("config"))
+            .env("THALA_HOST_ROOT", f.tmp.path())
             .env(
                 "THALA_DIRECT_CONFIG",
                 f.tmp.path().join("config/daemon.json"),
@@ -255,7 +355,9 @@ fn environment_file_requires_every_data_path_under_one_directory() {
     assert!(String::from_utf8_lossy(&refused.stderr).contains("import_quarantine_root"));
     let accepted = write(&format!("{}/data/git/import", root.display()));
     assert!(accepted.status.success(), "{accepted:?}");
-    let env = fs::read_to_string(root.join("config/ctl.env")).unwrap();
+    // ctl.env 會由主機執行，不可放在掛進容器的目錄。
+    let env = fs::read_to_string(root.join("ctl.env")).unwrap();
+    assert!(!root.join("config/ctl.env").exists());
     assert!(env.starts_with("THALA_DEPLOYMENT=container-shared\n"));
     assert!(env.contains("THALA_DIRECT_RUN_DIR=/run/thala\n"));
 }

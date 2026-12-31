@@ -20,7 +20,8 @@ PY
 }
 
 thala_ctl_shared_args() {
-  local state data passwd="$THALA_DIRECT_RUNTIMES/passwd" entry
+  # ctl.env 與操作紀錄留在設定目錄的上一層，不掛進容器，job 改不到主機會讀取的內容。
+  local config="${THALA_DIRECT_CONFIG%/*}" state data passwd="$THALA_DIRECT_RUNTIMES/passwd" entry
   state="$(thala_ctl_config_value paths.state_dir)" || return 1
   data="$(dirname -- "$state")"
   # 部署帳號不在 image 的帳號表。agent CLI 與 git 查不到自己的帳號時會失敗。
@@ -31,7 +32,7 @@ thala_ctl_shared_args() {
   thala_ctl_run_args
   THALA_CTL_RUN_ARGS+=(
     -e "THALA_CONFIG=$THALA_DIRECT_CONFIG" -e "THALA_RUN_DIR=$THALA_DIRECT_RUN_DIR" -e HOME=/tmp
-    --mount "type=bind,src=$THALA_HOST_ROOT,dst=$THALA_HOST_ROOT"
+    --mount "type=bind,src=$config,dst=$config"
     --mount "type=bind,src=$data,dst=$data"
     --mount "type=bind,src=$passwd,dst=/etc/passwd,readonly"
   )
@@ -45,11 +46,25 @@ thala_ctl_shared_run() {
   docker run --rm --network none "${THALA_CTL_RUN_ARGS[@]}" --entrypoint "$1" "$image" "${@:2}"
 }
 
+# 印出容器狀態，不存在時為空。Docker 沒有回應或同名容器屬於別的部署時失敗，不可當成已停止。
+thala_ctl_shared_state() {
+  local name found
+  name="$(thala_ctl_shared_name)"
+  found="$(docker ps -a --filter "name=^/$name\$" --format '{{.State}}|{{.Label "thala.config"}}')" || return 1
+  [[ -n "$found" ]] || return 0
+  if [[ "${found#*|}" != "$THALA_DIRECT_CONFIG" ]]; then
+    printf '容器 %s 屬於其他部署\n' "$name" >&2
+    return 1
+  fi
+  printf '%s\n' "${found%%|*}"
+}
+
 thala_ctl_shared_systemctl() {
   local verb="$1" name state image signal=TERM quiet=0 property=""
   shift
+  [[ "$verb" != cat ]] || return 0 # 沒有需要另外安裝的 unit。
   name="$(thala_ctl_shared_name)"
-  state="$(docker inspect --format '{{.State.Status}}' "$name" 2>/dev/null)" || state=""
+  state="$(thala_ctl_shared_state)" || { [[ "$verb" != is-active ]] || echo unknown; return 4; }
   while (($# > 0)); do
     case "$1" in
       --quiet) quiet=1 ;;
@@ -60,18 +75,22 @@ thala_ctl_shared_systemctl() {
     shift
   done
   case "$verb" in
-    cat) return 0 ;; # 沒有需要另外安裝的 unit。
     is-active)
       case "$state" in
-        running|restarting) (( quiet )) || echo active ;;
+        running) (( quiet )) || echo active ;;
+        restarting) (( quiet )) || echo activating; return 3 ;;
         paused) (( quiet )) || echo unknown; return 4 ;;
         *) (( quiet )) || echo inactive; return 3 ;;
       esac ;;
     start)
       [[ "$state" != running && "$state" != restarting ]] || return 0
       image="$(thala_ctl_shared_image)" && thala_ctl_shared_args || return 1
-      [[ -z "$state" ]] || docker rm "$name" >/dev/null || return 1
-      docker run -d --name "$name" --restart unless-stopped \
+      if [[ -n "$state" ]]; then
+        # 移除容器會連同紀錄一起刪掉，先留下來供查明上次為何停止。
+        docker logs --tail 5000 "$name" > "$THALA_HOST_ROOT/previous-container.log" 2>&1 || true
+        docker rm "$name" >/dev/null || return 1
+      fi
+      docker run -d --name "$name" --restart unless-stopped --label "thala.config=$THALA_DIRECT_CONFIG" \
         --health-cmd 'thala health --quiet; status=$?; [ "$status" -eq 0 ] || [ "$status" -eq 2 ]' \
         "${THALA_CTL_RUN_ARGS[@]}" "$image" >/dev/null ;;
     stop) [[ -z "$state" ]] || docker stop -t 60 "$name" >/dev/null ;;
@@ -116,7 +135,8 @@ thala_ctl_shared_import() {
       --file|--answer|--forge-config) [[ ! -f "$arg" ]] || source=file ;;
       --repo|--target-branch|--branch|--timeout|--config) ;;
       *)
-        if [[ "$arg" != -* && -e "$arg" ]] && { [[ "${args[0]}" == sync-target && $index -gt 0 ]] || [[ "${args[0]} ${args[1]:-}" == 'repo add' && $index -gt 1 ]]; }; then
+        # 只有含斜線的才是主機路徑，避免把 origin 之類的 remote 名稱當成同名資料夾。
+        if [[ "$arg" != -* && "$arg" == */* && -e "$arg" ]] && { [[ "${args[0]}" == sync-target && $index -gt 0 ]] || [[ "${args[0]} ${args[1]:-}" == 'repo add' && $index -gt 1 ]]; }; then
           if [[ -d "$arg" ]]; then source=repo; else source=file; fi
         fi ;;
     esac
@@ -136,3 +156,20 @@ thala_ctl_shared_import() {
     previous="$arg"; index=$((index + 1))
   done
 }
+
+# 執行 thala 指令，退出碼由 receipt 標示。以子 shell 執行，被中斷時也會刪除帶進容器的複本。
+thala_ctl_shared_exec() (
+  local receipt="$1" input="$2" count="$3" image
+  shift 3
+  local -a options=("${@:1:count}")
+  shift "$count"
+  THALA_CTL_SHARED_INBOX=""
+  trap '[[ -z "$THALA_CTL_SHARED_INBOX" ]] || rm -rf -- "$THALA_CTL_SHARED_INBOX"' EXIT
+  thala_ctl_shared_import "$@" || exit 1
+  if thala_ctl_container_running; then
+    docker exec "${options[@]}" "$(thala_ctl_shared_name)" sh -c "$receipt" thala-ctl thala "${THALA_CTL_SHARED_COMMAND[@]}" <&"$input"
+  else
+    image="$(thala_ctl_shared_image)" && THALA_DOCKER_NETWORK="" thala_ctl_shared_args || exit 1
+    docker run --rm --network none "${THALA_CTL_RUN_ARGS[@]}" "${options[@]}" --entrypoint sh "$image" -c "$receipt" thala-ctl thala "${THALA_CTL_SHARED_COMMAND[@]}" <&"$input"
+  fi
+)

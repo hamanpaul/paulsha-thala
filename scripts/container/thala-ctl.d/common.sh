@@ -223,21 +223,8 @@ thala_ctl_exec_user() {
   # shellcheck disable=SC2016
   local receipt='"$@"; status=$?; case "$status" in 0|1|2|3|4|5) exit $((100 + status));; *) exit 106;; esac'
   if thala_ctl_is_shared; then
-    local THALA_CTL_SHARED_INBOX="" name
-    local -a THALA_CTL_SHARED_COMMAND=()
-    name="$(thala_ctl_shared_name)"
-    if thala_ctl_shared_import "${command_args[@]}"; then
-      if thala_ctl_container_running; then
-        docker exec "${exec_env[@]}" "$name" sh -c "$receipt" thala-ctl thala "${THALA_CTL_SHARED_COMMAND[@]}" <&"$ops_fd" || status=$?
-      else
-        local image=""
-        if image="$(thala_ctl_shared_image)" && THALA_DOCKER_NETWORK="" thala_ctl_shared_args; then
-          docker run --rm --network none "${THALA_CTL_RUN_ARGS[@]}" "${exec_env[@]}" --entrypoint sh "$image" -c "$receipt" thala-ctl thala "${THALA_CTL_SHARED_COMMAND[@]}" <&"$ops_fd" || status=$?
-        fi
-      fi
-    fi
+    thala_ctl_shared_exec "$receipt" "$ops_fd" "${#exec_env[@]}" "${exec_env[@]}" "${command_args[@]}" || status=$?
     exec {ops_fd}<&-
-    [[ -z "$THALA_CTL_SHARED_INBOX" ]] || rm -rf -- "$THALA_CTL_SHARED_INBOX"
     if (( status >= 100 && status <= 105 )); then return "$((status - 100))"; fi
     return 4
   fi

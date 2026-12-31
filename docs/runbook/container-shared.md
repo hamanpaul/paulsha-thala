@@ -23,17 +23,19 @@ C="$HOME/.config/thala/$instance"
 D="$HOME/.local/share/thala/$instance"
 ctl="$PWD/scripts/container/thala-ctl"
 
-mkdir -p "$C" "$D/data" "$D/runtimes"
-python3 docker/generate-default-config.py crates/thala-daemon/harness "$C/daemon.json" \
+mkdir -p "$C/config" "$D/data" "$D/runtimes"
+python3 docker/generate-default-config.py crates/thala-daemon/harness "$C/config/daemon.json" \
   --repo-id app --managed-release \
   --same-uid-root "$D/data" --same-uid-run /run/thala --program-prefix /opt
-chmod 0600 "$C/daemon.json"
+chmod 0600 "$C/config/daemon.json"
 python3 scripts/direct/ctl-env.py write --container --instance "$instance" \
-  --config "$C/daemon.json" --runtimes-dir "$D/runtimes"
+  --config "$C/config/daemon.json" --runtimes-dir "$D/runtimes"
 
 export THALA_HOST_ENV="$C/ctl.env"
 THALA_IMAGE="$image" "$ctl" up --fresh
 ```
+
+只有 `$C/config` 與 `$D/data` 會掛進容器。`ctl.env` 和操作紀錄留在 `$C`，job 碰不到。
 
 `up --fresh` 會先檢查映像與容器條件，再啟動名為 `thala-<instance>` 的容器。Docker 重啟後容器會自動恢復。
 
@@ -56,7 +58,7 @@ THALA_CREDENTIAL_SOURCE="$HOME" "$ctl" sync-creds --harness claude
 "$ctl" exec intake open
 ```
 
-- **主機上的檔案會自動帶進容器。** `submit --file`、`decide --answer`、`repo add` 與 `sync-target` 可直接使用主機路徑，命令結束後會刪除暫存副本。
+- **主機上的檔案會自動帶進容器。** `submit --file`、`decide --answer`、`repo add` 與 `sync-target` 可直接使用主機路徑，命令結束後會刪除暫存副本。repo 的路徑要含 `/`，例如 `./beta`，否則會當成 remote 名稱。
 - **私有 repo 用本機 checkout 當來源。** 容器沒有主機的 Git 登入資料。先在主機更新 checkout，再執行 `sync-target --repo ID <路徑>`。以本機路徑加入的 repo，每次同步都要指定來源。
 
 ## 日常、升級與退回
@@ -68,8 +70,8 @@ THALA_CREDENTIAL_SOURCE="$HOME" "$ctl" sync-creds --harness claude
 | 升級 | `"$ctl" upgrade-runtime <新映像>` |
 | 退回上一版 | `"$ctl" rollback-runtime`，會放棄升級後寫入的資料 |
 
-升級會先排空、備份資料庫，再以新映像重建容器，檢查通過才恢復派工。退回需要舊映像，**確認新版穩定前不要刪除舊映像**。暫停、多 repo 維護與完整備份見[多 repo 操作手冊](../m7-multi-repo-upgrade.md)，其中 systemd 的步驟不適用。
+升級會先排空、備份資料庫，再以新映像重建容器，檢查通過才恢復派工。退回需要舊映像，**確認新版穩定前不要刪除舊映像**。新版起不來時，先執行 `"$ctl" down --crash`，再執行 `"$ctl" rollback-runtime`。上一個容器的紀錄會留在 `$C/previous-container.log`。暫停、多 repo 維護與完整備份見[多 repo 操作手冊](../m7-multi-repo-upgrade.md)，其中 systemd 的步驟不適用，設定目錄是 `$C/config`。
 
 ## 調整資源與網路
 
-在 `ctl.env` 加入 `THALA_MEMORY`、`THALA_PIDS_LIMIT` 或 `THALA_DOCKER_NETWORK`，再執行 `"$ctl" restart` 套用。要讓主機上的其他程式讀取狀態，把 [monitor consumer](../monitor-consumer.md) 端點設在資料目錄下，例如 `$D/data/consumer/monitor.sock`。
+在 `ctl.env` 加入 `THALA_MEMORY`、`THALA_PIDS_LIMIT` 或 `THALA_DOCKER_NETWORK`，再執行 `"$ctl" restart` 套用。重新執行 `ctl-env.py write` 會還原這個檔案。要讓主機上的其他程式讀取狀態，把 [monitor consumer](../monitor-consumer.md) 端點設在資料目錄下，例如 `$D/data/consumer/monitor.sock`。

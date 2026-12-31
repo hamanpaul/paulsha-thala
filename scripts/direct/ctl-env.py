@@ -78,13 +78,23 @@ def check_container_paths(config, paths):
                if key not in ("program_root", "credential_cache_dir") and not str(value).startswith(data + "/")]
     if not data.startswith("/") or data == "/" or outside:
         fail("daemon.json 的資料路徑必須在同一個目錄下: " + ", ".join(outside))
+    if not re.fullmatch(r"/[A-Za-z0-9._/@+-]+", data):
+        fail("資料目錄路徑格式不符")
     root = os.path.dirname(config)
+    if os.path.basename(root) != "config":
+        fail("daemon.json 必須放在專用的 config 目錄，例如 C/config/daemon.json")
     if os.path.commonpath([root, data]) in (root, data):
         fail("設定目錄與資料目錄不可互相包含")
 
 
+def host_root(args):
+    # 單一帳號容器會掛載 config 目錄，操作紀錄與 ctl.env 放在上一層。
+    directory = os.path.dirname(args.config)
+    return os.path.dirname(directory) if args.container else directory
+
+
 def environment(args, deployment, unit, run_dir):
-    return (f"THALA_DEPLOYMENT={deployment}\nTHALA_HOST_ROOT={os.path.dirname(args.config)}\n"
+    return (f"THALA_DEPLOYMENT={deployment}\nTHALA_HOST_ROOT={host_root(args)}\n"
             f"THALA_DIRECT_CONFIG={args.config}\nTHALA_DIRECT_UNIT={unit}\n"
             f"THALA_DIRECT_RUN_DIR={run_dir}\nTHALA_DIRECT_RUNTIMES={args.runtimes_dir}\n")
 
@@ -101,7 +111,7 @@ def main():
     args = parser.parse_args()
     try:
         content = build(args, os.geteuid()).encode()
-        output = args.output or os.path.join(os.path.dirname(args.config), "ctl.env")
+        output = args.output or os.path.join(host_root(args), "ctl.env")
         try:
             with open(output, "rb") as existing:
                 matches = existing.read() == content

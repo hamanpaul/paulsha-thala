@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `CLAUDE.md` 的部署說明改為可直接部署或用容器部署。
+
 ### Fixed
 
 - CI 的 `python` 工作先安裝鎖定版本的 Rust，避免臨時下載失敗造成量測工具測試偶發失敗。

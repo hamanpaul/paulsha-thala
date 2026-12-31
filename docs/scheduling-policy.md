@@ -14,7 +14,7 @@
 
 ## 目前行為
 
-策略啟用後才生效：選模（依 profile 的 tier 順序與同 tier 規則）、各訂閱的守門線（`max_used_pct`）、並行格數（`concurrency_rules`）與重選都依啟用的 revision 與 profile 判定。沒有啟用策略時以上都不生效，維持原行為。正式環境目前沒有啟用策略；`DaemonConfig.scheduling_policy` 不會自動啟用，啟用只能經 `thala scheduling apply`，停用只能經 `thala scheduling deactivate`。
+策略啟用後才生效：選模（依 profile 的 tier 順序與同 tier 規則）、各訂閱的守門線（`max_used_pct`）、並行格數（`concurrency_rules`）與重選都依啟用的 revision 與 profile 判定。沒有啟用策略時以上都不生效，維持原行為。用 `thala scheduling show` 查看該部署目前啟用的策略。`DaemonConfig.scheduling_policy` 不會自動啟用，啟用只能經 `thala scheduling apply`，停用只能經 `thala scheduling deactivate`。
 
 ## 操作
 

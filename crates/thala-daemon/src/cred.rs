@@ -83,7 +83,7 @@ fn check_same_uid_credential_source(
 ///
 /// 只用於同 UID 受管部署，job 與憑證來源本來就屬於同一帳號。來源不存在代表已撤銷，不重建。
 /// 只接受同一帳號且換新時間較晚的登入，並只更新 token 與換新時間，其餘欄位維持來源的值。
-/// 收取後的 job HOME 會再保留一小時，遠長於輪詢間隔，因此只需要在輪詢時檢查。
+/// 這種部署沒有授予紀錄，收取時不刪憑證，job HOME 會再保留一小時，因此只需要在輪詢時檢查。
 pub(crate) fn adopt_refreshed_codex_login(
     config: &crate::config::DaemonConfig,
 ) -> io::Result<bool> {
@@ -93,31 +93,30 @@ pub(crate) fn adopt_refreshed_codex_login(
     {
         return Ok(false);
     }
-    let source = Path::new(&config.paths.credential_source_dir).join("codex/auth.json");
-    let Some(current) = read_codex_login(&source)? else {
-        return Ok(false);
-    };
     let homes = match fs::read_dir(&config.paths.job_home_root) {
         Ok(homes) => homes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
     };
-    let mut newest: Option<CodexLoginRecord> = None;
+    let mut logins = Vec::new();
     for home in homes {
         // 讀不到或寫到一半的檔案留待下一次輪詢，不能擋住其他 job 的登入。
-        let Ok(Some(login)) = read_codex_login(&home?.path().join(".codex/auth.json")) else {
-            continue;
-        };
-        if login.account == current.account
-            && login.refreshed_unix
-                > newest
-                    .as_ref()
-                    .map_or(current.refreshed_unix, |value| value.refreshed_unix)
-        {
-            newest = Some(login);
+        if let Ok(Some(login)) = read_codex_login(&home?.path().join(".codex/auth.json")) {
+            logins.push(login);
         }
     }
-    let Some(mut newest) = newest else {
+    // 最後才讀來源，縮短與 sync-creds 同時更換的空檔。
+    let source = Path::new(&config.paths.credential_source_dir).join("codex/auth.json");
+    let Some(current) = read_codex_login(&source)? else {
+        return Ok(false);
+    };
+    let Some(mut newest) = logins
+        .into_iter()
+        .filter(|login| {
+            login.account == current.account && login.refreshed_unix > current.refreshed_unix
+        })
+        .max_by_key(|login| login.refreshed_unix)
+    else {
         return Ok(false);
     };
     let mut merged = current.document;

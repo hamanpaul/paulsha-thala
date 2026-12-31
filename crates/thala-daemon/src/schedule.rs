@@ -1171,6 +1171,16 @@ mod tests {
             &Path::new(&config.paths.job_home_root).join("job@1/.codex/auth.json"),
             &fresh,
         );
+        // 收取 job 時不能刪掉還沒存回的登入。
+        crate::cred_grant::revoke(
+            &connection,
+            &config,
+            &thala_domain::job::JobRef {
+                job: "job".into(),
+                attempt: 1,
+            },
+        )
+        .unwrap();
         assert!(tick(101).contains(&HarnessKind::Codex));
         for path in [
             source,

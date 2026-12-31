@@ -55,7 +55,7 @@ CODEX_HOME="$cred/codex" codex login --device-auth
 ```
 
 - **Codex：** 用上面的指令另外登入一次。之後 job 換新登入時，Thala 會在 30 秒內存回自己的憑證，不需要再同步。
-- **Claude：** 改用[長期 token](m5-claude-long-lived-token.md)，存成 `$cred/claude/.credentials.json`。
+- **Claude：** 依[長期 token 的步驟](m5-claude-long-lived-token.md)建立 `$cred/claude/.credentials.json`。
 
 ```bash
 THALA_CREDENTIAL_SOURCE="$cred" "$ctl" sync-creds --harness claude --harness codex

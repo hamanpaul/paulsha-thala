@@ -23,6 +23,7 @@
 ## 整合
 
 - 累積一批合併後，把受管分支快進到整合分支，跑完整驗證：policy、fmt、clippy（含 test-support）、Windows 交叉檢查、domain 相依、fixture、全 workspace 測試（不開 test-support）、daemon 的 test-support 測試、crash point 測試、root 模式測試。
+- 送進上游用 [`thala-ctl deliver`](../../../deliver.md)，它會依序做 preflight、PR、等 CI 與審查。停下來時依訊息處理再重跑。
 - **全綠才推備份分支**；任一步失敗就不推，先查原因。
 - 驗證耗時長、會佔住重負載資源；在沒有待核准候選時跑，或接受核准前檢查排在它後面。
 - 只在 CI 執行的部分（其他架構、image 建置與容器驗收、Windows 原生）要在出關前另外驗證。

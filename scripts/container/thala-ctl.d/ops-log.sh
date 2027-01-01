@@ -381,6 +381,7 @@ BOOLEAN_FLAGS = {
     "--reopen",
     "--accept-loss",
     "--force",
+    "--merge",
     "--cohort",
     "--evidence-draft",
     "--ops-stdin",

@@ -42,15 +42,18 @@ WITH reviews AS (
               AND r.outcome = 'completed' AND r.acceptance = 'applied')
         GROUP BY claim_id, stage_id)
     GROUP BY claim_id
+), rulings AS (
+    SELECT decision_id, claim_id FROM decisions
+    WHERE kind = 'spec_adopted' OR (origin IN ('main_agent_cli', 'manual_recovery')
+      AND kind IN ('blocked_resolved', 'finding_disposition_override'))
 ), steps AS (
     SELECT claim_id, COUNT(*) AS n FROM (
-        SELECT claim_id FROM decisions
-        WHERE kind = 'spec_adopted' OR (origin IN ('main_agent_cli', 'manual_recovery')
-          AND kind IN ('blocked_resolved', 'finding_disposition_override'))
+        SELECT claim_id FROM rulings
         UNION ALL
         SELECT claim_id FROM interventions i
-        WHERE decision_id IS NULL AND kind NOT IN
+        WHERE kind NOT IN
           ('submission', 'final_approval', 'spec_question_answer', 'unqualified_reapproval')
+          AND NOT EXISTS (SELECT 1 FROM rulings d WHERE d.decision_id = i.decision_id)
           AND NOT EXISTS (SELECT 1 FROM intervention_retractions r
                           WHERE r.intervention_id = i.intervention_id))
     WHERE claim_id IS NOT NULL GROUP BY claim_id

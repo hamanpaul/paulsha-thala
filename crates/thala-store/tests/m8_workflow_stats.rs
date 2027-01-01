@@ -379,6 +379,15 @@ fn interventions_are_rulings_revisions_and_recorded_actions() {
         .query_row("SELECT decision_id FROM decisions", [], |row| row.get(0))
         .unwrap();
     db.decide("one", "finding_disposition_override", "core", 1002);
+    db.decide("one", "final_approval", "main_agent_cli", 1005);
+    let approval: String = db
+        .conn
+        .query_row(
+            "SELECT decision_id FROM decisions WHERE kind='final_approval'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
     db.decide("one", "spec_adopted", "core", 1003);
     // 核准子 claim 會連帶寫一筆授權變更，兩者都是流程的步驟。
     db.decide("one", "child_claim_authorized", "main_agent_cli", 1004);
@@ -405,6 +414,14 @@ fn interventions_are_rulings_revisions_and_recorded_actions() {
         Some(&decision),
         false,
     );
+    // 綁定的決定本身不計入時，介入仍要算。
+    insert(
+        "approval",
+        Some("one"),
+        "malfunction_decision",
+        Some(&approval),
+        false,
+    );
     insert("unattributed", None, "break_glass", None, false);
     insert("retracted", Some("one"), "break_glass", None, true);
     db.conn
@@ -416,7 +433,7 @@ fn interventions_are_rulings_revisions_and_recorded_actions() {
     db.close("one", "done");
     assert_eq!(
         of(&db.stats(), WorkflowKind::SatisfyUntilDone).interventions,
-        3
+        4
     );
 }
 

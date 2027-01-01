@@ -403,7 +403,11 @@ fn ready_jobs(facts: &ClaimFacts) -> Vec<Job> {
 
 /// 模擬 runtime 的 launch record：production `build_evidence` 只讀它的 `kind`。種類比照
 /// `launch::gate_launch_kind`：local gate 模型的 job → plan 釘住的 gate；其餘 → Harness。
-fn launch_record(facts: &ClaimFacts, job: &Job, envelope: &RuntimeEnvelope) -> LaunchRecord {
+pub(super) fn launch_record(
+    facts: &ClaimFacts,
+    job: &Job,
+    envelope: &RuntimeEnvelope,
+) -> LaunchRecord {
     let kind = if job.agent_model == AgentModel::local_gate() {
         let stage = thala_domain::next_step::stage_for_ready_job(facts, &job.stage)
             .expect("Ready gate job 有對應 stage");

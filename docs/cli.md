@@ -63,7 +63,7 @@
 
 | 指令 | 用途 |
 |---|---|
-| `submit --file F` | 送出 claim。`--from-template` 用 [repo 範本](m7-repo-template.md)補齊，`--dry-run` 只預覽 |
+| `submit --file F` | 送出 claim，可選不同的[工作流程](workflows.md)。`--from-template` 用 [repo 範本](m7-repo-template.md)補齊，`--dry-run` 只預覽 |
 | `submit --revise-spec ID`、`--revise-authorization ID` | 搭配 `--file` [修訂需求](m7-blocked-resume.md#修訂-spec)或[授權](m7-blocked-resume.md#修訂授權) |
 | `status [--claim ID]` | 列出未結案與最近 50 張已結案的 claim。`--runtime` 改看服務狀態與派工閘門 |
 | `next-step --claim ID` | 下一步、待答問題與驗收進度 |

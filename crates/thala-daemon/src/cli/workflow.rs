@@ -1,9 +1,14 @@
 //! 工作流程使用情形的唯讀統計。
 use super::{read_only_store, CliError, DaemonConfig, OutputOptions};
 use crate::cli_m6::daily::day_start;
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use thala_domain::evidence::EvidenceSubject;
+use thala_domain::ids::{CandidateId, ClaimId};
+use thala_domain::job::JobOutcome;
 use thala_domain::projection::{PerformanceMetricView, WorkflowStatsView};
-use thala_domain::workflow::{TaskClass, WorkflowKind};
+use thala_domain::workflow::{KindParams, TaskClass, WorkflowKind};
 
 /// 少於這個數量時只列出數字，不算比例。
 const MIN_SAMPLE: u64 = 10;
@@ -57,6 +62,54 @@ pub(super) fn run(config: &DaemonConfig, command: &WorkflowCommand) -> Result<St
     } else {
         serde_json::to_string_pretty(&stats).map_err(|_| CliError::Io)
     }
+}
+
+/// 待選方案的 git ref、產出者說明，以及擇優或比較的結果。
+pub(super) fn choices(
+    connection: &rusqlite::Connection,
+    claim: &ClaimId,
+    considered: &BTreeSet<CandidateId>,
+) -> Result<Value, CliError> {
+    let facts =
+        thala_store::facts::load_claim_facts(connection, claim).map_err(|_| CliError::Store)?;
+    // 比較只問勝出者，擇優則列出全部，推薦記在 selector 的 evidence。
+    let recommended = |id: &CandidateId| match &facts.workflow.params {
+        KindParams::GenerateSelect { selection, .. } => facts.evidence.iter().any(|item| {
+            item.accepted
+                && matches!(&item.subject, EvidenceSubject::Candidate(subject) if subject == id)
+                && facts
+                    .jobs
+                    .iter()
+                    .any(|job| job.r#ref == item.origin && job.stage.as_ref() == selection.selector)
+        }),
+        _ => true,
+    };
+    Ok(facts
+        .candidates
+        .iter()
+        .filter(|candidate| considered.contains(&candidate.id))
+        .map(|candidate| {
+            let job = candidate.accepted.as_ref().and_then(|a| a.by_job.as_ref());
+            let summary = facts
+                .pending_results
+                .iter()
+                .filter(|result| Some(&result.binding.job) == job)
+                .find_map(|result| match &result.outcome {
+                    JobOutcome::Completed { payload } => payload.get("summary").cloned(),
+                    JobOutcome::Failed(_) => None,
+                });
+            json!({
+                "candidate": candidate.id,
+                "ref": facts
+                    .candidate_refs
+                    .iter()
+                    .find(|item| item.candidate == candidate.id && item.recycled_by.is_none())
+                    .map(|item| &item.ref_name),
+                "recommended": recommended(&candidate.id),
+                "summary": summary,
+            })
+        })
+        .collect())
 }
 
 fn kind_name(kind: WorkflowKind) -> &'static str {

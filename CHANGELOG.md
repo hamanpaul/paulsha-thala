@@ -12,6 +12,11 @@
 
 ### Fixed
 
+- 進階工作流程可以從送件一路跑到合併：
+  - 多案擇優與兩兩比較加入獨立審查。審查未過時從選定的方案接著修，不再無止境重做。
+  - 每個方案的 builder 會知道自己是第幾個，以及先前的方案，避免做法重複。
+  - 調查研究與拆成子 claim 可在送件檔以 `children` 列出子 claim，全部完成後由父 claim 整合、審查與合併。
+  - 子 claim 不再被要求通過合併前的 gate，改由父 claim 執行。
 - 多張 claim 同時進行時，不再因為保留中的 worktree 數達到授權的並行數就停止派工。派工前的檢查改用設定的 `worktree_capacity`，授權的並行數只限制執行中的 job。
 - `toolchain_executables.python3` 指向虛擬環境時，job 內的 `python3` 看得到該環境的套件，和 gate 一致。以前會退回系統環境。
 

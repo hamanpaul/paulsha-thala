@@ -343,6 +343,133 @@ pub fn route(task_class: TaskClass, override_: Option<&RoutingOverride>) -> Work
     override_.map_or_else(|| default_workflow(task_class), |value| value.proposed)
 }
 
+/// 父 claim 驗收某個子 claim 成果的標準。
+pub fn child_criterion(name: &ChildName) -> AcceptanceCriterionId {
+    AcceptanceCriterionId(format!("child-{name}"))
+}
+
+fn role(
+    name: &str,
+    persona: Persona,
+    input: ProducerInput,
+    output: ProducerOutput,
+) -> ProducerRole {
+    ProducerRole {
+        name: name.to_owned(),
+        persona,
+        input,
+        output,
+    }
+}
+
+fn build(name: &str, input: ProducerInput) -> ProducerRole {
+    role(name, Persona::Builder, input, ProducerOutput::Candidate)
+}
+
+fn review(name: &str, input: ProducerInput) -> ProducerRole {
+    role(name, Persona::Reviewer, input, ProducerOutput::Review)
+}
+
+fn of(source: &str) -> ProducerInput {
+    ProducerInput::CandidateOf(source.to_owned())
+}
+
+/// 子 claim 的流程：建置、審查，直到通過。不規定驗收標準的 id，合併前的 gate 由父 claim 執行。
+pub fn child_workflow() -> Workflow {
+    Workflow {
+        kind: WorkflowKind::SatisfyUntilDone,
+        version: 2,
+        producers: vec![
+            build("build", ProducerInput::Spec),
+            review("review", of("build")),
+        ],
+        children: Vec::new(),
+        fan_in: FanIn::AllOf {
+            of: BTreeSet::from([FanInSet::Producers]),
+        },
+        params: KindParams::SatisfyUntilDone {},
+        bindings: Vec::new(),
+    }
+}
+
+/// 送件使用的進階流程，都有獨立審查。一般流程與交叉驗證沿用第 1 版定義，回傳 None。
+/// 調查研究與拆分的子 claim 由送件者列出，父 claim 負責整合。
+pub fn reviewed_workflow(
+    kind: WorkflowKind,
+    children: Vec<ChildClaimDeclaration>,
+) -> Option<Workflow> {
+    let integrate = [
+        build("integrate", ProducerInput::AllChildren),
+        review("review", of("integrate")),
+    ];
+    let (producers, fan_in, params) = match kind {
+        WorkflowKind::SatisfyUntilDone | WorkflowKind::CrossValidation => return None,
+        WorkflowKind::GenerateSelect => (
+            vec![
+                build("gen", ProducerInput::Spec),
+                review("select", ProducerInput::AllProducers),
+                review("review", of("gen")),
+            ],
+            BTreeSet::from([FanInSet::Producers]),
+            KindParams::GenerateSelect {
+                generators: 3,
+                selection: SelectionContract {
+                    selector: "select".to_owned(),
+                    criteria: Vec::new(),
+                },
+            },
+        ),
+        WorkflowKind::CompareTournament => (
+            vec![
+                build("gen", ProducerInput::Spec),
+                review("compare", ProducerInput::AllProducers),
+                review("review", of("gen")),
+            ],
+            BTreeSet::from([FanInSet::Reviews]),
+            KindParams::CompareTournament {
+                comparisons: ComparisonSchedule::RoundRobin,
+            },
+        ),
+        WorkflowKind::MultiProducerIntegrate => (
+            integrate.to_vec(),
+            BTreeSet::from([FanInSet::Children, FanInSet::Producers]),
+            KindParams::MultiProducerIntegrate {
+                integrator: "integrate".to_owned(),
+            },
+        ),
+        WorkflowKind::ClassifyChildren => (
+            [role(
+                "classifier",
+                Persona::Planner,
+                ProducerInput::Spec,
+                ProducerOutput::Plan,
+            )]
+            .into_iter()
+            .chain(integrate)
+            .collect(),
+            BTreeSet::from([FanInSet::Children]),
+            KindParams::ClassifyChildren {
+                classifier: "classifier".to_owned(),
+            },
+        ),
+    };
+    Some(Workflow {
+        kind,
+        version: 2,
+        producers,
+        bindings: children
+            .iter()
+            .map(|child| ArtifactEvidenceBinding {
+                from: BindingSource::Child(child.name.clone()),
+                satisfies: vec![child_criterion(&child.name)],
+            })
+            .collect(),
+        children,
+        fan_in: FanIn::AllOf { of: fan_in },
+        params,
+    })
+}
+
 #[cfg(test)]
 pub(crate) fn test_satisfy_until_done() -> Workflow {
     Workflow {

@@ -1564,6 +1564,11 @@ fn d7_valid_child_declaration_uses_existing_child_flow() {
         }
         let mut template = serde_json::to_value(&facts.spec).unwrap();
         template["id"] = "{parent_claim}+{child_name}".into();
+        // 子 claim 不合併，不能要求合併前的 gate。
+        template["acceptance_criteria"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|criterion| criterion["verification"]["review"].is_object());
         facts.workflow.children[0].spec_template = serde_json::to_string(&template).unwrap();
         facts.claim.workflow = facts.workflow.identity();
         plan.workflow = facts.workflow.identity();
@@ -1622,6 +1627,11 @@ fn d7_revised_child_reference_uses_existing_child_flow() {
     }
     let mut template = serde_json::to_value(&facts.spec).unwrap();
     template["id"] = "{parent_claim}+{child_name}".into();
+    // 子 claim 不合併，不能要求合併前的 gate。
+    template["acceptance_criteria"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|criterion| criterion["verification"]["review"].is_object());
     facts.workflow.children[0].spec_template = serde_json::to_string(&template).unwrap();
     facts.claim.workflow = facts.workflow.identity();
     plan.workflow = facts.workflow.identity();

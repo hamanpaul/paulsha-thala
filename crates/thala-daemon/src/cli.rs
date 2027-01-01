@@ -40,6 +40,7 @@ use thala_store::facts::{
 
 mod pause;
 mod repo;
+mod submit_children;
 #[cfg(target_os = "linux")]
 mod submit_template;
 mod sync_target;
@@ -1044,20 +1045,22 @@ fn submit(
         }
         (None, None) => {}
     }
-    let input = read_json_file(&file)?;
+    let mut input = read_json_file(&file)?;
     let generated = template_config.is_some() && input.get("claim").is_none();
-    let (record, template): (SubmitRecord, Option<PathBuf>) = match template_config {
+    let (mut record, children, template) = match template_config {
         #[cfg(target_os = "linux")]
         Some(path) => {
-            let (record, source) = submit_template::expand(config, path, input)?;
-            (record, Some(source))
+            let (record, children, source) = submit_template::expand(config, path, input)?;
+            (record, children, Some(source))
         }
         #[cfg(not(target_os = "linux"))]
         Some(_) => return Err(CliError::Rejected("授權範本只支援 Linux 同 UID 直接部署")),
-        None => (
-            serde_json::from_value(input).map_err(|_| CliError::Input("SubmitRecord 格式錯誤"))?,
-            None,
-        ),
+        None => {
+            let children = submit_children::take(&mut input)?;
+            let record: SubmitRecord = serde_json::from_value(input)
+                .map_err(|_| CliError::Input("SubmitRecord 格式錯誤"))?;
+            (record, children, None::<PathBuf>)
+        }
     };
     if !config.accepts_target(&record.repo, &record.target_branch) {
         if let Some(path) = &template {
@@ -1076,8 +1079,8 @@ fn submit(
     if record.spec.acceptance_criteria.is_empty() {
         return Err(CliError::Input("spec 必須至少包含一項驗收標準"));
     }
+    let workflow = submit_children::workflow(&mut record, &children)?;
     validate_submit_record(&record)?;
-    let workflow = built_in_workflow(&record.workflow)?;
     if template.is_some() || dry_run {
         if record.authorization.version == 0 {
             return Err(CliError::Input("authorization.version 必須從 1 開始"));
@@ -1102,9 +1105,14 @@ fn submit(
     if dry_run {
         let mut value = serde_json::json!(record);
         value["authorization"]["same_uid_opt_in"] = record.authorization.same_uid_opt_in.into();
+        submit_children::restore(&mut value, &children);
         return json_output(&value);
     }
     let connection = open_checked_state(config)?;
+    if !children.is_empty() {
+        thala_store::write::insert_workflow(&connection, &thala_domain::workflow::child_workflow())
+            .map_err(map_submit_write_error)?;
+    }
     let submitted = if smoke {
         thala_store::write::submit_smoke_claim(&connection, &record, &workflow)
     } else {
@@ -1367,7 +1375,7 @@ fn revise_authorization(
     }
 }
 
-fn built_in_workflow(kind: &WorkflowKind) -> Result<Workflow, CliError> {
+pub(crate) fn built_in_workflow(kind: &WorkflowKind) -> Result<Workflow, CliError> {
     let workflows = embedded_workflows()?;
     workflows
         .into_iter()
@@ -1501,7 +1509,26 @@ fn repo_prefix(show_repo: bool, repo: Option<&RepoId>) -> String {
     }
 }
 
-fn monitor_projection(
+/// 等主 agent 挑選方案時，附上可以比較的內容。
+fn next_step_output(
+    config: &DaemonConfig,
+    mut value: serde_json::Value,
+) -> Result<String, CliError> {
+    let considered = value["questions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find_map(|question| question.get("select_candidate")?.get("considered").cloned());
+    if let Some(considered) = considered {
+        let considered = serde_json::from_value(considered).map_err(|_| CliError::Store)?;
+        let claim = value["claim"].as_str().unwrap_or_default().into();
+        let connection = read_only_store(config)?;
+        value["choices"] = workflow::choices(&connection, &claim, &considered)?;
+    }
+    json_output(&value)
+}
+
+pub(crate) fn monitor_projection(
     config: &DaemonConfig,
     query: MonitorQuery,
     text: bool,
@@ -1557,7 +1584,10 @@ fn monitor_projection(
                 let connection = read_only_store(config)?;
                 view.repo = claim_repo(&connection, &view.claim)?;
             }
-            json_output(&view)
+            next_step_output(
+                config,
+                serde_json::to_value(view).map_err(|_| CliError::Store)?,
+            )
         }
         MonitorReply::PausedNextStep {
             claim,
@@ -1573,7 +1603,7 @@ fn monitor_projection(
             value["repo"] = serde_json::json!(repo);
             value["pauses"] = serde_json::json!(pauses);
             value["view_stale"] = view_stale.into();
-            json_output(&value)
+            next_step_output(config, value)
         }
         MonitorReply::Error(MonitorError::NotFound) => {
             Err(CliError::Rejected("找不到指定 claim 或下一步"))
@@ -3037,15 +3067,8 @@ pub(crate) fn validate_claim_id(claim: &str) -> Result<(), CliError> {
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
     };
-    let valid_root = !claim.starts_with('.') && valid_component(claim);
-    let valid_child = claim.split_once('+').is_some_and(|(parent, name)| {
-        !name.contains('+')
-            && !parent.starts_with('.')
-            && valid_component(parent)
-            && (1..=64).contains(&name.len())
-            && valid_component(name)
-    });
-    if claim.len() > 128 || (!valid_root && !valid_child) {
+    let valid_root = claim.len() <= 128 && !claim.starts_with('.') && valid_component(claim);
+    if !valid_root && !thala_domain::child_claim::is_child_claim_id(claim) {
         return Err(CliError::Input("claim id 格式不安全"));
     }
     Ok(())

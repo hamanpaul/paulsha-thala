@@ -12904,6 +12904,10 @@ mod m5_wp16_tests;
 mod m5_wp16_workflow_tests;
 
 #[cfg(test)]
+#[path = "../tests/m8_workflow_runs/core_loop_tests.rs"]
+mod m8_workflow_runs_tests;
+
+#[cfg(test)]
 #[path = "../tests/m5_wp14/core_loop_tests.rs"]
 mod m5_wp14_tests;
 

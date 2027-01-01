@@ -1205,6 +1205,17 @@ fn path_for_environment(path: &Path) -> io::Result<String> {
     }
 }
 
+/// Python 以啟動路徑旁或上一層的 `pyvenv.cfg` 辨識虛擬環境。從別處的符號連結啟動會退回系統環境，
+/// 所以虛擬環境內的執行檔改用轉呼叫絕對路徑的啟動檔。
+#[cfg(unix)]
+fn in_python_venv(executable: &Path) -> bool {
+    executable
+        .ancestors()
+        .skip(1)
+        .take(2)
+        .any(|directory| directory.join("pyvenv.cfg").is_file())
+}
+
 fn prepare_toolchain_bin(launch: &LaunchRecord, config: &DaemonConfig) -> io::Result<String> {
     #[cfg(unix)]
     {
@@ -1215,7 +1226,19 @@ fn prepare_toolchain_bin(launch: &LaunchRecord, config: &DaemonConfig) -> io::Re
             if destination.exists() {
                 continue;
             }
-            std::os::unix::fs::symlink(executable, &destination)?;
+            if in_python_venv(Path::new(executable)) {
+                use std::os::unix::fs::PermissionsExt;
+                fs::write(
+                    &destination,
+                    format!(
+                        "#!/bin/sh\nexec '{}' \"$@\"\n",
+                        executable.replace('\'', "'\\''")
+                    ),
+                )?;
+                fs::set_permissions(&destination, fs::Permissions::from_mode(0o755))?;
+            } else {
+                std::os::unix::fs::symlink(executable, &destination)?;
+            }
         }
         let mut entries = vec![bin_dir.to_string_lossy().into_owned()];
         entries.push("/usr/bin:/bin".into());

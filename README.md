@@ -51,6 +51,7 @@ thala-ctl doctor                                                 # 健康檢查
 | 用範本簡化送件 | [送件授權範本](docs/m7-repo-template.md) |
 | 處理卡住的 claim | [受阻後怎麼繼續](docs/m7-blocked-resume.md) |
 | 設定模型順序與額度上限 | [調度策略](docs/scheduling-policy.md) |
+| 新增 harness 或模型 | [評估到開放派工的流程](docs/runbook/add-harness-or-model.md) |
 | 讓其他程式讀取狀態 | [Monitor consumer](docs/monitor-consumer.md) |
 | 容器的憑證、升級與故障排除 | [容器操作步驟](docs/runbook/) |
 | 讓主 agent 操作 Thala | [thala-orchestrator skill](docs/skills/thala-orchestrator/SKILL.md) |

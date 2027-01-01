@@ -71,7 +71,7 @@
 
 ## 新增模型或 harness
 
-順序固定，前一步檢查通過才做下一步：
+評估、映像、憑證、實際驗證與移除見[完整流程](runbook/add-harness-or-model.md)，這裡只列設定的部分。順序固定，前一步檢查通過才做下一步：
 
 1. adapter 支援（`harness_tables`）：在對應 harness 表的 `models` 加入模型（pi 則在 `api_profiles` 的 `models`）。檢查：`thala scheduling validate --file <策略檔>` 不再出現該模型的 `models[N].agent_model` 問題；新 harness 另需 `dispatch_enabled=true` 才會派工，否則只有警告。
 2. `capability_tiers`：在設定的 tier 表加入該模型與 tier。檢查：`thala scheduling validate --file <策略檔>` 沒有 `models[N].tier` 問題（設定有 `capability_tiers` 時，策略 tier 必須與該表相同）。

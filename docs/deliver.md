@@ -41,7 +41,7 @@
 | `remote` | 上游的 git 位址，預設使用 `github` 的 HTTPS 位址 |
 | `base` | 目標分支，預設 `main` |
 | `preflight` | 命令與參數，必填。可用 `{title}`、`{body}`（檔案路徑）、`{branch}`、`{base}`、`{labels}` |
-| `checks` | 必須成功的 CI 名稱，必填。列出來是為了避免 CI 還沒開始就被當成通過。其他檢查失敗時也會停止 |
+| `checks` | 必須成功的 CI 名稱，必填。列出來是為了避免 CI 還沒開始就被當成通過。不同 workflow 有同名的工作時，全部都要成功。沒有列出的檢查失敗時也會停止 |
 | `reviewers` | 必須審查過目前提交的帳號，用 PR 上顯示的名稱 |
 | `request_review` | 缺少審查時要請求的對象 |
 | `auto_merge` | 條件都符合時是否直接合併，預設 `false` |
@@ -54,9 +54,10 @@
 ```
 
 - 預設停在「可以合併」。確認後加上 `--merge` 重跑。
-- PR 內文會附上這次收錄的 claim。**要關閉的 issue 請自己在內文寫 `Closes #N`**，同一個 issue 可能還有其他 claim 沒完成，所以不會自動加上。
+- `--branch` 要用新的名稱。上游已有同名分支、又不是由這裡建立時會拒絕，也不會刪除它。
+- PR 內文會附上這次收錄的 claim。在 GitHub 上改過內文後就不再覆寫。**要關閉的 issue 請自己在內文寫 `Closes #N`**，同一個 issue 可能還有其他 claim 沒完成，所以不會自動加上。
 - 來源預設是登記的 checkout 與受管分支。repo 沒有固定受管分支時用 `--ref` 指定，要送其他 checkout 的分支時加上 `--from <路徑>`。
-- `--timeout` 是等待 CI 與審查的秒數，預設 7200。
+- `--timeout` 是等待 CI 與審查的秒數，預設 7200。`--preflight-timeout` 是 preflight 的上限，預設 14400。
 - 合併後用 [`sync-target`](m7-multi-repo-upgrade.md#sync-target) 把受管分支快轉到上游。
 
 結果在第一行：`OK` 表示已合併或可以合併，`REFUSED` 表示需要人處理（退出碼 3），`FAILED` 是逾時（5）或其他失敗（4）。
@@ -70,5 +71,6 @@
 | 未解決的審查意見、CI 未通過 | 在來源分支修正，或在 PR 上回覆並結案，再重跑 |
 | 上游已有新的提交 | 直接重跑，會併入並重新檢查 |
 | push 被拒絕、分支分岔 | 有人改過交付分支。確認內容後再決定，不會自動覆寫 |
+| 已用 squash 或 rebase 合併 | 先同步來源分支，剩下的內容用新的分支名稱交付 |
 
-preflight 會以目前帳號執行 repo 裡的程式，請只用在信任的 repo。交付用的 checkout 放在 `~/.cache/thala/<instance>/deliver`，可以整個刪除，下次會重新建立。
+preflight 會以目前帳號執行 repo 裡的程式，請只用在信任的 repo。交付用的 checkout 放在 `~/.cache/thala/<instance>/deliver`，每次執行都會清掉其中未提交的修改，請不要在裡面工作。沒有進行中的交付時可以整個刪除。

@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "direct/deliver.py"
@@ -21,7 +22,7 @@ def tip(pr):
     except subprocess.CalledProcessError: return pr["head"]
 prs = state["prs"]
 if args[:2] == ["pr", "list"]:
-    print(json.dumps([{"number": p["number"], "state": p["state"], "headRefOid": p["head"] if p["state"] != "OPEN" else tip(p), "body": p["body"]} for p in prs if p["branch"] == value("--head")]))
+    print(json.dumps([{"number": p["number"], "state": p["state"], "headRefOid": p["head"] if p["state"] != "OPEN" else tip(p), "body": p["body"]} for p in prs if p["branch"] == value("--head") and value("--state") in ("all", p["state"].lower())]))
 elif args[:2] == ["pr", "create"]:
     prs.append({"number": 7 + len(prs), "state": "OPEN", "branch": value("--head"), "head": "", "body": open(value("--body-file")).read(), "title": value("--title")}); save()
 elif args[:2] == ["pr", "edit"]:
@@ -30,6 +31,7 @@ elif args[:2] == ["pr", "edit"]:
     if "--add-reviewer" in args: state["requested"] = state.get("requested", 0) + 1
     save()
 elif args[:2] == ["pr", "view"]:
+    if state.get("garbled"): print("{}"); sys.exit()
     pr = next(p for p in prs if str(p["number"]) == args[2]); head = tip(pr)
     script = state["views"]; step = script[0] if len(script) == 1 else script.pop(0); save()
     fill = lambda text: text.replace("HEAD", head)
@@ -50,8 +52,8 @@ else: sys.exit("unexpected " + " ".join(args))
 '''
 
 
-def check(name, conclusion, when="2027-01-01T00:00:00Z"):
-    return {"name": name, "conclusion": conclusion, "startedAt": when, "detailsUrl": f"https://ci/{name}"}
+def check(name, conclusion, when="2027-01-01T00:00:00Z", workflow="Tests"):
+    return {"name": name, "workflowName": workflow, "conclusion": conclusion, "startedAt": when, "detailsUrl": f"https://ci/{name}"}
 
 
 GREEN = {
@@ -209,6 +211,7 @@ class DeliverTest(unittest.TestCase):
         for view, text in [
             ({**GREEN, "statusCheckRollup": [check("linux", "FAILURE")]}, "CI 未通過"),
             ({**GREEN, "statusCheckRollup": [check("linux", "SUCCESS"), check("extra", "TIMED_OUT")]}, "extra"),
+            ({**GREEN, "statusCheckRollup": [check("linux", "FAILURE"), check("linux", "SUCCESS", "2027-01-02T00:00:00Z", "Other")]}, "CI 未通過"),
             ({**GREEN, "threads": [[False, "會誤刪檔案"]]}, "a.py:3 會誤刪檔案"),
             ({**GREEN, "reviews": [{**head, "state": "CHANGES_REQUESTED"}]}, "要求修改"),
             ({**GREEN, "mergeable": "CONFLICTING"}, "已有新的提交"),
@@ -227,7 +230,9 @@ class DeliverTest(unittest.TestCase):
             ({**GREEN, "statusCheckRollup": []}, "CI linux"),
             ({**GREEN, "statusCheckRollup": [check("linux", "FAILURE"), check("linux", "", "")]}, "CI linux"),
             ({**GREEN, "statusCheckRollup": [check("linux", "SKIPPED", "2027-01-02T00:00:00Z")]}, "CI linux"),
+            ({**GREEN, "statusCheckRollup": [check("linux", "SUCCESS"), check("linux", "", "", "Other")]}, "CI linux"),
             ({**GREEN, "reviews": [old]}, "copilot 審查"),
+            ({**GREEN, "reviews": [{**old, "state": "DISMISSED", "commit": {"oid": "HEAD"}}]}, "copilot 審查"),
             ({**GREEN, "mergeStateStatus": "BLOCKED"}, "GitHub 允許合併"),
         ]:
             with self.subTest(text):
@@ -273,6 +278,90 @@ class DeliverTest(unittest.TestCase):
         self.assertIn("Closes #5", body)
         for name in ("old", "open", "elsewhere", "unknown"):
             self.assertNotIn(name, body)
+
+    def test_unreadable_claims_do_not_block_delivery(self):
+        listing = self.home / "claims"
+        for text in ("REFUSED", "OK\n{\"claims\": [1]}"):
+            listing.write_text(text)
+            self.assertEqual(self.deliver("--claims", str(listing))[0], 0)
+
+    def test_manual_edits_to_the_pull_request_are_kept(self):
+        self.assertEqual(self.deliver()[0], 0)
+        self.body.write_text("新說明\n")
+        self.assertEqual(self.deliver()[0], 0)
+        self.assertEqual(self.state()["prs"][0]["body"].strip(), "新說明")
+        prs = self.state()["prs"]
+        prs[0]["body"] = "新說明\n\nCloses #9\n"
+        self.state(prs=prs)
+        self.body.write_text("再改\n")
+        self.assertEqual(self.deliver()[0], 0)
+        self.assertIn("Closes #9", self.state()["prs"][0]["body"])
+
+    def test_branch_created_by_others_is_neither_used_nor_deleted(self):
+        self.git(self.upstream, "branch", "feature/x", "main")
+        for source in ("managed", "main"):
+            code, out = self.deliver("--merge", "--ref", source)
+            self.assertEqual(code, 3, out)
+            self.assertIn("不是由這裡建立", out)
+        self.assertIn("feature/x", self.branches())
+
+    def test_branch_of_an_existing_pull_request_is_kept_after_merge(self):
+        self.git(self.source, "push", "-q", "origin", "managed:feature/x")
+        self.state(prs=[{"number": 7, "state": "OPEN", "branch": "feature/x", "head": "", "body": "手動開的"}])
+        self.assertIn("已合併", self.deliver("--merge")[1])
+        self.assertIn("feature/x", self.branches())
+        self.assertEqual(self.calls("pr create"), 0)
+
+    def test_squashed_pull_request_is_not_delivered_again(self):
+        self.assertEqual(self.deliver()[0], 0)
+        head = self.git(self.upstream, "rev-parse", "feature/x")
+        squashed = self.git(self.source, "commit-tree", f"{head}^{{tree}}", "-p", "origin/main", "-m", "squash")
+        self.git(self.source, "push", "-q", "origin", f"{squashed}:refs/heads/main")
+        prs = self.state()["prs"]
+        prs[0].update(state="MERGED", head=head)
+        self.state(prs=prs)
+        code, out = self.deliver("--merge")
+        self.assertEqual(code, 3, out)
+        self.assertIn("squash", out)
+        self.assertEqual(self.calls("pr create"), 1)
+
+    def test_leftovers_from_a_failed_preflight_do_not_block_the_next_run(self):
+        original = self.preflight.read_text()
+        self.preflight.write_text("#!/bin/sh\necho junk > junk; echo changed > a.py; exit 1\n")
+        self.assertIn("preflight 未通過", self.deliver()[1])
+        self.preflight.write_text("#!/bin/sh\necho junk > junk\n")
+        self.assertIn("有變動", self.deliver()[1])
+        self.preflight.write_text(original)
+        code, out = self.deliver("--merge")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.git(self.upstream, "show", "main:a.py"), "one")
+
+    def test_stuck_preflight_is_stopped_with_its_children(self):
+        self.preflight.write_text(f"#!/bin/sh\n(sleep 2; touch '{self.home}/survived') &\nsleep 60\n")
+        code, out = self.deliver("--preflight-timeout", "0.5")
+        self.assertEqual(code, 5, out)
+        self.assertIn("preflight 逾時", out)
+        time.sleep(2.5)
+        self.assertFalse((self.home / "survived").exists())
+
+    def test_accepts_relative_source_short_commit_and_rewritten_address(self):
+        address = "https://github.com/team/alpha.git"
+        with (self.home / "gitconfig").open("a") as config:
+            config.write(f'[url "{self.upstream}"]\ninsteadOf = {address}\n')
+        self.configure(remote=address)
+        short = self.git(self.source, "rev-parse", "--short", "managed")
+        for _ in range(2):
+            code, out = self.deliver("--source", os.path.relpath(self.source), "--ref", short)
+            self.assertEqual(code, 0, out)
+        code, out = self.deliver("--ref", "missing")
+        self.assertEqual(code, 3, out)
+
+    def test_unexpected_reply_stops_without_merging(self):
+        self.state(garbled=True)
+        code, out = self.deliver("--merge")
+        self.assertEqual(code, 4, out)
+        self.assertIn("格式", out)
+        self.assertEqual(self.calls("pr merge"), 0)
 
     def test_incomplete_settings_are_refused(self):
         for changes, text in [

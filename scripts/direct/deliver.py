@@ -6,10 +6,12 @@
 """
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -37,13 +39,22 @@ def say(text):
 
 def run(*argv, cwd=None, check=True):
     environment = dict(os.environ, GIT_TERMINAL_PROMPT="0", GH_PROMPT_DISABLED="1")
-    done = subprocess.run(
-        [str(part) for part in argv], cwd=cwd, env=environment, text=True,
-        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-    )
+    try:
+        done = subprocess.run(
+            [str(part) for part in argv], cwd=cwd, env=environment, text=True,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+    except OSError as error:
+        raise Stop(4, f"無法執行 {argv[0]}：{error}") from None
     if check and done.returncode:
         raise Stop(4, f"{argv[0]} {argv[1]} 失敗（退出碼 {done.returncode}）", done.stderr.splitlines()[-5:])
     return done
+
+
+def write(path, value):
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(value), encoding="utf-8")
+    temporary.replace(path)
 
 
 class Settings:
@@ -79,10 +90,13 @@ class Settings:
 class Delivery:
     def __init__(self, args, settings):
         self.args, self.set = args, settings
-        self.root = Path(args.state) / re.sub(r"[^\w.-]+", "-", args.repo)
+        # 加上雜湊，a/b 與 a-b 才不會共用目錄。
+        digest = hashlib.sha256(args.repo.encode()).hexdigest()[:8]
+        self.root = Path(args.state) / f"{re.sub(r'[^\w.-]+', '-', args.repo)}-{digest}"
         self.tree, self.branch = self.root / "checkout", args.branch
         self.record, self.body = self.root / "preflight.json", self.root / "body.md"
-        self.deadline = time.monotonic() + args.timeout
+        # 由這裡建立的上游分支與最後寫入的 PR 內文。只有這些可以刪除或覆寫。
+        self.owned = self.root / "owned.json"
 
     def git(self, *argv, check=True):
         return run("git", *argv, cwd=self.tree, check=check)
@@ -90,6 +104,17 @@ class Delivery:
     def commit(self, name):
         found = self.git("rev-parse", "--verify", "-q", f"{name}^{{commit}}", check=False)
         return found.stdout.strip() if found.returncode == 0 else None
+
+    def mine(self):
+        try:
+            return json.loads(self.owned.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+
+    def remember(self, **changes):
+        entries = self.mine()
+        entries[self.branch] = {**entries.get(self.branch, {}), **changes}
+        write(self.owned, entries)
 
     def contains(self, ancestor, descendant):
         return self.git("merge-base", "--is-ancestor", ancestor, descendant, check=False).returncode == 0
@@ -103,19 +128,26 @@ class Delivery:
                 fresh = Path(scratch) / "checkout"
                 run("git", "clone", "-q", self.set.remote, fresh)
                 fresh.rename(self.tree)
-        if self.git("remote", "get-url", "origin").stdout.strip() != self.set.remote:
-            raise Stop(3, f"{self.tree} 的上游與交付設定不同")
-        if self.git("status", "--porcelain").stdout.strip():
-            raise Stop(3, f"{self.tree} 有未提交的修改，請先處理")
+        # 讀原始設定值，get-url 會套用使用者的 insteadOf 改寫。
+        if self.git("config", "--get", "remote.origin.url").stdout.strip() != self.set.remote:
+            raise Stop(3, f"{self.tree} 的上游與交付設定不同，確認後刪除該目錄再重跑")
+        # 這份 checkout 只供交付使用。清掉中斷的合併與 preflight 留下的檔案，保留被忽略的建置結果。
+        self.git("reset", "-q", "--hard")
+        self.git("clean", "-fdq")
         self.git("fetch", "-q", "--prune", "--tags", "origin")
-        self.git("fetch", "-q", "--no-tags", self.args.source, f"+{self.args.ref}:refs/deliver/source")
-        base, source = self.commit(f"origin/{self.set.base}"), self.commit("refs/deliver/source")
+        source = run("git", "rev-parse", "--verify", "-q", f"{self.args.ref}^{{commit}}", cwd=self.args.source, check=False).stdout.strip()
+        if not source:
+            raise Stop(3, f"來源 {self.args.source} 沒有 {self.args.ref}")
+        self.git("fetch", "-q", "--no-tags", self.args.source, source)
+        base = self.commit(f"origin/{self.set.base}")
         if not base:
             raise Stop(3, f"上游沒有分支 {self.set.base}")
         pushed, local = self.commit(f"origin/{self.branch}"), self.commit(f"refs/heads/{self.branch}")
         # 沿用上次併好的提交，preflight 的結果才能繼續使用。
         start = local if local and self.contains(source, local) else source
         if pushed:
+            if self.branch not in self.mine() and not self.pulls("open"):
+                raise Stop(3, f"上游已有 {self.branch}，不是由這裡建立，請改用其他名稱")
             start = pushed
             if local and not self.contains(local, pushed):
                 if not self.contains(pushed, local):
@@ -127,6 +159,9 @@ class Delivery:
         # 先判斷是否已在上游，否則併入上游會產生沒有內容的新提交。
         if self.contains("HEAD", base):
             return None
+        for row in self.pulls("merged"):
+            if row["headRefOid"] == start:
+                raise Stop(3, f"PR {row['number']} 已用 squash 或 rebase 合併，{self.set.base} 沒有原本的提交。請先同步來源分支，再用新的分支名稱交付")
         if not self.contains(base, "HEAD"):
             self.merge(self.set.base, base)
         return self.commit("HEAD")
@@ -135,21 +170,27 @@ class Delivery:
         say(f"併入 {name}")
         done = self.git("merge", "-q", "--no-ff", "-m", f"chore: 併入 {name}", tip, check=False)
         if done.returncode:
-            conflicts = self.git("diff", "--name-only", "--diff-filter=U").stdout.split("\n")
+            conflicts = self.git("diff", "--name-only", "--diff-filter=U").stdout.splitlines()
             self.git("merge", "--abort", check=False)
-            raise Stop(3, f"併入 {name} 時衝突，請在來源分支解決後重跑", filter(None, conflicts))
+            if not conflicts:
+                raise Stop(4, f"無法併入 {name}", done.stderr.splitlines()[-5:])
+            raise Stop(3, f"併入 {name} 時衝突，請在來源分支解決後重跑", conflicts)
 
     def compose(self, head):
         """在 PR 內文列出這次收錄的 claim。issue 只寫編號，要關閉的由使用者在內文寫 Closes。"""
         rows = []
         if self.args.claims:
-            text = self.args.claims.read_text(encoding="utf-8")
-            for claim in json.loads(text[text.index("{"):])["claims"]:
-                done = ((claim.get("closure") or {}).get("done") or {}).get("merge_commit")
-                if claim.get("repo") == self.args.repo and done and self.commit(done) \
-                        and self.contains(done, head) and not self.contains(done, f"origin/{self.set.base}"):
-                    issue = f"（issue {claim['issue']}）" if claim.get("issue") else ""
-                    rows.append(f"- `{claim['claim']}`{issue}")
+            try:
+                text = self.args.claims.read_text(encoding="utf-8")
+                for claim in json.loads(text[text.index("{"):])["claims"]:
+                    done = ((claim.get("closure") or {}).get("done") or {}).get("merge_commit")
+                    if claim.get("repo") == self.args.repo and done and self.commit(done) \
+                            and self.contains(done, head) and not self.contains(done, f"origin/{self.set.base}"):
+                        issue = f"（issue {claim['issue']}）" if claim.get("issue") else ""
+                        rows.append(f"- `{claim['claim']}`{issue}")
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+                say(f"無法讀取 claim 清單，PR 內文不列出：{error}")
+                rows = []
         body = self.args.body.read_text(encoding="utf-8").rstrip()
         if rows:
             body += "\n\n## 收錄的 claim\n\n" + "\n".join(sorted(rows))
@@ -170,27 +211,38 @@ class Delivery:
         say(f"preflight，紀錄 {log}")
         with log.open("wb") as output:
             try:
-                code = subprocess.run(argv, cwd=self.tree, stdin=subprocess.DEVNULL, stdout=output, stderr=output).returncode
+                process = subprocess.Popen(argv, cwd=self.tree, stdin=subprocess.DEVNULL, stdout=output,
+                                           stderr=output, start_new_session=True)
             except OSError as error:
                 raise Stop(3, f"無法執行 preflight：{error}") from None
+            try:
+                code = process.wait(self.args.preflight_timeout)
+            except BaseException as error:
+                # 逾時或中斷時連同子程序一起結束，不留下背景工作。
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+                if isinstance(error, subprocess.TimeoutExpired):
+                    raise Stop(5, f"preflight 逾時，紀錄 {log}") from None
+                raise
         if code:
             tail = log.read_text(encoding="utf-8", errors="replace").splitlines()[-5:]
             raise Stop(3, f"preflight 未通過（退出碼 {code}），紀錄 {log}", tail)
         if self.commit("HEAD") != head or self.git("status", "--porcelain").stdout.strip():
             raise Stop(3, "preflight 期間工作目錄有變動，結果不採用")
-        temporary = self.record.with_suffix(".tmp")
-        temporary.write_text(json.dumps({"head": head, "argv": self.set.preflight}), encoding="utf-8")
-        temporary.replace(self.record)
+        write(self.record, {"head": head, "argv": self.set.preflight})
 
     def gh(self, *argv, check=True):
         return run("gh", *argv, check=check)
 
+    def pulls(self, state):
+        return json.loads(self.gh(
+            "pr", "list", "-R", self.set.github, "--head", self.branch, "--base", self.set.base,
+            "--state", state, "--limit", "50", "--json", "number,state,headRefOid,body",
+        ).stdout)
+
     def find(self, head):
         """這條分支開啟中的 PR，或已用目前提交合併的 PR。"""
-        rows = json.loads(self.gh(
-            "pr", "list", "-R", self.set.github, "--head", self.branch, "--base", self.set.base,
-            "--state", "all", "--limit", "20", "--json", "number,state,headRefOid,body",
-        ).stdout)
+        rows = self.pulls("all")
         opened = [row for row in rows if row["state"] == "OPEN"]
         if len(opened) > 1:
             raise Stop(3, f"{self.branch} 有多個開啟中的 PR：{[row['number'] for row in opened]}")
@@ -203,18 +255,25 @@ class Delivery:
     def publish(self, head):
         if self.commit(f"origin/{self.branch}") != head:
             say("push")
+            if not self.commit(f"origin/{self.branch}"):
+                self.remember()
             done = self.git("push", "-q", "origin", f"{head}:refs/heads/{self.branch}", check=False)
             if done.returncode:
                 raise Stop(3, "push 被拒絕，不會強制覆寫", done.stderr.splitlines()[-5:])
-        found = self.find(head)
-        if found and found["body"].split() != self.body.read_text(encoding="utf-8").split():
-            self.gh("pr", "edit", found["number"], "-R", self.set.github, "--body-file", self.body)
+        found, body = self.find(head), self.body.read_text(encoding="utf-8")
+        if found and found["body"].split() != body.split():
+            if found["body"].split() == self.mine().get(self.branch, {}).get("body", "").split():
+                self.gh("pr", "edit", found["number"], "-R", self.set.github, "--body-file", self.body)
+                self.remember(body=body)
+            else:
+                say("PR 內文在 GitHub 上改過，保留不覆寫")
         if not found:
             say("開 PR")
             labels = [part for label in self.set.labels for part in ("--label", label)]
             self.gh("pr", "create", "-R", self.set.github, "--base", self.set.base, "--head", self.branch,
                     "--title", self.args.title, "--body-file", self.body, *labels)
             found = self.find(head)
+            self.remember(body=body)
             if not found:
                 raise Stop(4, "已送出開 PR 的要求，但查不到 PR，請稍後重跑")
         return found["number"]
@@ -249,18 +308,21 @@ class Delivery:
             ])
         latest = {}
         for check in pr["statusCheckRollup"] or []:
-            name = check.get("name") or check.get("context")
+            # 不同 workflow 可以有同名的工作，要分開看。
+            name = (check.get("workflowName") or "", check.get("name") or check.get("context"))
             result = (check.get("conclusion") or check.get("state") or "").upper()
             when = check.get("startedAt") or check.get("createdAt") or ""
             # 重跑中的一筆優先於舊結果，還沒開始時沒有可比較的時間。
             row = (result in RUNNING, when, result, check.get("detailsUrl") or check.get("targetUrl") or "")
             if result not in IGNORED and row >= latest.get(name, (False, "", "", "")):
                 latest[name] = row
-        failed = [f"{name} {row[2]} {row[3]}" for name, row in latest.items() if row[2] not in RUNNING | {"SUCCESS"}]
+        failed = [f"{name[1]} {row[2]} {row[3]}" for name, row in latest.items() if row[2] not in RUNNING | {"SUCCESS"}]
         if failed:
             raise Stop(3, "CI 未通過", failed)
-        waiting = [f"CI {name}" for name in dict.fromkeys([*self.set.checks, *latest])
-                   if name not in latest or latest[name][2] != "SUCCESS"]
+        passed = {name[1] for name, row in latest.items() if row[2] == "SUCCESS"}
+        unfinished = {name[1] for name, row in latest.items() if row[2] != "SUCCESS"}
+        waiting = [f"CI {name}" for name in dict.fromkeys([*self.set.checks, *sorted(unfinished)])
+                   if name in unfinished or name not in passed]
         reviews = {}
         for review in pr["reviews"] or []:
             if review["state"] in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
@@ -269,14 +331,15 @@ class Delivery:
         if rejected:
             raise Stop(3, f"審查者要求修改：{', '.join(rejected)}")
         seen = {review["author"]["login"] for review in pr["reviews"] or []
-                if (review.get("commit") or {}).get("oid") == head}
+                if (review.get("commit") or {}).get("oid") == head and review["state"] not in ("DISMISSED", "PENDING")}
         waiting += [f"{login} 審查" for login in self.set.reviewers if login not in seen]
-        if not waiting and pr["mergeStateStatus"] != "CLEAN":
+        if not waiting and pr["mergeStateStatus"] not in ("CLEAN", "HAS_HOOKS"):
             waiting.append(f"GitHub 允許合併（{pr['mergeStateStatus']}）")
         return waiting
 
     def wait(self, number, head):
         requested, shown, stale = False, None, 0
+        deadline = time.monotonic() + self.args.timeout
         while True:
             pr, threads = self.view(number)
             if pr["headRefOid"] != head:
@@ -296,7 +359,7 @@ class Delivery:
             if waiting != shown:
                 say(f"PR {number} 等待：{'、'.join(waiting)}")
                 shown = waiting
-            if time.monotonic() >= self.deadline:
+            if time.monotonic() >= deadline:
                 raise Stop(5, f"PR {number} 等待逾時，重跑會接續", waiting)
             time.sleep(self.args.poll)
 
@@ -315,15 +378,16 @@ class Delivery:
         return f"PR {number} 已合併，{self.set.base}={self.commit(f'origin/{self.set.base}')}"
 
     def clean(self):
-        """刪除內容已在上游的交付分支。"""
-        base = f"origin/{self.set.base}"
+        """刪除由這裡建立、內容已在上游的交付分支。"""
+        base, pushed = f"origin/{self.set.base}", self.commit(f"origin/{self.branch}")
         self.git("switch", "-q", "--detach", base)
-        for name in (f"refs/heads/{self.branch}", f"origin/{self.branch}"):
-            if self.commit(name) and not self.contains(name, base):
-                return
-        self.git("branch", "-q", "-D", self.branch, check=False)
-        if self.commit(f"origin/{self.branch}"):
-            self.git("push", "-q", "origin", "--delete", self.branch, check=False)
+        local = self.commit(f"refs/heads/{self.branch}")
+        if local and self.contains(local, base):
+            self.git("branch", "-q", "-D", self.branch, check=False)
+        if self.branch in self.mine() and pushed and self.contains(pushed, base):
+            # 只在上游仍是剛才確認過的提交時刪除，期間有人推送就保留。
+            self.git("push", "-q", f"--force-with-lease=refs/heads/{self.branch}:{pushed}", "origin",
+                     f":refs/heads/{self.branch}", check=False)
 
     def run(self):
         head = self.prepare()
@@ -347,12 +411,14 @@ class Delivery:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("config", "state", "repo", "source", "ref", "branch", "title"):
+    for name in ("config", "state", "repo", "ref", "branch", "title"):
         parser.add_argument(f"--{name}", required=True)
+    parser.add_argument("--source", required=True, type=Path)
     parser.add_argument("--body", required=True, type=Path)
     parser.add_argument("--claims", type=Path, help="thala status --json 的輸出")
     parser.add_argument("--merge", action="store_true")
-    parser.add_argument("--timeout", type=float, default=7200)
+    parser.add_argument("--timeout", type=float, default=7200, help="等待 CI 與審查的秒數")
+    parser.add_argument("--preflight-timeout", type=float, default=14400)
     parser.add_argument("--poll", type=float, default=30)
     args = parser.parse_args()
     try:
@@ -360,6 +426,9 @@ def main():
             raise Stop(2, "分支名稱無效")
         if not args.body.is_file():
             raise Stop(2, f"找不到 PR 內文 {args.body}")
+        args.source = args.source.resolve()
+        if not args.source.is_dir():
+            raise Stop(2, f"找不到來源 {args.source}")
         settings = Settings(args.config, args.repo)
         if args.branch == settings.base:
             raise Stop(2, f"交付分支不可與 {settings.base} 相同")
@@ -370,7 +439,10 @@ def main():
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise Stop(3, f"{args.repo} 已有另一個交付在執行") from None
-            message = delivery.run()
+            try:
+                message = delivery.run()
+            except (KeyError, TypeError, ValueError, AttributeError, IndexError) as error:
+                raise Stop(4, f"GitHub 的回覆格式不符預期：{error!r}") from None
     except Stop as stop:
         print(f"{'REFUSED' if stop.code == 3 else 'FAILED'} {stop}")
         for line in stop.details:

@@ -1,4 +1,4 @@
-# M7 與 M8 的開發順序
+# M8 的開發順序
 
 這裡只列還沒做完的事，已完成的項目見 [CHANGELOG](../CHANGELOG.md)。狀態核對到 2027-01-01，之後以 GitHub issues 為準。
 

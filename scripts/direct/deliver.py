@@ -86,10 +86,12 @@ class Settings:
             raise Stop(3, "交付設定的 auto_merge 須為 true 或 false")
         self.intent = entry.get("intent")
         if self.intent is not None and (
-            not isinstance(self.intent, dict) or "key_file" not in self.intent or set(self.intent) - {"key_file", "endpoint", "model"}
-            or any(not isinstance(value, str) or not value for value in self.intent.values())
+            not isinstance(self.intent, dict) or "key_file" not in self.intent
+            or set(self.intent) - {"key_file", "endpoint", "model", "timeout"}
+            or any(not isinstance(value, str) or not value for name, value in self.intent.items() if name != "timeout")
+            or type(self.intent.get("timeout", 30)) not in (int, float) or self.intent.get("timeout", 30) <= 0
         ):
-            raise Stop(3, "交付設定的 intent 須有 key_file，另外只接受 endpoint 與 model")
+            raise Stop(3, "交付設定的 intent 須有 key_file，另外只接受 endpoint、model 與 timeout（秒）")
         self.__dict__.update(lists)
 
 
@@ -429,7 +431,8 @@ class Delivery:
             say("核對 issue 原意")
             options = [part for name, item in self.set.intent.items() for part in (f"--{name.replace('_', '-')}", item)]
             try:
-                done = run(sys.executable, "-I", program, *options, check=False, text=value, timeout=180)
+                done = run(sys.executable, "-I", program, *options, check=False, text=value,
+                           timeout=len(issues) * (3 * self.set.intent.get("timeout", 30) + 10))
             except subprocess.TimeoutExpired:
                 self.notes.append("issue 原意：無法核對（逾時）")
                 return "unsure"

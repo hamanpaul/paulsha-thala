@@ -418,6 +418,20 @@ class DeliverTest(unittest.TestCase):
             def do_POST(self):
                 received.append((self.headers["Authorization"], json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
                 status, scores = pending.pop(0) if len(pending) > 1 else pending[0]
+                if status == "hang":
+                    time.sleep(scores)
+                    return
+                if status == "drip":
+                    # 一直有資料，但永遠不結束。
+                    self.send_response(200)
+                    self.end_headers()
+                    try:
+                        while True:
+                            self.wfile.write(b" ")
+                            self.wfile.flush()
+                            time.sleep(0.1)
+                    except OSError:
+                        return
                 if status == 302:
                     self.send_response(status)
                     self.send_header("Location", scores)
@@ -480,6 +494,26 @@ class DeliverTest(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn("不符", out)
 
+    def test_unreachable_service_is_unsure_and_never_merges(self):
+        for reply, attempts in [((503, (0.95, 0.95, 0.1)), 3), (("hang", 1), 3), (("drip", None), 1)]:
+            with self.subTest(reply[0]):
+                received = self.judge(reply, timeout=0.5)
+                code, out = self.deliver()
+                self.assertEqual(code, 3, out)
+                self.assertIn("未通過 issue 原意核對", out)
+                self.assertRegex(out, "HTTP 503|TimeoutError|逾時")
+                self.assertEqual(len(received), attempts)
+        # 沒有程式在聽。
+        self.judge(self.GOOD)
+        settings = json.loads((self.home / "deliver.json").read_text())["repos"]["alpha"]["intent"]
+        self.configure(intent={**settings, "endpoint": "http://127.0.0.1:1"}, auto_merge=True)
+        code, out = self.deliver()
+        self.assertEqual(code, 3, out)
+        self.assertIn("不確定", out)
+        # 恢復後會重新詢問，不沿用失敗的結果。
+        self.judge(self.GOOD)
+        self.assertIn("已合併", self.deliver()[1])
+
     def test_redirect_never_forwards_the_key(self):
         other = self.judge(self.GOOD)
         address = json.loads((self.home / "deliver.json").read_text())["repos"]["alpha"]["intent"]["endpoint"]
@@ -489,7 +523,7 @@ class DeliverTest(unittest.TestCase):
 
     def test_sent_content_hides_secrets_and_reports_real_file_names(self):
         received = self.judge(self.GOOD)
-        secrets = ["Bearer abcdefgh12345678", "password=hunter2", "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI", "AIza" + "x" * 35, "/".join(("", "home", "some-one", "x"))]
+        secrets = ["Bearer abcdefgh12345678", "password=hunter2", "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI", "AIza" + "x" * 35, *(home.format("some-one") for home in ("/ho" "me/{}/x", "/Us" "ers/{}/x", "C:\\Us" "ers\\{}\\x", "C:\\\\Us" "ers\\\\{}", "/c/Us" "ers/{}/x"))]
         self.body.write_text("說明\n" + "\n".join(secrets) + "\n\nCloses #5\n" + "\n" * 60000)
         self.git(self.source, "mv", "b.py", "新 檔案.py")
         (self.source / "docs").mkdir()
@@ -535,6 +569,7 @@ class DeliverTest(unittest.TestCase):
         for changes, text in [
             ({"preflight": None}, "preflight"), ({"checks": []}, "checks"), ({"github": "alpha"}, "OWNER/REPO"),
             ({"auto_merge": "yes"}, "auto_merge"), ({"chekcs": ["linux"]}, "chekcs"), ({"intent": {"model": "x"}}, "key_file"),
+            ({"intent": {"key_file": "x", "timeout": "9"}}, "timeout"),
         ]:
             with self.subTest(text):
                 self.configure(**changes)

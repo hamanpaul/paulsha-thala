@@ -121,6 +121,18 @@ fn unusable_children_are_refused_before_submission() {
             v["claim"] = json!("small");
             v["budget"] = json!({"id":"b","scope":"claim","owner":{"claim":"small"},"limit":2});
         }),
+        ("保留給子 claim", &|v| {
+            let criteria = v["spec"]["acceptance_criteria"].as_array_mut().unwrap();
+            criteria.push(json!({"id":"child-cli", "statement":"另有用途",
+                "verification":{"review":{"independence":"different_agent_model"}}}));
+        }),
+        ("沒有包含子 claim cli", &|v| {
+            v["claim"] = json!("partial");
+            v["budget"] = json!({"id":"b","scope":"claim","owner":{"claim":"partial"},"limit":48});
+            v["authorization"] = defaults()["authorization"].clone();
+            v["authorization"]["child_claim_allowance"] = json!({"allowed_children":["store"],
+                "budget_units_per_child":16, "total_budget_units":32, "max_children":2});
+        }),
         ("machine_gate", &|v| {
             for criterion in v["spec"]["acceptance_criteria"].as_array_mut().unwrap() {
                 criterion["verification"] =

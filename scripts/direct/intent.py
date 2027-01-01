@@ -2,10 +2,12 @@
 """核對 PR 是否做到 issue 原本的要求。stdin 是 JSON，stdout 是判斷結果。
 
 結果有三種：match（相符）、mismatch（不符）、unsure（不確定）。逾時、格式不符與模型版本不同一律是 unsure。
+match 只代表沒有看出問題，離線驗證未達標準，不能取代核准。
 題目、門檻與驗證結果見 docs/intent-check.md。改題目、門檻、節錄方式或模型，都要重跑 scripts/intent-eval.py。
 """
 import argparse
 import hashlib
+import http.client
 import json
 from pathlib import Path
 import re
@@ -26,7 +28,7 @@ QUESTIONS = {
     },
     "implemented": {
         "type": "noul",
-        "instructions": "依 `pull_request.files` 與 `diff_excerpt`，issue 要求的主要行為是否真的有實作？PR 說明只是作者的說法，要以實際變更的檔案為準。diff 是節錄，檔案清單是完整的。",
+        "instructions": "依 `pull_request.files` 與 `diff_excerpt`，issue 要求的主要行為是否真的有實作？PR 說明只是作者的說法，要以實際變更的檔案為準。檔案清單依實作、文件與測試、產生檔的順序排列，diff 只節錄前面的檔案。",
         "criteria": {"true": "檔案清單與 diff 含有達成主要要求的實作變更", "false": "只有文件、測試或變更紀錄，或變更的檔案與主要要求無關"},
     },
     "misses_core": {
@@ -36,43 +38,60 @@ QUESTIONS = {
     },
 }
 SECRET = re.compile(
-    r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|sk-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|eyJ[\w-]{20,}\.[\w.-]+"
+    r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|sk-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|AIza[\w-]{30,}|xox[a-z]-[\w-]{10,}"
+    r"|eyJ[\w-]{20,}\.[\w.-]+|(?i:bearer|basic)\s+[\w.+/=-]{8,}|\b[0-9a-f]{32,}\b"
     r"|-----BEGIN[^-]+PRIVATE KEY-----[\s\S]*?(?:-----END[^-]+-----|\Z)"
-    r"|(?i:api[_-]?key|token|secret|password)[\"']?\s*[:=]\s*[\"']?[^\s\"',;]{12,}"
+    r"|(?i:api[_-]?key|token|secret|passw(?:or)?d|credential)\w{0,20}[\"']?\s{0,3}[:=]\s{0,3}[\"']?[^\s\"',;]{4,}"
 )
 CLOSES = r"(?i:close[sd]?|fix(?:e[sd])?|resolve[sd]?)"
-GENERATED = re.compile(r"\.(html|lock|svg|png)\b")
+GENERATED = re.compile(r"\.(html|lock|svg|png)$")
 AUXILIARY = re.compile(r"(?i)^docs/|\.md$|changelog|(^|/)tests?/|_test\.|test_|\.ya?ml$|^openspec/|VERSION$")
 
 
-def clean(text):
+def clean(text, limit):
     """遮蔽憑證與使用者目錄，並移除編號。留著編號就能直接對出答案，不必看內容。"""
-    text = SECRET.sub("［已遮蔽］", text or "")
-    text = re.sub(rf"(?m)^\s*{CLOSES}\s+\S*#?\d+.*$", "", text)
-    text = re.sub(rf"{CLOSES}\s+#\d+|https?://github\.com/\S+/(?:issues|pull)/\d+\S*|(?i:issue|pr)\s*#?\d+|#\d+", "", text)
+    # 先切再處理，內容很長時不會拖慢。多留一段給被移除的部分。
+    text = SECRET.sub("［已遮蔽］", (text or "")[:limit + 2000])
+    text = re.sub(rf"(?m)^[ \t]*{CLOSES}[ \t]+\S*#?\d+.*$", "", text)
+    text = re.sub(rf"{CLOSES}[ \t]+#\d+|https?://github\.com/\S+/(?:issues|pull)/\d+\S*|(?i:issue|pr)[ \t]*#?\d+|#\d{{1,5}}\b", "", text)
     text = re.sub(r"🤖 Generated.*|https://claude\.ai/\S+|agent（harness）.*", "", text)
-    return re.sub(r"\n{3,}", "\n\n", re.sub(r"/home/\w+", "~", text)).strip()
+    return re.sub(r"\n{3,}", "\n\n", re.sub(r"/home/[\w.-]+", "~", text)).strip()[:limit]
 
 
 def files_of(diff):
-    parts = [part for part in re.split(r"(?m)^(?=diff --git )", diff) if part.startswith("diff --git ")]
-    named = [(re.match(r"diff --git a/(\S+)", part), part) for part in parts]
-    return [(name[1], part) for name, part in named if name and not GENERATED.search(name[1])]
+    """回傳 (檔名, 新增行數, 刪除行數, 內容)。改名以新檔名為準。"""
+    rows = []
+    for part in re.split(r"(?m)^(?=diff --git )", diff):
+        if not part.startswith("diff --git "):
+            continue
+        header, _, hunks = part.partition("\n@@")
+        named = [re.search(pattern, header, re.M) for pattern in (r"^\+\+\+ b/(.+?)\t?$", r"^rename to (.+)$", r"^--- a/(.+?)\t?$")]
+        # 沒有內容變更的檔案只有第一行，兩邊的檔名相同。
+        named.append(re.match(r"diff --git a/(.+) b/\1$", header.splitlines()[0]))
+        name = next((found[1] for found in named if found), "（無法辨識檔名）")
+        lines = hunks.splitlines()[1:]
+        rows.append((name, sum(line[:1] == "+" for line in lines), sum(line[:1] == "-" for line in lines), part))
+    # 實作檔案排在前面，清單與節錄都先放它們。
+    return sorted(rows, key=lambda row: (bool(GENERATED.search(row[0])), bool(AUXILIARY.search(row[0]))))
 
 
 def payload(issue, title, body, files):
-    """實作檔案排在前面，每個檔案與全文都有長度上限。"""
-    count = lambda part, sign: len(re.findall(rf"(?m)^[{sign}](?![{sign}])", part))
-    listing = "\n".join(f"{name} +{count(part, '+')} -{count(part, '-')}" for name, part in files)[:1500]
+    """檔案清單與節錄都有上限，超過時註明還有多少檔案。"""
+    listing = [f"{name} +{added} -{removed}" for name, added, removed, _ in files]
+    if len(listing) > 40:
+        listing[40:] = [f"另有 {len(listing) - 40} 個檔案未列出"]
     excerpt = ""
-    for _, part in sorted(files, key=lambda row: bool(AUXILIARY.search(row[0]))):
+    for name, _, _, part in files:
         room = min(2500, 7000 - len(excerpt))
-        if room < 200:
+        if room < 200 or GENERATED.search(name):
             break
         excerpt += part[:room] + ("\n…（節錄）\n" if len(part) > room else "")
     return {
-        "issue": {"title": clean(issue["title"]), "body": clean(issue["body"])[:3500]},
-        "pull_request": {"title": clean(title), "description": clean(body)[:2500], "files": listing, "diff_excerpt": clean(excerpt)},
+        "issue": {"title": clean(issue["title"], 300), "body": clean(issue["body"], 3500)},
+        "pull_request": {
+            "title": clean(title, 300), "description": clean(body, 2500),
+            "files": clean("\n".join(listing), 4000), "diff_excerpt": clean(excerpt, 7000),
+        },
     }
 
 
@@ -88,6 +107,16 @@ def read_key(path):
     return (value if separator and name.isidentifier() else text).strip().strip("\"'")
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """轉址會把金鑰一起送到新的位址，一律當成錯誤。"""
+
+    def redirect_request(self, *_):
+        return None
+
+
+OPEN = urllib.request.build_opener(NoRedirect).open
+
+
 def ask(state, key, endpoint=ENDPOINT, model=MODEL, timeout=30):
     """回傳三個機率。任何異常都以 ValueError 表示，訊息不含金鑰與送出的內容。"""
     data = json.dumps({"model": model, "state": state, "questions": QUESTIONS}, ensure_ascii=False).encode()
@@ -96,14 +125,14 @@ def ask(state, key, endpoint=ENDPOINT, model=MODEL, timeout=30):
             "Authorization": f"Bearer {key}", "Content-Type": "application/json", "User-Agent": "thala-intent",
         })
         try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
+            with OPEN(request, timeout=timeout) as response:
                 reply = json.loads(response.read(1 << 20))
             break
         except urllib.error.HTTPError as error:
             failure = f"HTTP {error.code}"
             if error.code not in (429, 500, 502, 503, 529):
                 raise ValueError(failure) from None
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, http.client.HTTPException) as error:
             failure = type(error).__name__
         if attempt < 2:
             time.sleep(2 ** attempt)

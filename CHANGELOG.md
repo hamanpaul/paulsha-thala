@@ -6,6 +6,12 @@
 
 ## [Unreleased]
 
+## [0.0.8] - 2027-01-01
+
+資料庫維持 schema 8，從 0.0.7 升級不需轉換資料。`rollback-runtime` 會還原升級前的備份，升級後寫入的資料會放棄。
+
+Codex 登入若是從平常使用的那一份複製來的，請改用 Thala 專用的登入，見[直接部署的安裝步驟](docs/runbook/direct-install.md#放入憑證與-repo)。
+
 ### Changed
 
 - [開發順序](docs/m7-roadmap.md)把 JEV 自動判斷移出 M7，接下來只剩跨主機管理。

@@ -3495,11 +3495,20 @@ fn remove_delivered_credentials(
         .chain(config.api_profiles.iter().map(|profile| &profile.key_file))
         .map(String::as_str)
         .chain(["pi/workspace-id", "pi/vertex-key"])
+        // 交付時也用同一規則拒絕絕對路徑與 `..`，所以這些路徑不會有交付過的檔案。
+        .filter(|file| crate::skills::validate_relative_file_path(file).is_ok())
         .collect::<BTreeSet<_>>();
     for path in paths {
+        let Ok(root) = fs::canonicalize(path) else {
+            continue;
+        };
         for file in &files {
-            let credential = path.join(file);
-            if fs::symlink_metadata(&credential).is_ok() {
+            let credential = root.join(file);
+            let inside = credential
+                .parent()
+                .and_then(|parent| fs::canonicalize(parent).ok())
+                .is_some_and(|parent| parent.starts_with(&root));
+            if inside && fs::symlink_metadata(&credential).is_ok() {
                 fs::remove_file(credential)?;
             }
         }
@@ -5941,6 +5950,42 @@ mod tests {
         // 授予紀錄不變，但封存只供診斷，不留下憑證（#218）。
         assert!(!archived.join("pi/key").exists());
         assert!(archived.join("pi/settings.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn abandoned_credential_cleanup_stays_inside_the_archive() {
+        let (temp, mut config, connection, job) = abandoned_fixture(false);
+        let home = temp.path().join("preparation");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(home.join(".codex")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        for file in [
+            outside.join("key"),
+            outside.join("auth.json"),
+            home.join(".codex/auth.json"),
+        ] {
+            fs::write(file, b"secret").unwrap();
+        }
+        std::os::unix::fs::symlink(&outside, home.join("linked")).unwrap();
+        let mut table: crate::agents::HarnessCommandTable =
+            serde_json::from_str(include_str!("../harness/codex.json")).unwrap();
+        table.credential_files = vec![
+            outside.join("key").display().to_string(),
+            "../outside/key".into(),
+            "linked/auth.json".into(),
+            ".codex/auth.json".into(),
+        ];
+        config.harness_tables = vec![table];
+        super::isolate_unlaunched(&connection, &config, &job, &[&home]).unwrap();
+        assert!(outside.join("key").exists() && outside.join("auth.json").exists());
+        let archived = fs::read_dir(&config.paths.isolation_root)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert!(!archived.join(".codex/auth.json").exists());
     }
 
     #[cfg(unix)]

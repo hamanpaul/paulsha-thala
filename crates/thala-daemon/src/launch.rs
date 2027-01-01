@@ -4518,18 +4518,6 @@ mod worktree_path_id_tests {
         let detail = unsafe_worktree_path_detail("wt-root", hidden).expect("leading dot");
         assert!(detail.contains("unsafe claim id"), "{detail}");
 
-        // Core 建立的子 claim 是 `<父 claim>+<子名稱>`，只有 claim 這一段可以這樣寫。
-        assert_eq!(
-            unsafe_worktree_path_detail("wt-root", "wt-root/claim-1+cli/job-1/1"),
-            None
-        );
-        for path in ["claim-1+/job-1/1", "a+b+c/job-1/1", "claim-1/job+1/1"] {
-            assert!(
-                unsafe_worktree_path_detail("wt-root", &format!("wt-root/{path}")).is_some(),
-                "{path}"
-            );
-        }
-
         let parent_job = "wt-root/claim-1/../1";
         let detail = unsafe_worktree_path_detail("wt-root", parent_job).expect("parent job");
         assert!(detail.contains("unsafe job id"), "{detail}");

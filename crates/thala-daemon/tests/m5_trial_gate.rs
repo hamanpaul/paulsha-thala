@@ -9517,12 +9517,12 @@ fn development_workflow() -> Workflow {
     .expect("satisfy_until_done workflow")
 }
 
-/// 內建 multi-producer→integrate（coverage／research）workflow。
+/// 非 development 的內建 workflow，用來提交 coverage 與 spec 輸入。調查研究要列出子 claim，這裡不需要。
 fn research_workflow() -> Workflow {
     serde_json::from_str(include_str!(
-        "../../thala-domain/tests/fixtures/workflow/multi_producer_integrate.json"
+        "../../thala-domain/tests/fixtures/workflow/generate_select.json"
     ))
-    .expect("multi_producer_integrate workflow")
+    .expect("generate_select workflow")
 }
 
 /// CLI 提交用的 SubmitRecord（claim id＝`name`，spec／budget id 依名稱各自獨立）。`freeze` 為 Some 時授權綁其

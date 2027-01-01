@@ -833,6 +833,18 @@ fn revoking_the_child_allowance_never_reviews_nothing() {
     }
 }
 
+/// Core 建立的子 claim 是 `<父 claim>+<子名稱>`，worktree 路徑只有 claim 這一段可以這樣寫。
+#[test]
+fn child_claims_may_have_worktrees() {
+    let refusal = |path: &str| {
+        crate::launch::unsafe_worktree_path_detail("wt-root", &format!("wt-root/{path}"))
+    };
+    assert_eq!(refusal("claim-1+cli/job-1/1"), None);
+    for path in ["claim-1+/job-1/1", "a+b+c/job-1/1", "claim-1/job+1/1"] {
+        assert!(refusal(path).is_some(), "{path}");
+    }
+}
+
 /// 子 claim 的 worktree 要能對回原本的 claim，否則會被當成沒有主人而清掉。
 #[test]
 fn child_worktrees_belong_to_their_claim() {

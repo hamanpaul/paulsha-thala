@@ -6,6 +6,12 @@
 
 ## [Unreleased]
 
+## [0.0.10] - 2027-01-02
+
+資料庫維持 schema 8，從 0.0.9 升級不需轉換資料。`rollback-runtime` 會還原升級前的備份，升級後寫入的資料會放棄。
+
+`submit --dry-run` 的輸出多一段 `workflow_preview`，送出時會忽略。送件檔若指定了和任務類型預設不同的 `workflow`，需要補上 `workflow_reason`。
+
 ### Added
 
 - 送件時依任務類型選用工作流程。在送件檔填 `task_class` 即可，改用別種流程須附 `workflow_reason`，理由會保存並列入 `workflow stats`。`--dry-run` 顯示選用依據、至少需要的 job 數與 budget。使用一般流程的既有送件檔與授權範本不需修改。

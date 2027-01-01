@@ -102,6 +102,11 @@ class Cleanup:
         except (OSError, ValueError, KeyError, TypeError):
             # 升級中斷時，紀錄與現役不同，無法判斷哪一版還需要。
             raise Stop(3, "升級紀錄與現役版本不符，請先完成或退回升級") from None
+        try:
+            if self.previous:
+                self.identify(self.previous)
+        except (OSError, ValueError, KeyError, TypeError):
+            raise Stop(3, f"退回目標 {self.previous} 不存在或已損壞，全部保留") from None
 
     def identify(self, name):
         """目錄名稱取自映像 Id。回傳完整 Id 與匯出時間。"""
@@ -158,17 +163,20 @@ class Cleanup:
                     keep = "映像有多個標籤"
             yield {**row, "keep": keep}
 
-    def delete(self, row):
-        """先刪映像再刪目錄。目錄留到最後，中途失敗時重跑仍認得這個版本。"""
-        if row["image"]:
-            for tag in row["tags"]:
-                if docker("image", "inspect", "--format", "{{.Id}}", tag).strip() != row["image"]:
-                    raise OSError(f"{tag} 已指向其他映像")
-                docker("image", "rm", tag, timeout=600)
-            if not row["tags"]:
-                docker("image", "rm", row["image"], timeout=600)
+    def check_unused(self, row):
         if os.readlink(self.runtimes / "current") == row["name"] or users(row["path"]):
             raise OSError("現在使用中")
+
+    def delete(self, row):
+        """先刪映像再刪目錄。目錄留到最後，中途失敗時重跑仍認得這個版本。"""
+        self.check_unused(row)
+        if row["image"]:
+            # 保留規則排除了多個標籤。
+            target = (row["tags"] or [row["image"]])[0]
+            if docker("image", "inspect", "--format", "{{.Id}}", target).strip() != row["image"]:
+                raise OSError(f"{target} 已指向其他映像")
+            docker("image", "rm", target, timeout=600)
+            self.check_unused(row)
         # 改名後再刪，中斷時不會留下看似完整的執行檔。匯出的目錄是唯讀。
         doomed = self.runtimes / f"{DELETING}{row['name']}"
         if row["path"] != doomed:
@@ -181,7 +189,7 @@ class Cleanup:
         try:
             rows = list(self.versions())
         except (OSError, ValueError, KeyError, IndexError) as error:
-            raise Stop(4, f"無法查詢映像，沒有刪除任何項目：{error}") from None
+            raise Stop(4, f"無法查詢版本或映像，沒有刪除任何項目：{error}") from None
         lines, failed, freed, log = [], 0, 0, None
         if self.args.apply and not all(row["keep"] for row in rows):
             try:
@@ -196,17 +204,15 @@ class Cleanup:
                 lines.append(f"保留 {label}（{row['keep']}）")
                 continue
             if log:
+                entry = {"unix": int(time.time()), "version": row["name"], "image": row["image"], "tags": row["tags"], "bytes": size}
                 try:
+                    # 先記錄再刪除，寫不進去就不刪。
+                    log.write(json.dumps(entry, ensure_ascii=False).encode() + b"\n")
                     self.delete(row)
                 except OSError as error:
                     failed += 1
                     lines.append(f"失敗 {label}（{error}）")
                     continue
-                entry = {"unix": int(time.time()), "version": row["name"], "image": row["image"], "tags": row["tags"], "bytes": size}
-                try:
-                    log.write(json.dumps(entry, ensure_ascii=False).encode() + b"\n")
-                except OSError as error:
-                    raise Stop(4, f"已刪除 {label}，但無法寫入清理紀錄，其餘沒有處理：{error.strerror}") from None
             freed += size
             lines.append(f"{'已刪除' if self.args.apply else '可刪除'} {label}")
         return lines, failed, freed

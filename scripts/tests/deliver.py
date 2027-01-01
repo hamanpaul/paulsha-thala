@@ -22,12 +22,13 @@ def tip(pr):
     except subprocess.CalledProcessError: return pr["head"]
 prs = state["prs"]
 if args[:2] == ["pr", "list"]:
-    print(json.dumps([{"number": p["number"], "state": p["state"], "headRefOid": p["head"] if p["state"] != "OPEN" else tip(p), "body": p["body"]} for p in prs if p["branch"] == value("--head") and value("--state") in ("all", p["state"].lower())]))
+    print(json.dumps([{"number": p["number"], "state": p["state"], "headRefOid": p["head"] if p["state"] != "OPEN" else tip(p), "title": p["title"], "body": p["body"]} for p in prs if p["branch"] == value("--head") and value("--state") in ("all", p["state"].lower())]))
 elif args[:2] == ["pr", "create"]:
     prs.append({"number": 7 + len(prs), "state": "OPEN", "branch": value("--head"), "head": "", "body": open(value("--body-file")).read(), "title": value("--title")}); save()
 elif args[:2] == ["pr", "edit"]:
     pr = next(p for p in prs if str(p["number"]) == args[2])
     if "--body-file" in args: pr["body"] = open(value("--body-file")).read()
+    if "--title" in args: pr["title"] = value("--title")
     if "--add-reviewer" in args: state["requested"] = state.get("requested", 0) + 1
     save()
 elif args[:2] == ["pr", "view"]:
@@ -52,8 +53,9 @@ else: sys.exit("unexpected " + " ".join(args))
 '''
 
 
-def check(name, conclusion, when="2027-01-01T00:00:00Z", workflow="Tests"):
-    return {"name": name, "workflowName": workflow, "conclusion": conclusion, "startedAt": when, "detailsUrl": f"https://ci/{name}"}
+def check(name, conclusion, when="2027-01-01T00:00:00Z", workflow="Tests", run=1, job=1):
+    return {"name": name, "workflowName": workflow, "conclusion": conclusion, "startedAt": when,
+            "detailsUrl": f"https://ci/actions/runs/{run}/job/{job}"}
 
 
 GREEN = {
@@ -241,6 +243,7 @@ class DeliverTest(unittest.TestCase):
             ({**GREEN, "statusCheckRollup": [check("linux", "FAILURE"), check("linux", "", "")]}, "CI linux"),
             ({**GREEN, "statusCheckRollup": [check("linux", "SKIPPED", "2027-01-02T00:00:00Z")]}, "CI linux"),
             ({**GREEN, "statusCheckRollup": [check("linux", "SUCCESS"), check("linux", "", "", "Other")]}, "CI linux"),
+            ({**GREEN, "statusCheckRollup": [check("linux", "SUCCESS", run=1), check("linux", "CANCELLED", run=2)]}, "CI linux"),
             ({**GREEN, "reviews": [old]}, "copilot 審查"),
             ({**GREEN, "reviews": [{**old, "state": "DISMISSED", "commit": {"oid": "HEAD"}}]}, "copilot 審查"),
             ({**GREEN, "mergeStateStatus": "BLOCKED"}, "GitHub 允許合併"),
@@ -255,8 +258,10 @@ class DeliverTest(unittest.TestCase):
 
     def test_only_the_latest_result_of_each_check_counts(self):
         later = "2027-01-02T00:00:00Z"
+        # 較舊的執行可能因排隊而較晚開始，先後看執行編號。加標籤產生的略過紀錄不算。
         self.views({**GREEN, "statusCheckRollup": [
-            check("linux", "FAILURE"), check("linux", "SUCCESS", later), check("linux", "CANCELLED", "2027-01-03T00:00:00Z")]})
+            check("linux", "FAILURE", later, run=5, job=9), check("linux", "SUCCESS", run=12, job=3),
+            check("linux", "SKIPPED", later, run=13, job=4)]})
         self.assertEqual(self.deliver("--merge")[0], 0)
 
     def test_progresses_through_pending_to_green(self):
@@ -295,17 +300,41 @@ class DeliverTest(unittest.TestCase):
             listing.write_text(text)
             self.assertEqual(self.deliver("--claims", str(listing))[0], 0)
 
-    def test_manual_edits_to_the_pull_request_are_kept(self):
+    def test_title_and_body_follow_the_command_until_edited_on_github(self):
+        self.configure(preflight=[str(self.preflight), "{title}"])
+        pull = lambda: self.state()["prs"][0]
         self.assertEqual(self.deliver()[0], 0)
         self.body.write_text("新說明\n")
-        self.assertEqual(self.deliver()[0], 0)
-        self.assertEqual(self.state()["prs"][0]["body"].strip(), "新說明")
+        self.assertEqual(self.deliver("--title", "fix: y")[0], 0)
+        self.assertEqual((pull()["title"], pull()["body"].strip()), ("fix: y", "新說明"))
         prs = self.state()["prs"]
-        prs[0]["body"] = "新說明\n\nCloses #9\n"
+        prs[0].update(title="docs: 手動", body="新說明\n\nCloses #9\n")
         self.state(prs=prs)
         self.body.write_text("再改\n")
-        self.assertEqual(self.deliver()[0], 0)
-        self.assertIn("Closes #9", self.state()["prs"][0]["body"])
+        for _ in range(2):
+            self.assertEqual(self.deliver("--title", "fix: z")[0], 0)
+            self.assertEqual(pull()["title"], "docs: 手動")
+            self.assertIn("Closes #9", pull()["body"])
+        # preflight 檢查的是實際會合併的標題。
+        self.assertEqual((self.home / "preflights").read_text().splitlines(), ["feat: x", "fix: y", "docs: 手動"])
+
+    def test_branch_name_reused_by_others_after_delivery_is_kept(self):
+        self.assertIn("已合併", self.deliver("--merge")[1])
+        self.git(self.upstream, "branch", "feature/x", "main")
+        self.write("b.py", "more\n", "more")
+        self.assertIn("不是由這裡建立", self.deliver("--merge")[1])
+        self.assertIn("feature/x", self.branches())
+
+    def test_rejected_first_push_does_not_claim_the_branch(self):
+        # preflight 期間有人用同一個名稱推了別的內容。
+        other = self.git(self.source, "commit-tree", "origin/main^{tree}", "-p", "origin/main", "-m", "someone else")
+        self.git(self.source, "push", "-q", "origin", f"{other}:refs/heads/spare")
+        original = self.preflight.read_text()
+        self.preflight.write_text(f"#!/bin/sh\ngit -C '{self.upstream}' branch feature/x {other}\n")
+        self.assertIn("push 被拒絕", self.deliver("--merge")[1])
+        self.preflight.write_text(original)
+        self.assertIn("不是由這裡建立", self.deliver("--merge")[1])
+        self.assertEqual(self.git(self.upstream, "rev-parse", "feature/x"), other)
 
     def test_branch_created_by_others_is_neither_used_nor_deleted(self):
         self.git(self.upstream, "branch", "feature/x", "main")
@@ -317,7 +346,7 @@ class DeliverTest(unittest.TestCase):
 
     def test_branch_of_an_existing_pull_request_is_kept_after_merge(self):
         self.git(self.source, "push", "-q", "origin", "managed:feature/x")
-        self.state(prs=[{"number": 7, "state": "OPEN", "branch": "feature/x", "head": "", "body": "手動開的"}])
+        self.state(prs=[{"number": 7, "state": "OPEN", "branch": "feature/x", "head": "", "title": "feat: x", "body": "手動開的"}])
         self.assertIn("已合併", self.deliver("--merge")[1])
         self.assertIn("feature/x", self.branches())
         self.assertEqual(self.calls("pr create"), 0)

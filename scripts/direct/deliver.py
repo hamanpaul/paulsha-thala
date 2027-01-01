@@ -17,8 +17,8 @@ import sys
 import tempfile
 import time
 
-# 同名檢查重跑時只看最新一筆。略過與取消的是被新事件取代的舊紀錄。
-IGNORED = {"SKIPPED", "CANCELLED", "NEUTRAL", "STALE"}
+# 加標籤等事件會產生略過的紀錄，不代表重新檢查過。
+IGNORED = {"SKIPPED", "NEUTRAL", "STALE"}
 RUNNING = {"", "PENDING", "EXPECTED", "IN_PROGRESS", "QUEUED"}
 THREADS = (
     "query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name)"
@@ -96,7 +96,7 @@ class Delivery:
         self.tree, self.branch = self.root / "checkout", args.branch
         self.record, self.body = self.root / "preflight.json", self.root / "body.md"
         # 由這裡建立的上游分支與最後寫入的 PR 內文。只有這些可以刪除或覆寫。
-        self.owned = self.root / "owned.json"
+        self.owned, self.edited = self.root / "owned.json", set()
 
     def git(self, *argv, check=True):
         return run("git", *argv, cwd=self.tree, check=check)
@@ -115,6 +115,16 @@ class Delivery:
         entries = self.mine()
         entries[self.branch] = {**entries.get(self.branch, {}), **changes}
         write(self.owned, entries)
+
+    def forget(self):
+        entries = self.mine()
+        if entries.pop(self.branch, None) is not None:
+            write(self.owned, entries)
+
+    def owns(self, pushed):
+        """上游分支含有上次由這裡 push 的提交，才是同一條交付分支。"""
+        head = self.mine().get(self.branch, {}).get("head")
+        return bool(head and self.commit(head) and self.contains(head, pushed))
 
     def contains(self, ancestor, descendant):
         return self.git("merge-base", "--is-ancestor", ancestor, descendant, check=False).returncode == 0
@@ -146,7 +156,7 @@ class Delivery:
         # 沿用上次併好的提交，preflight 的結果才能繼續使用。
         start = local if local and self.contains(source, local) else source
         if pushed:
-            if self.branch not in self.mine() and not self.pulls("open"):
+            if not self.owns(pushed) and not self.pulls("open"):
                 raise Stop(3, f"上游已有 {self.branch}，不是由這裡建立，請改用其他名稱")
             start = pushed
             if local and not self.contains(local, pushed):
@@ -196,6 +206,18 @@ class Delivery:
             body += "\n\n## 收錄的 claim\n\n" + "\n".join(sorted(rows))
         self.body.write_text(body + "\n", encoding="utf-8")
 
+    def adopt(self, found):
+        """GitHub 上手動改過的標題與內文以 GitHub 為準，讓 preflight 檢查的就是會合併的內容。"""
+        posted = self.mine().get(self.branch, {})
+        if found["title"] not in (self.args.title, posted.get("title")):
+            say("PR 標題在 GitHub 上改過，沿用該標題")
+            self.args.title = found["title"]
+            self.edited.add("title")
+        if found["body"].split() not in (self.body.read_text(encoding="utf-8").split(), posted.get("body", "").split()):
+            say("PR 內文在 GitHub 上改過，沿用該內文")
+            self.body.write_text(found["body"], encoding="utf-8")
+            self.edited.add("body")
+
     def preflight(self, head):
         fields = {
             "title": self.args.title, "body": str(self.body.resolve()), "branch": self.branch,
@@ -239,7 +261,7 @@ class Delivery:
     def pulls(self, state):
         return json.loads(self.gh(
             "pr", "list", "-R", self.set.github, "--head", self.branch, "--base", self.set.base,
-            "--state", state, "--limit", "50", "--json", "number,state,headRefOid,body",
+            "--state", state, "--limit", "50", "--json", "number,state,headRefOid,title,body",
         ).stdout)
 
     def find(self, head):
@@ -257,27 +279,30 @@ class Delivery:
     def publish(self, head):
         if self.commit(f"origin/{self.branch}") != head:
             say("push")
-            if not self.commit(f"origin/{self.branch}"):
-                self.remember()
+            pushed = self.commit(f"origin/{self.branch}")
+            mine = not pushed or self.owns(pushed)
+            if not pushed:
+                # 先記下，push 後立刻中斷時才認得。被拒絕時別人的分支不含這個提交，不會誤認。
+                self.remember(head=head)
             done = self.git("push", "-q", "origin", f"{head}:refs/heads/{self.branch}", check=False)
             if done.returncode:
                 raise Stop(3, "push 被拒絕，不會強制覆寫", done.stderr.splitlines()[-5:])
+            if mine:
+                self.remember(head=head)
         found, body = self.find(head), self.body.read_text(encoding="utf-8")
-        if found and found["body"].split() != body.split():
-            if found["body"].split() == self.mine().get(self.branch, {}).get("body", "").split():
-                self.gh("pr", "edit", found["number"], "-R", self.set.github, "--body-file", self.body)
-                self.remember(body=body)
-            else:
-                say("PR 內文在 GitHub 上改過，保留不覆寫")
+        if found and (found["title"] != self.args.title or found["body"].split() != body.split()):
+            self.gh("pr", "edit", found["number"], "-R", self.set.github, "--title", self.args.title, "--body-file", self.body)
         if not found:
             say("開 PR")
             labels = [part for label in self.set.labels for part in ("--label", label)]
             self.gh("pr", "create", "-R", self.set.github, "--base", self.set.base, "--head", self.branch,
                     "--title", self.args.title, "--body-file", self.body, *labels)
             found = self.find(head)
-            self.remember(body=body)
             if not found:
                 raise Stop(4, "已送出開 PR 的要求，但查不到 PR，請稍後重跑")
+        # 只記由這裡寫入的內容，手動改過的下次才認得出來。
+        written = {"title": self.args.title, "body": body}
+        self.remember(**{name: value for name, value in written.items() if name not in self.edited})
         return found["number"]
 
     def view(self, number):
@@ -313,16 +338,18 @@ class Delivery:
             # 不同 workflow 可以有同名的工作，要分開看。
             name = (check.get("workflowName") or "", check.get("name") or check.get("context"))
             result = (check.get("conclusion") or check.get("state") or "").upper()
-            when = check.get("startedAt") or check.get("createdAt") or ""
-            # 重跑中的一筆優先於舊結果，還沒開始時沒有可比較的時間。
-            row = (result in RUNNING, when, result, check.get("detailsUrl") or check.get("targetUrl") or "")
-            if result not in IGNORED and row >= latest.get(name, (False, "", "", "")):
-                latest[name] = row
-        failed = [f"{name[1]} {row[2]} {row[3]}" for name, row in latest.items() if row[2] not in RUNNING | {"SUCCESS"}]
+            url = check.get("detailsUrl") or check.get("targetUrl") or ""
+            # 排隊會讓較舊的執行較晚開始，先後以網址中的執行與工作編號為準。還沒完成的一律優先。
+            order = (result in RUNNING, [int(part) for part in re.findall(r"/(?:runs|job)/(\d+)", url)],
+                     check.get("startedAt") or check.get("createdAt") or "")
+            if result not in IGNORED and (name not in latest or order >= latest[name][0]):
+                latest[name] = (order, result, url)
+        failed = [f"{name[1]} {result} {url}" for name, (_, result, url) in latest.items()
+                  if result not in RUNNING | {"SUCCESS", "CANCELLED"}]
         if failed:
             raise Stop(3, "CI 未通過", failed)
-        passed = {name[1] for name, row in latest.items() if row[2] == "SUCCESS"}
-        unfinished = {name[1] for name, row in latest.items() if row[2] != "SUCCESS"}
+        passed = {name[1] for name, row in latest.items() if row[1] == "SUCCESS"}
+        unfinished = {name[1] for name, row in latest.items() if row[1] != "SUCCESS"}
         waiting = [f"CI {name}" for name in dict.fromkeys([*self.set.checks, *sorted(unfinished)])
                    if name in unfinished or name not in passed]
         reviews = {}
@@ -386,10 +413,12 @@ class Delivery:
         local = self.commit(f"refs/heads/{self.branch}")
         if local and self.contains(local, base):
             self.git("branch", "-q", "-D", self.branch, check=False)
-        if self.branch in self.mine() and pushed and self.contains(pushed, base):
+        if pushed and self.owns(pushed) and self.contains(pushed, base):
             # 只在上游仍是剛才確認過的提交時刪除，期間有人推送就保留。
             self.git("push", "-q", f"--force-with-lease=refs/heads/{self.branch}:{pushed}", "origin",
                      f":refs/heads/{self.branch}", check=False)
+        # 之後有人重用同一個名稱時，不能沿用這次的紀錄。
+        self.forget()
 
     def run(self):
         head = self.prepare()
@@ -401,6 +430,8 @@ class Delivery:
         found = self.find(head)
         if found and found["state"] == "MERGED":
             return self.finish(found["number"], head)
+        if found:
+            self.adopt(found)
         self.preflight(head)
         number = self.publish(head)
         self.wait(number, head)

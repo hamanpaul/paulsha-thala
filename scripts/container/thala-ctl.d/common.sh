@@ -545,22 +545,25 @@ thala_ctl_daemon_ready() {
   fi
 }
 
-# SIGHUP 會重新啟動 daemon。參數是送出訊號前的就緒紀錄，等新的 daemon 與 Core 都能回應才返回。
+# SIGHUP 會重新啟動 daemon。參數是送出訊號前的就緒紀錄，等新的 daemon 就緒才返回。
+# 同 UID 的直接部署與單一帳號容器另外等 daemon 與 Core 載入 repo 登記，其餘部署沒有這項查詢。
 thala_ctl_wait_reloaded() {
-  local before="$1" timeout="${THALA_HEALTH_TIMEOUT_SECS:-120}" start=$SECONDS ready stage
+  local before="$1" timeout="${THALA_HEALTH_TIMEOUT_SECS:-120}" start=$SECONDS ready out stage
   while :; do
     stage='新的 daemon 尚未就緒'
     ready="$(thala_ctl_daemon_ready)"
     if [[ -n "$ready" && "$ready" != "$before" ]]; then
       thala_ctl_is_direct || return 0
       stage='daemon 與 Core 尚未載入 repo 登記'
-      case "$(thala_ctl_exec_raw repo list 2>&1)" in
-        *'請先確認 daemon 與 Core'*|*'尚未取得 daemon 與 Core'*|*待載入*) ;;
-        *) return 0 ;;
-      esac
+      if out="$(thala_ctl_exec_raw repo list 2>&1)" || [[ "$out" == *'線上登記只支援'* ]]; then
+        case "$out" in
+          *'請先確認 daemon 與 Core'*|*'尚未取得 daemon 與 Core'*|*待載入*) ;;
+          *) return 0 ;;
+        esac
+      fi
     fi
     (( SECONDS - start < timeout )) || thala_ctl_timeout "已送出 SIGHUP，但等待逾時：$stage"
-    sleep 0.2
+    sleep 0.5
   done
 }
 

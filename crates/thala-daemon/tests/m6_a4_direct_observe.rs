@@ -8,7 +8,7 @@ use std::fs;
 fn setup() -> Fixture {
     let f = Fixture::new();
     let r = f.tmp.path();
-    executable(&r.join("program/bin/thala"), &format!("#!/bin/sh\nprintf '%s %s\\n' \"$*\" \"$THALA_RUN_DIR\" >> '{0}/calls'\ncase \"$*\" in health) echo health-detail; exit \"$(cat '{0}/health-code')\";; doctor) echo doctor-detail; exit \"$(cat '{0}/doctor-code')\";; 'admin check-config') exit \"$(cat '{0}/check-code')\";; 'repo list') [ -s '{0}/repo-list' ] && sed -n '1p' '{0}/repo-list' && sed -i 1d '{0}/repo-list';; 'drain status --json') echo '{{\"gates\":[{{\"reason\":\"host_disk_low\",\"closed_seq\":null}}]}}';; esac\n", r.display()));
+    executable(&r.join("program/bin/thala"), &format!("#!/bin/sh\nprintf '%s %s\\n' \"$*\" \"$THALA_RUN_DIR\" >> '{0}/calls'\ncase \"$*\" in health) echo health-detail; exit \"$(cat '{0}/health-code')\";; doctor) echo doctor-detail; exit \"$(cat '{0}/doctor-code')\";; 'admin check-config') exit \"$(cat '{0}/check-code')\";; 'repo list') line=$(sed -n 1p '{0}/repo-list' 2>/dev/null); sed -i 1d '{0}/repo-list' 2>/dev/null; echo \"$line\"; case \"$line\" in 失敗*) exit 3;; esac;; 'drain status --json') echo '{{\"gates\":[{{\"reason\":\"host_disk_low\",\"closed_seq\":null}}]}}';; esac\n", r.display()));
     for (name, value) in [
         ("health-code", "0"),
         ("doctor-code", "0"),
@@ -111,11 +111,19 @@ fn reload_waits_until_daemon_and_core_are_loaded() {
     fs::write(r.join("daemon-ready.json"), "old").unwrap();
     fs::write(
         r.join("repo-list"),
-        "repo=alpha 可派工=否 狀態=請先確認 daemon 與 Core 正在執行\nrepo=alpha 可派工=否 狀態=待載入\nrepo=alpha 可派工=是 狀態=已載入\n",
+        "失敗：狀態庫忙碌\nrepo=alpha 可派工=否 狀態=請先確認 daemon 與 Core 正在執行\nrepo=alpha 可派工=否 狀態=待載入\nrepo=alpha 可派工=是 狀態=已載入\n",
     )
     .unwrap();
     output(&f, &["reload"], 0, "OK reload");
-    assert_eq!(f.calls().matches("repo list").count(), 3);
+    assert_eq!(f.calls().matches("repo list").count(), 4);
+    // 不同帳號隔離的直接部署沒有這項查詢，不能一直等。
+    fs::write(
+        r.join("repo-list"),
+        "失敗：線上登記只支援 Linux 同 UID 直接部署\n",
+    )
+    .unwrap();
+    output(&f, &["reload"], 0, "OK reload");
+    assert_eq!(f.calls().matches("repo list").count(), 5);
 
     fs::write(r.join("no-restart"), "").unwrap();
     let late = f

@@ -19,7 +19,7 @@ thala_ctl_doctor() {
 
 thala_ctl_reload() {
   if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
-    printf 'OK reload：檢查設定後送 SIGHUP，等 daemon 與 Core 載入完成\n'
+    printf 'OK reload：檢查設定後送 SIGHUP，等新的 daemon 就緒\n'
     return 0
   fi
   if (($# > 0)); then

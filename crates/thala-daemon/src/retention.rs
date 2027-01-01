@@ -138,14 +138,14 @@ pub(crate) fn run_pass(
     pass.failures
 }
 
-/// ISO-4：未啟動、事故全部已有 owner 裁決與 cleanup 紀錄、且 UID 租約已釋放的 attempt，其封存
+/// 沒有事故的放棄 launch：claim 結案超過 `retention_secs` 後刪除封存（#218）。
+///
+/// ISO-4：有事故時，未啟動、事故全部已有 owner 裁決與 cleanup 紀錄、且 UID 租約已釋放的 attempt，其封存
 /// （`isolation_root` 下的 `launch-abandoned-<job>@<attempt>-<序>-<pid>-<nonce>`）在最後一筆 cleanup 後超過
 /// `retention_secs` 才刪。事故列、裁決與清理紀錄 append-only，永不刪；封存只由本規則回收，與 root daemon 對
 /// 可寫目錄（HOME／TMP／attempt objects／candidate，見 `uid_lease`）的清理分開。只有 resolution、或只有
 /// runtime 為 NULL 都不構成回收條件：仍有未裁決或未清理的事故、launch 中登記、已有 runtime 紀錄或程序樹退出列者
 /// 一律保留。Local 部署不回收有事故的封存。
-///
-/// 沒有事故的放棄 launch，在 claim 結案超過 `retention_secs` 後刪除（#218）。
 fn isolation_archives(pass: &mut Pass<'_, '_>) {
     let root = PathBuf::from(&pass.config.paths.isolation_root);
     let attempts = match reclaimable_attempts(pass.connection, pass.config.deployment) {

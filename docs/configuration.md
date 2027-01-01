@@ -18,6 +18,7 @@ thala-ctl reload
 | `same_uid_execution_enabled` | 允許以同一帳號執行 job。每張 claim 的授權也要同意（`same_uid_opt_in`）才會派工 |
 | `harness_tables` | 各家 agent 的命令與可用模型。`dispatch_enabled` 決定是否派工，copilot 與 pi 預設關閉 |
 | `capability_tiers` | 模型分級，決定誰能規劃、實作與審查 |
+| `toolchain_executables` | job 可用的工具，值是絕對路徑。`python3` 可以指向虛擬環境，job 與 gate 都看得到該環境的套件 |
 | `job_timeout_secs`、`gate_timeout_secs` | job 與 gate 的時限 |
 | `worktree_capacity` | 所有 claim 合計同時存在的 worktree 上限，包含已完成、還沒清除的。到達時顯示「等待 workspace 容量」。同時執行的 job 數另由授權與 `concurrency_limits` 限制 |
 | `api_profiles`、`api_budget_limits` | pi 使用的 API 與預算 |

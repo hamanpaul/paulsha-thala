@@ -157,10 +157,17 @@ PYCODE
 }
 
 # 升級紀錄保存在設定檔旁。單一帳號容器會掛載設定目錄，改放在 job 碰不到的上一層。
+thala_ctl_runtime_record_directory() {
+  if thala_ctl_is_shared; then printf '%s\n' "$THALA_HOST_ROOT"; else dirname -- "${THALA_DIRECT_CONFIG:?}"; fi
+}
+
+# 升級、退回與清理不可同時進行。鎖在命令結束時釋放。
+thala_ctl_runtime_lock() {
+  exec 8>"$(thala_ctl_runtime_record_directory)/.runtime.lock" && flock -n 8
+}
+
 thala_ctl_runtime_upgrade_record() {
-  local beside="${THALA_DIRECT_CONFIG:?}"
-  ! thala_ctl_is_shared || beside="$THALA_HOST_ROOT/ctl.env"
-  python3 -I - "$beside" "$@" <<'PYCODE'
+  python3 -I - "$(thala_ctl_runtime_record_directory)/ctl.env" "$@" <<'PYCODE'
 import datetime, json, os, sys, tempfile
 
 config, *args = sys.argv[1:]

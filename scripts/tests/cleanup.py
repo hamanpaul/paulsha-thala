@@ -20,6 +20,7 @@ elif args[0] == "inspect": print("\n".join(state["containers"]))
 elif args[:3] == ["image", "inspect", "--format"]: print(next(i["Id"] for i in images if args[4] in i["RepoTags"]))
 elif args[:2] == ["image", "inspect"]: print(json.dumps([i for i in images if i["Id"] in args[2:]]))
 elif args[:2] == ["image", "rm"]:
+    if state.get("stuck"): sys.exit("image is being used")
     for i in images: i["RepoTags"] = [t for t in i["RepoTags"] if t != args[2]]
     state["images"] = [i for i in images if i["RepoTags"]]; json.dump(state, open(path, "w"))
 else: sys.exit("unexpected " + " ".join(args))
@@ -32,10 +33,6 @@ def runtime(name):
     return f"img-{ids[name][7:23]}"
 
 
-def created(name):
-    return f"2027-01-0{order.index(name) + 1}T00:00:00.123456789Z"
-
-
 class CleanupTest(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
@@ -46,7 +43,9 @@ class CleanupTest(unittest.TestCase):
             path = self.runtimes / runtime(name)
             (path / "bin").mkdir(parents=True)
             (path / "bin/tool").write_bytes(b"x" * 5000)
-            (path / "export.json").write_text(json.dumps({"Id": ids[name], "exported_at": created(name)}))
+            # 單一帳號容器的匯出紀錄只有 Id，新舊以檔案時間判斷。
+            (path / "export.json").write_text(json.dumps({"Id": ids[name]}))
+            os.utime(path / "export.json", (1_800_000_000 + order.index(name),) * 2)
             os.chmod(path / "bin", 0o555)
             os.chmod(path, 0o555)
         self.addCleanup(subprocess.run, ["chmod", "-R", "u+w", str(self.runtimes)], check=False)
@@ -62,13 +61,17 @@ class CleanupTest(unittest.TestCase):
         value = {"previous_runtime": runtime("previous"), "runtime": runtime("current"), "created_unix": int(time.time() - hours * 3600)}
         (self.home / "record.json").write_text(json.dumps({**value, **changes}))
 
-    def docker(self, containers=(), down=False, **tags):
-        images = [{"Id": ids[name], "RepoTags": tags.get(name, [f"thala-m6:{digit * 8}"]), "Size": 6_000_000_000, "Created": created(name)}
-                  for name, digit in zip(ids, "1234")]
-        (self.home / "docker.json").write_text(json.dumps({"images": images, "containers": list(containers), "down": down}))
+    def docker(self, containers=(), down=False, stuck=False, **tags):
+        images = [{"Id": ids[name], "RepoTags": tags.get(name, [f"thala:{digit}"]), "Size": 6_000_000_000} for name, digit in zip(ids, "1234")]
+        # 同一台主機上其他部署的映像，標籤格式相同。
+        images.append({"Id": "sha256:" + "9" * 64, "RepoTags": ["thala:9"], "Size": 1})
+        (self.home / "docker.json").write_text(json.dumps(
+            {"images": images, "containers": list(containers), "down": down, "stuck": stuck}))
 
     def images(self):
-        return [next(k for k, v in ids.items() if v == image["Id"]) for image in json.loads((self.home / "docker.json").read_text())["images"]]
+        left = [image["Id"] for image in json.loads((self.home / "docker.json").read_text())["images"]]
+        self.assertIn("sha256:" + "9" * 64, left)
+        return [name for name in ids if ids[name] in left]
 
     def left(self):
         return [name for name in ids if (self.runtimes / runtime(name)).exists()]
@@ -85,15 +88,15 @@ class CleanupTest(unittest.TestCase):
 
     def test_preview_changes_nothing_and_matches_what_is_removed(self):
         preview = self.cleanup()
-        self.assertTrue(preview.startswith("OK 可清理 6.0 GB"), preview)
+        self.assertTrue(preview.startswith("OK 可清理最多 6.0 GB"), preview)
         self.assertEqual((self.left(), self.images()), (order, order))
         self.assertFalse((self.home / "log").exists())
         applied = self.cleanup("--apply")
         self.assertEqual([line.replace("可刪除", "已刪除") for line in preview.splitlines()[1:]], applied.splitlines()[1:])
         self.assertEqual((self.left(), self.images()), (order[1:], order[1:]))
-        removed = json.loads((self.home / "log").read_text())["removed"]
-        self.assertEqual([row["name"] for row in removed], [runtime("old"), "thala-m6:11111111"])
-        self.assertTrue(self.cleanup("--apply").startswith("OK 已清理 0 B"))
+        removed = json.loads((self.home / "log").read_text())
+        self.assertEqual((removed["version"], removed["tags"]), (runtime("old"), ["thala:1"]))
+        self.assertTrue(self.cleanup("--apply").startswith("OK 已清理，最多 0 B"))
 
     def test_waits_until_the_new_version_has_been_running(self):
         self.record(hours=2)
@@ -116,26 +119,33 @@ class CleanupTest(unittest.TestCase):
         (self.runtimes / "notes").mkdir()
         fake = self.runtimes / "img-aaaaaaaaaaaaaaaa"
         fake.mkdir()
-        (fake / "export.json").write_text(json.dumps({"Id": ids["old"], "exported_at": created("old")}))
+        (fake / "export.json").write_text(json.dumps({"Id": ids["old"]}))
         outside = self.home / "outside"
         outside.mkdir()
-        (outside / "export.json").write_text(json.dumps({"Id": "sha256:" + "b" * 64, "exported_at": created("old")}))
+        (outside / "export.json").write_text(json.dumps({"Id": "sha256:" + "b" * 64}))
+        os.chmod(outside, 0o555)
         (self.runtimes / "img-bbbbbbbbbbbbbbbb").symlink_to(outside)
-        self.docker(old=["thala-m6:11111111", "my-tool:keep"])
+        (self.runtimes / ".deleting-img-bbbbbbbbbbbbbbbb").symlink_to(outside)
+        self.docker(old=["thala:1", "my-tool:keep"])
         out = self.cleanup("--apply")
-        self.assertEqual(out.count("認不出來源"), 3, out)
+        self.assertEqual(out.count("認不出來源"), 4, out)
         self.assertIn("有其他名稱", out)
+        self.assertEqual(outside.stat().st_mode & 0o777, 0o555)
         self.assertTrue(all(path.exists() for path in (self.runtimes / "notes", fake, outside)))
         self.assertIn("old", self.images())
 
     def test_items_in_use_are_kept(self):
-        process = subprocess.Popen(["sleep", "30"], cwd=self.runtimes / runtime("old"))
-        self.addCleanup(process.wait)
-        self.addCleanup(process.kill)
+        old = self.runtimes / runtime("old")
+        for command in (f"cd '{old}'; exec sleep 30", f"exec sleep 30 < '{old}/bin/tool'"):
+            process = subprocess.Popen(["sh", "-c", command])
+            try:
+                time.sleep(0.3)
+                self.assertIn(f"程序 {process.pid} 使用中", self.cleanup("--apply"))
+            finally:
+                process.kill()
+                process.wait()
         self.docker(containers=[ids["old"]])
-        out = self.cleanup("--apply")
-        self.assertIn(f"程序 {process.pid} 使用中", out)
-        self.assertIn("容器使用中", out)
+        self.assertIn("有容器使用", self.cleanup("--apply"))
         self.assertEqual((self.left(), self.images()), (order, order))
 
     def test_interrupted_removal_is_finished_next_time(self):
@@ -144,9 +154,27 @@ class CleanupTest(unittest.TestCase):
         self.cleanup("--apply")
         self.assertEqual(sorted(path.name for path in self.runtimes.iterdir()), sorted([*map(runtime, order[1:]), "current"]))
 
-    def test_docker_failure_still_cleans_directories(self):
+    def test_nothing_is_removed_when_images_cannot_be_checked(self):
         self.docker(down=True)
-        self.assertIn("無法查詢映像", self.cleanup("--apply"))
+        for extra in ((), ("--apply",)):
+            self.assertTrue(self.cleanup(*extra, expect=4).startswith("FAILED 無法查詢映像"))
+        self.assertEqual(self.left(), order)
+
+    def test_failed_image_removal_keeps_the_version_for_a_retry(self):
+        self.docker(stuck=True)
+        self.assertTrue(self.cleanup("--apply", expect=4).startswith("FAILED 有 1 個版本"))
+        self.assertEqual((self.left(), self.images()), (order, order))
+        self.assertFalse((self.home / "log").exists())
+        self.docker()
+        self.cleanup("--apply")
+        self.assertEqual((self.left(), self.images()), (order[1:], order[1:]))
+
+    def test_version_without_image_is_still_removed(self):
+        self.docker(old=[])
+        state = json.loads((self.home / "docker.json").read_text())
+        state["images"] = [image for image in state["images"] if image["Id"] != ids["old"]]
+        (self.home / "docker.json").write_text(json.dumps(state))
+        self.cleanup("--apply")
         self.assertEqual(self.left(), order[1:])
 
 

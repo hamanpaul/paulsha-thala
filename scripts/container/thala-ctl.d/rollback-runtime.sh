@@ -5,6 +5,7 @@ thala_ctl_direct_rollback_runtime() {
   local force=false previous runtime backup owned current state rc=0 state_dir release_root builtin output ctl seq note
   if [[ "${1:-}" == --force ]]; then force=true; shift; fi
   [[ $# == 0 ]] || { echo 'FAILED 無效參數'; return 2; }
+  thala_ctl_runtime_lock || { echo 'REFUSED 另一個升級、退回或清理正在進行'; return 3; }
   previous=$(thala_ctl_runtime_upgrade_record get previous_runtime 2>/dev/null) &&
     runtime=$(thala_ctl_runtime_upgrade_record get runtime 2>/dev/null) &&
     backup=$(thala_ctl_runtime_upgrade_record get backup 2>/dev/null) &&

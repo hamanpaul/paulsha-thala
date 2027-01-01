@@ -1,7 +1,7 @@
 //! 送件檔列出的子 claim：展開、預覽後送出，以及拒絕的情形。
 use super::{request, template, Site};
 use serde_json::{json, Value};
-use thala_domain::workflow::{child_workflow, WorkflowKind};
+use thala_domain::workflow::child_workflow;
 use thala_store::facts;
 
 fn child(name: &str, goal: &str) -> Value {
@@ -19,21 +19,30 @@ fn defaults() -> Value {
     value
 }
 
-fn split(kind: &str) -> Value {
+fn split(task_class: &str) -> Value {
     let mut input = request("alpha");
-    input["workflow"] = json!(kind);
+    input["task_class"] = json!(task_class);
     input["children"] = json!([child("store", "新增欄位"), child("cli", "顯示欄位")]);
     input
 }
 
 #[test]
 fn listed_children_expand_preview_and_submit() {
-    for kind in ["classify_children", "multi_producer_integrate"] {
+    for (task_class, kind) in [
+        ("complex_issue_decomposition", "classify_children"),
+        ("research", "multi_producer_integrate"),
+    ] {
         let site = Site::new();
         site.put("alpha", &defaults());
-        let output = site.invoke(&split(kind), &["--from-template", "--dry-run"]);
+        let output = site.invoke(&split(task_class), &["--from-template", "--dry-run"]);
         assert!(output.status.success(), "{output:?}");
         let preview: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(preview["workflow"], kind);
+        // 父 claim 規劃、整合、審查與一個 gate，兩個子 claim 各規劃、建置、審查。
+        assert_eq!(
+            preview["workflow_preview"],
+            json!({"task_class":task_class, "default_workflow":kind, "minimum_jobs":10, "budget":48})
+        );
         // 每張 claim 各 16，父 claim 一起保留。
         assert_eq!(preview["budget"]["limit"], 48);
         assert_eq!(
@@ -93,7 +102,7 @@ fn listed_children_expand_preview_and_submit() {
 fn unusable_children_are_refused_before_submission() {
     let site = Site::new();
     site.put("alpha", &defaults());
-    let valid = split("classify_children");
+    let valid = split("complex_issue_decomposition");
     let changed = |edit: &dyn Fn(&mut Value)| {
         let mut input = valid.clone();
         edit(&mut input);
@@ -109,7 +118,7 @@ fn unusable_children_are_refused_before_submission() {
             v.as_object_mut().unwrap().remove("children");
         }),
         ("不能列出 children", &|v| {
-            v["workflow"] = json!("satisfy_until_done")
+            v["task_class"] = json!("normal_development")
         }),
         ("重複", &|v| v["children"][1]["name"] = json!("store")),
         ("名稱", &|v| v["children"][1]["name"] = json!("a+b")),
@@ -133,6 +142,14 @@ fn unusable_children_are_refused_before_submission() {
             v["authorization"]["child_claim_allowance"] = json!({"allowed_children":["store"],
                 "budget_units_per_child":16, "total_budget_units":32, "max_children":2});
         }),
+        // 額度全分給子 claim，父 claim 沒有 budget 可以整合。
+        ("不足以執行", &|v| {
+            v["claim"] = json!("no-room");
+            v["budget"] = json!({"id":"b","scope":"claim","owner":{"claim":"no-room"},"limit":16});
+            v["authorization"] = defaults()["authorization"].clone();
+            v["authorization"]["child_claim_allowance"] = json!({"allowed_children":["cli","store"],
+                "budget_units_per_child":8, "total_budget_units":16, "max_children":2});
+        }),
         ("machine_gate", &|v| {
             for criterion in v["spec"]["acceptance_criteria"].as_array_mut().unwrap() {
                 criterion["verification"] =
@@ -145,38 +162,10 @@ fn unusable_children_are_refused_before_submission() {
     }
 }
 
-/// 沒有子 claim 的進階流程改用有獨立審查的定義，一般流程不變。
-#[test]
-fn other_kinds_use_the_reviewed_definition() {
-    for (kind, version, reviewers) in [
-        (WorkflowKind::SatisfyUntilDone, 1, 1),
-        (WorkflowKind::CrossValidation, 1, 1),
-        (WorkflowKind::GenerateSelect, 2, 2),
-        (WorkflowKind::CompareTournament, 2, 2),
-    ] {
-        let site = Site::new();
-        site.put("alpha", &defaults());
-        let mut input = request("alpha");
-        input["workflow"] = json!(kind);
-        let db = site.store();
-        let output = site.invoke(&input, &["--from-template"]);
-        assert!(output.status.success(), "{output:?}");
-        let sent: Value = serde_json::from_slice(&output.stdout).unwrap();
-        let claim = sent["claim"].as_str().unwrap().into();
-        let workflow = facts::load_claim_facts(&db, &claim).unwrap().workflow;
-        assert_eq!((workflow.kind, workflow.version), (kind, version));
-        let reviews = workflow
-            .producers
-            .iter()
-            .filter(|role| role.output == thala_domain::workflow::ProducerOutput::Review);
-        assert_eq!(reviews.count(), reviewers, "{kind:?}");
-    }
-}
-
 #[test]
 fn children_need_permission_to_hand_over_candidates() {
     let site = Site::new();
     site.put("alpha", &template("alpha"));
-    let message = site.refused(&split("classify_children"));
+    let message = site.refused(&split("complex_issue_decomposition"));
     assert!(message.contains("create_candidate_ref"), "{message}");
 }

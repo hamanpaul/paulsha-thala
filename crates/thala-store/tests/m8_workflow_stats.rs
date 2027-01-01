@@ -232,9 +232,15 @@ fn every_submitted_claim_counts_once() {
     let counted: u64 = stats.workflows.iter().map(|usage| usage.claims).sum();
     assert_eq!(counted, 6);
     let normal = of(&stats, WorkflowKind::SatisfyUntilDone);
+    // 修訂後改為調查研究的那張，流程和任務類型不符，也沒有理由。
     assert_eq!(
-        (normal.claims, normal.from_split, normal.unrecorded),
-        (4, 2, 2)
+        (
+            normal.claims,
+            normal.from_split,
+            normal.by_task_class,
+            normal.unrecorded
+        ),
+        (4, 2, 1, 1)
     );
     // 撤回的那張用了交叉驗證，任務類型卻是一般開發。
     assert_eq!(normal.missed, 1);
@@ -499,4 +505,25 @@ fn reminder_needs_twenty_consecutive_claims() {
         db.stats().same_workflow,
         Some(WorkflowKind::SatisfyUntilDone)
     );
+}
+
+#[test]
+fn the_second_alternative_is_not_rework() {
+    let mut db = Fixture::new();
+    for (id, kind, builds) in [
+        ("compared", "compare_tournament", 2),
+        ("compared-repaired", "compare_tournament", 3),
+        ("compared-stopped", "compare_tournament", 1),
+        ("selected", "generate_select", 2),
+    ] {
+        db.submit(claim(id, kind, "normal_development"), 100);
+        for attempt in 1..=builds {
+            db.job(id, "gen", attempt, "builder", "completed", 110);
+        }
+        db.close(id, "done");
+    }
+    let stats = db.stats();
+    assert_eq!(of(&stats, WorkflowKind::CompareTournament).rework, 1);
+    // 多案擇優的每個方案有自己的 stage，同一個 stage 做兩次就是重工。
+    assert_eq!(of(&stats, WorkflowKind::GenerateSelect).rework, 1);
 }

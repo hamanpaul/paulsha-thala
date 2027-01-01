@@ -166,12 +166,18 @@ fn text(stats: &WorkflowStatsView) -> String {
             let _ = write!(out, "，應用未用 {}", usage.missed);
         }
         out.push('\n');
-        if usage.claims > 0 {
-            let _ = writeln!(
-                out,
-                "  選用原因：拆分產生 {}、未記錄 {}",
-                usage.from_split, usage.unrecorded
-            );
+        let sources: Vec<_> = [
+            ("符合任務類型", usage.by_task_class),
+            ("附理由指定", usage.by_reason),
+            ("拆分產生", usage.from_split),
+            ("未記錄", usage.unrecorded),
+        ]
+        .into_iter()
+        .filter(|(_, count)| *count > 0)
+        .map(|(label, count)| format!("{label} {count}"))
+        .collect();
+        if !sources.is_empty() {
+            let _ = writeln!(out, "  選用原因：{}", sources.join("、"));
         }
         if usage.closed > 0 {
             let PerformanceMetricView {
@@ -231,7 +237,7 @@ fn text(stats: &WorkflowStatsView) -> String {
 
 fn claim_line(claim: &thala_domain::projection::WorkflowClaimView) -> String {
     format!(
-        "  {}  {}、{}、{}\n",
+        "  {}  {}、{}、{}{}\n",
         claim.claim,
         kind_name(claim.workflow),
         class_name(claim.task_class),
@@ -239,16 +245,24 @@ fn claim_line(claim: &thala_domain::projection::WorkflowClaimView) -> String {
             Some("done") => "完成",
             Some(_) => "撤回",
             None => "進行中",
-        }
+        },
+        claim
+            .reason
+            .as_ref()
+            .map_or_else(String::new, |reason| format!("（指定理由：{reason}）"))
     )
 }
 
 fn tokens(value: u64) -> String {
-    format!("{}.{} 百萬", value / 1_000_000, value % 1_000_000 / 100_000)
+    format!("{} 萬", (value + 5_000) / 10_000)
 }
 
 fn elapsed(secs: u64) -> String {
-    format!("{}.{} 小時", secs / 3600, secs % 3600 / 360)
+    if secs < 3600 {
+        format!("{} 分鐘", (secs + 30) / 60)
+    } else {
+        format!("{}.{} 小時", secs / 3600, secs % 3600 / 360)
+    }
 }
 
 #[cfg(test)]
@@ -263,8 +277,9 @@ mod tests {
     }
 
     #[test]
-    fn units_keep_one_decimal() {
-        assert_eq!(tokens(3_149_999), "3.1 百萬");
+    fn units_match_the_scale() {
+        assert_eq!(tokens(4_504_834), "450 萬");
+        assert_eq!(elapsed(329), "5 分鐘");
         assert_eq!(elapsed(3600 + 1800), "1.5 小時");
     }
 }

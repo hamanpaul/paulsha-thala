@@ -6,6 +6,8 @@ mod common;
 #[allow(dead_code)]
 #[path = "support/direct_ctl.rs"]
 mod direct_ctl;
+#[path = "m7_repo_template/routing.rs"]
+mod routing;
 #[path = "m7_repo_template/submit.rs"]
 mod submit;
 
@@ -126,7 +128,10 @@ impl Site {
     fn preview(&self, input: &Value) -> Value {
         let output = self.invoke(input, &["--dry-run", "--from-template"]);
         assert!(output.status.success(), "{output:?}");
-        let preview: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let mut preview: Value = serde_json::from_slice(&output.stdout).unwrap();
+        // 選用說明只供核對，其餘就是完整的送件內容。
+        assert!(preview["workflow_preview"]["minimum_jobs"].is_u64());
+        preview.as_object_mut().unwrap().remove("workflow_preview");
         let _: SubmitRecord = serde_json::from_value(preview.clone()).unwrap();
         assert!(!Path::new(&self.config.paths.state_db).exists());
         preview
@@ -199,10 +204,9 @@ fn preview_resolves_only_the_named_repo_by_criterion_id_without_a_database() {
         fs::remove_file(file).unwrap();
         let full = site.invoke(&record, &["--dry-run"]);
         assert!(full.status.success(), "{full:?}");
-        assert_eq!(
-            serde_json::from_slice::<Value>(&full.stdout).unwrap(),
-            record
-        );
+        let mut again: Value = serde_json::from_slice(&full.stdout).unwrap();
+        again.as_object_mut().unwrap().remove("workflow_preview");
+        assert_eq!(again, record);
     }
 }
 
@@ -500,7 +504,12 @@ fn guide_saves_pure_json_through_direct_ctl_without_writing_a_claim_or_ops_recor
         .unwrap();
     let bytes = fs::read(saved.path()).unwrap();
     assert_eq!(preview, bytes);
-    let record: SubmitRecord = serde_json::from_slice(&bytes).unwrap();
+    let mut saved_record: Value = serde_json::from_slice(&bytes).unwrap();
+    saved_record
+        .as_object_mut()
+        .unwrap()
+        .remove("workflow_preview");
+    let record: SubmitRecord = serde_json::from_value(saved_record).unwrap();
     assert_eq!(record.repo, "alpha");
     assert!(record.authorization.same_uid_opt_in);
     assert!(!Path::new(&site.config.paths.state_db).exists());

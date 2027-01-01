@@ -40,9 +40,9 @@ use thala_store::facts::{
 
 mod pause;
 mod repo;
-mod submit_children;
 #[cfg(target_os = "linux")]
 mod submit_template;
+mod submit_workflow;
 mod sync_target;
 mod workflow;
 
@@ -1047,19 +1047,19 @@ fn submit(
     }
     let mut input = read_json_file(&file)?;
     let generated = template_config.is_some() && input.get("claim").is_none();
-    let (mut record, children, template) = match template_config {
+    let (mut record, extras, template) = match template_config {
         #[cfg(target_os = "linux")]
         Some(path) => {
-            let (record, children, source) = submit_template::expand(config, path, input)?;
-            (record, children, Some(source))
+            let (record, extras, source) = submit_template::expand(config, path, input)?;
+            (record, extras, Some(source))
         }
         #[cfg(not(target_os = "linux"))]
         Some(_) => return Err(CliError::Rejected("授權範本只支援 Linux 同 UID 直接部署")),
         None => {
-            let children = submit_children::take(&mut input)?;
+            let extras = submit_workflow::take(&mut input)?;
             let record: SubmitRecord = serde_json::from_value(input)
                 .map_err(|_| CliError::Input("SubmitRecord 格式錯誤"))?;
-            (record, children, None::<PathBuf>)
+            (record, extras, None::<PathBuf>)
         }
     };
     if !config.accepts_target(&record.repo, &record.target_branch) {
@@ -1079,7 +1079,7 @@ fn submit(
     if record.spec.acceptance_criteria.is_empty() {
         return Err(CliError::Input("spec 必須至少包含一項驗收標準"));
     }
-    let workflow = submit_children::workflow(&mut record, &children)?;
+    let workflow = submit_workflow::workflow(&mut record, &extras.children)?;
     validate_submit_record(&record)?;
     if template.is_some() || dry_run {
         if record.authorization.version == 0 {
@@ -1105,11 +1105,11 @@ fn submit(
     if dry_run {
         let mut value = serde_json::json!(record);
         value["authorization"]["same_uid_opt_in"] = record.authorization.same_uid_opt_in.into();
-        submit_children::restore(&mut value, &children);
+        submit_workflow::restore(&mut value, &record, &workflow, &extras);
         return json_output(&value);
     }
     let connection = open_checked_state(config)?;
-    if !children.is_empty() {
+    if !extras.children.is_empty() {
         thala_store::write::insert_workflow(&connection, &thala_domain::workflow::child_workflow())
             .map_err(map_submit_write_error)?;
     }
@@ -1119,13 +1119,14 @@ fn submit(
         // §4.13 同步清單 6：placement 與登記清單在同一提交交易內套用 validate_submit_m5。無凍結、無 lane、
         // 無 spec input 時與 M4 相同（`submit_claim` 即以預設 placement 與空清單委派此入口）。
         let registry = submit_issue_registry(environment, &connection, &record, &placement)?;
-        thala_store::write::submit_claim_m5(
+        thala_store::write::submit_selected_claim(
             &connection,
             &record,
             &workflow,
             &placement,
             &registry,
             unix_now(),
+            extras.selection.detail(),
         )
     };
     if let Err(error) = submitted {

@@ -145,6 +145,21 @@ pub struct ArtifactEvidenceBinding {
 pub struct WorkflowIdentity(Digest);
 
 impl Workflow {
+    /// 每一步都一次通過時的 job 數，含規劃，不含 gate 與子 claim。
+    pub fn minimum_jobs(&self) -> u64 {
+        let roles = self
+            .producers
+            .iter()
+            .map(|role| match (&self.params, role.output) {
+                // 規劃本身就是拆分。
+                (_, ProducerOutput::Plan) => 0,
+                // 比較至少要有兩個方案，由同一個 stage 依序產出。
+                (KindParams::CompareTournament { .. }, ProducerOutput::Candidate) => 2,
+                _ => crate::plan::producer_stage_ids(self, &role.name).len() as u64,
+            });
+        1 + roles.sum::<u64>()
+    }
+
     pub fn identity(&self) -> WorkflowIdentity {
         WorkflowIdentity(Digest::of(self))
     }

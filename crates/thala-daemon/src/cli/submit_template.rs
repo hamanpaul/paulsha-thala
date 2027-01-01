@@ -1,6 +1,6 @@
 //! 送件前只讀指定 repo 的範本。展開結果沿用 SubmitRecord 的驗證和儲存格式。
 
-use super::submit_children::{self, SubmitChild};
+use super::submit_workflow::{self, Extras};
 use super::{CliError, DaemonConfig};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -21,7 +21,8 @@ struct Template {
     repo: String,
     target_branch: Option<String>,
     authorization: Authorization,
-    workflow: WorkflowKind,
+    /// 省略時依任務類型選用。
+    workflow: Option<WorkflowKind>,
     budget_limit: Units,
     spec: SpecDefaults,
     verification_by_id: BTreeMap<String, Value>,
@@ -104,7 +105,7 @@ pub(super) fn expand(
     config: &DaemonConfig,
     config_path: &Path,
     input: Value,
-) -> Result<(SubmitRecord, Vec<SubmitChild>, PathBuf), CliError> {
+) -> Result<(SubmitRecord, Extras, PathBuf), CliError> {
     if !crate::gates::supports_sync(config) {
         return Err(CliError::Rejected("授權範本只支援同 UID 直接部署"));
     }
@@ -121,12 +122,12 @@ pub(super) fn expand(
         .with_file_name("submit-templates")
         .join(format!("{id}.json"));
     let template = read_template(&path, id)?;
-    let (record, children) = template
+    let (record, extras) = template
         .fill(input, entry.and_then(|r| r.target_branch.as_deref()))
         .map_err(|e| {
             CliError::ConfigRejected(format!("套用 {} 時，{}", path.display(), e.message()))
         })?;
-    Ok((record, children, path))
+    Ok((record, extras, path))
 }
 
 impl Template {
@@ -135,7 +136,7 @@ impl Template {
         self,
         mut input: Value,
         branch: Option<&str>,
-    ) -> Result<(SubmitRecord, Vec<SubmitChild>), CliError> {
+    ) -> Result<(SubmitRecord, Extras), CliError> {
         if input.get("claim").is_none() {
             let digest = Digest::of(&input).to_string();
             input["claim"] = json!(format!("claim-{}", &digest[..16]));
@@ -154,7 +155,19 @@ impl Template {
         if !target.as_str().is_some_and(|s| !s.trim().is_empty()) {
             return Err(CliError::Input("請在送件、範本或登記中指定 target_branch"));
         }
-        fields.entry("workflow").or_insert(json!(self.workflow));
+        let task_class = self.task_class(fields)?;
+        // 範本的 `workflow` 是這個 repo 處理該任務類型的流程，其他類型用各自的預設。
+        if let Some(workflow) = self
+            .workflow
+            .filter(|_| task_class == json!(self.spec.task_class))
+        {
+            if !fields.contains_key("workflow") {
+                fields.insert("workflow".into(), json!(workflow));
+                fields
+                    .entry("workflow_reason")
+                    .or_insert(json!("授權範本指定"));
+            }
+        }
         let mut children = fields.remove("children").unwrap_or_else(|| json!([]));
         let children = children
             .as_array_mut()
@@ -177,6 +190,7 @@ impl Template {
                 child.get_mut("spec"),
                 &format!("{claim}+{name}"),
                 &models,
+                &json!(TaskClass::NormalDevelopment),
                 Some(&review),
             )?;
         }
@@ -184,10 +198,12 @@ impl Template {
             fields.get_mut("spec"),
             &format!("spec-{claim}"),
             &models,
+            &task_class,
             None,
         )?;
-        let mut children = json!({"children": children});
-        let children = submit_children::take(&mut children)?;
+        let children = json!(children);
+        input["children"] = children;
+        let extras = submit_workflow::take(&mut input)?;
         let record: SubmitRecord = serde_json::from_value(input).map_err(|e| {
             CliError::ConfigRejected(format!(
                 "展開後的送件格式錯誤，{}",
@@ -203,7 +219,23 @@ impl Template {
         {
             return Err(CliError::Input("目標和驗收標準內容不可空白"));
         }
-        Ok((record, children))
+        Ok((record, extras))
+    }
+
+    /// 任務類型寫在最外層或 `spec.jev_fields`，都沒寫時用範本的。
+    fn task_class(&self, fields: &mut serde_json::Map<String, Value>) -> Result<Value, CliError> {
+        let inner = fields
+            .get("spec")
+            .map_or(Value::Null, |spec| spec["jev_fields"]["task_class"].clone());
+        let outer = fields.remove("task_class").unwrap_or_default();
+        match (outer.is_null(), inner.is_null()) {
+            (false, false) if outer != inner => Err(CliError::Input(
+                "task_class 與 spec.jev_fields.task_class 不同",
+            )),
+            (false, _) => Ok(outer),
+            (true, false) => Ok(inner),
+            (true, true) => Ok(json!(self.spec.task_class)),
+        }
     }
 
     fn fill_spec(
@@ -211,6 +243,7 @@ impl Template {
         spec: Option<&mut Value>,
         id: &str,
         models: &Value,
+        task_class: &Value,
         review: Option<&Value>,
     ) -> Result<(), CliError> {
         let spec = spec
@@ -254,8 +287,12 @@ impl Template {
             .or_insert(json!(self.spec.non_goals));
         spec.entry("constraints")
             .or_insert(json!(self.spec.constraints));
+        // 自己寫的 `jev_fields` 不補其他欄位，但一定有任務類型。
+        if let Some(fields) = spec.get_mut("jev_fields").and_then(Value::as_object_mut) {
+            fields.insert("task_class".into(), task_class.clone());
+        }
         spec.entry("jev_fields").or_insert(json!({
-            "task_class":self.spec.task_class,
+            "task_class":task_class,
             "sizing_inputs":{"criteria_count":count,"touched_areas":self.spec.touched_areas},
             "uncertainty":self.spec.uncertainty, "candidate_context":self.spec.candidate_context,
             "agent_model_context":models

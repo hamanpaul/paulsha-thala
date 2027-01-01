@@ -489,7 +489,7 @@ class DeliverTest(unittest.TestCase):
 
     def test_sent_content_hides_secrets_and_reports_real_file_names(self):
         received = self.judge(self.GOOD)
-        secrets = ["Bearer abcdefgh12345678", "password=hunter2", "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI", "AIza" + "x" * 35, "/home/some-one/x"]
+        secrets = ["Bearer abcdefgh12345678", "password=hunter2", "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI", "AIza" + "x" * 35, "/".join(("", "home", "some-one", "x"))]
         self.body.write_text("說明\n" + "\n".join(secrets) + "\n\nCloses #5\n" + "\n" * 60000)
         self.git(self.source, "mv", "b.py", "新 檔案.py")
         (self.source / "docs").mkdir()

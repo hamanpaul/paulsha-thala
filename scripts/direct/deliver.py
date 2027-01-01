@@ -37,12 +37,12 @@ def say(text):
     print(f"{time.strftime('%H:%M:%S')} {text}", file=sys.stderr, flush=True)
 
 
-def run(*argv, cwd=None, check=True):
+def run(*argv, cwd=None, check=True, text=None):
     environment = dict(os.environ, GIT_TERMINAL_PROMPT="0", GH_PROMPT_DISABLED="1")
     try:
         done = subprocess.run(
-            [str(part) for part in argv], cwd=cwd, env=environment, text=True,
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            [str(part) for part in argv], cwd=cwd, env=environment, text=True, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, **({"stdin": subprocess.DEVNULL} if text is None else {"input": text}),
         )
     except OSError as error:
         raise Stop(4, f"無法執行 {argv[0]}：{error}") from None
@@ -67,7 +67,7 @@ class Settings:
             raise Stop(3, f"交付設定沒有 repo {repo}") from None
         except (OSError, ValueError, TypeError) as error:
             raise Stop(3, f"無法讀取交付設定：{error}") from None
-        known = {"github", "remote", "base", "preflight", "checks", "reviewers", "request_review", "labels", "auto_merge"}
+        known = {"github", "remote", "base", "preflight", "checks", "reviewers", "request_review", "labels", "auto_merge", "intent"}
         if not isinstance(entry, dict) or set(entry) - known:
             raise Stop(3, f"交付設定有不認得的欄位：{sorted(set(entry) - known) if isinstance(entry, dict) else repo}")
         self.github = entry.get("github", "")
@@ -84,6 +84,12 @@ class Settings:
             raise Stop(3, "交付設定須列出 preflight 命令與必須通過的 checks")
         if not isinstance(self.auto_merge, bool):
             raise Stop(3, "交付設定的 auto_merge 須為 true 或 false")
+        self.intent = entry.get("intent")
+        if self.intent is not None and (
+            not isinstance(self.intent, dict) or "key_file" not in self.intent or set(self.intent) - {"key_file", "endpoint", "model"}
+            or any(not isinstance(value, str) or not value for value in self.intent.values())
+        ):
+            raise Stop(3, "交付設定的 intent 須有 key_file，另外只接受 endpoint 與 model")
         self.__dict__.update(lists)
 
 
@@ -96,7 +102,7 @@ class Delivery:
         self.tree, self.branch = self.root / "checkout", args.branch
         self.record, self.body = self.root / "preflight.json", self.root / "body.md"
         # 由這裡建立的上游分支與最後寫入的 PR 內文。只有這些可以刪除或覆寫。
-        self.owned, self.edited = self.root / "owned.json", set()
+        self.owned, self.edited, self.notes = self.root / "owned.json", set(), []
 
     def git(self, *argv, check=True):
         return run("git", *argv, cwd=self.tree, check=check)
@@ -392,6 +398,45 @@ class Delivery:
                 raise Stop(5, f"PR {number} 等待逾時，重跑會接續", waiting)
             time.sleep(self.args.poll)
 
+    def intent(self, number, head):
+        """核對 PR 是否做到 issue 原本的要求。沒有設定時回 None，無法判斷時回 unsure。"""
+        if not self.set.intent:
+            return None
+        # 內容會送到外部服務，只限公開的 repo。
+        if json.loads(self.gh("repo", "view", self.set.github, "--json", "visibility").stdout)["visibility"] != "PUBLIC":
+            self.notes.append("issue 原意：不是公開的 repo，沒有送出核對")
+            return "unsure"
+        pr = json.loads(self.gh("pr", "view", number, "-R", self.set.github, "--json", "title,body,closingIssuesReferences").stdout)
+        issues = [json.loads(self.gh("issue", "view", row["url"], "--json", "number,title,body").stdout)
+                  for row in pr["closingIssuesReferences"]]
+        if not issues:
+            self.notes.append("issue 原意：PR 沒有要關閉的 issue，無法核對")
+            return "unsure"
+        diff = self.git("-c", "core.quotepath=false", "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false",
+                        "diff", "--no-ext-diff", "--no-color", f"origin/{self.set.base}...{head}").stdout
+        value = json.dumps({"issues": issues, "title": pr["title"], "body": pr["body"], "diff": diff})
+        key, cache = hashlib.sha256((value + json.dumps(self.set.intent)).encode()).hexdigest(), self.root / "intent.json"
+        try:
+            report = json.loads(cache.read_text(encoding="utf-8"))[key]
+        except (OSError, ValueError, KeyError):
+            say("核對 issue 原意")
+            options = [part for name, item in self.set.intent.items() for part in (f"--{name.replace('_', '-')}", item)]
+            done = run(sys.executable, "-I", Path(__file__).with_name("intent.py"), *options, check=False, text=value)
+            if done.returncode:
+                self.notes.append(f"issue 原意：無法核對（{(done.stderr.splitlines() or ['沒有訊息'])[-1]}）")
+                return "unsure"
+            report = json.loads(done.stdout)
+            # 只記摘要與結果，不記送出的內容。
+            with (self.root / "intent.jsonl").open("a", encoding="utf-8") as log:
+                log.write(json.dumps({"unix": int(time.time()), "pr": number, "head": head, **report}) + "\n")
+            if not any("error" in row for row in report["issues"]):
+                write(cache, {key: report})
+        names = {"match": "相符", "mismatch": "不符", "unsure": "不確定"}
+        for row in report["issues"]:
+            detail = row.get("error") or "目標相同 {same_goal:.2f}、有實作 {implemented:.2f}、核心缺漏 {misses_core:.2f}".format(**row["scores"])
+            self.notes.append(f"issue {row['issue']} 原意：{names[row['verdict']]}（{detail}）")
+        return report["verdict"]
+
     def finish(self, number, head):
         for _ in range(30):
             pr, _ = self.view(number)
@@ -435,6 +480,10 @@ class Delivery:
         self.preflight(head)
         number = self.publish(head)
         self.wait(number, head)
+        verdict = self.intent(number, head)
+        # 明確要求合併時由使用者負責，核對結果只供參考。
+        if not self.args.merge and self.set.auto_merge and verdict not in (None, "match"):
+            raise Stop(3, f"PR {number} 未通過 issue 原意核對，不自動合併。確認後加上 --merge 重跑")
         if not (self.args.merge or self.set.auto_merge):
             return f"PR {number} 可以合併（{head[:12]}）。加上 --merge 重跑即合併"
         say(f"合併 PR {number}")
@@ -453,7 +502,7 @@ def main():
     parser.add_argument("--timeout", type=float, default=7200, help="等待 CI 與審查的秒數")
     parser.add_argument("--preflight-timeout", type=float, default=14400)
     parser.add_argument("--poll", type=float, default=30)
-    args = parser.parse_args()
+    args, notes = parser.parse_args(), []
     try:
         if run("git", "check-ref-format", "--branch", args.branch, check=False).returncode:
             raise Stop(2, "分支名稱無效")
@@ -466,6 +515,7 @@ def main():
         if args.branch == settings.base:
             raise Stop(2, f"交付分支不可與 {settings.base} 相同")
         delivery = Delivery(args, settings)
+        notes = delivery.notes
         delivery.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         with (delivery.root / "lock").open("w") as lock:
             try:
@@ -478,10 +528,12 @@ def main():
                 raise Stop(4, f"GitHub 的回覆格式不符預期：{error!r}") from None
     except Stop as stop:
         print(f"{'REFUSED' if stop.code == 3 else 'FAILED'} {stop}")
-        for line in stop.details:
+        for line in [*stop.details, *notes]:
             print(f"  {line}")
         return stop.code
     print(f"OK {message}")
+    for line in notes:
+        print(f"  {line}")
     return 0
 
 

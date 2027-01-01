@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""核對 PR 是否做到 issue 原本的要求。stdin 是 JSON，stdout 是判斷結果。
+
+結果有三種：match（相符）、mismatch（不符）、unsure（不確定）。逾時、格式不符與模型版本不同一律是 unsure。
+題目、門檻與驗證結果見 docs/intent-check.md。改題目、門檻、節錄方式或模型，都要重跑 scripts/intent-eval.py。
+"""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+ENDPOINT = "https://api.typesafe.ai/v1/systemone"
+MODEL = "jev-1.14.0"
+SAME_GOAL, IMPLEMENTED, MISSES_CORE = 0.80, 0.85, 0.50
+QUESTIONS = {
+    "same_goal": {
+        "type": "noul",
+        "instructions": "`pull_request` 要解決的問題，是否就是 `issue` 提出的那個問題？只看目標是否相同，不評論程式品質。",
+        "criteria": {"true": "處理的是同一個問題或需求", "false": "處理的是另一個問題，或只有順帶提到 issue 的主題"},
+    },
+    "implemented": {
+        "type": "noul",
+        "instructions": "依 `pull_request.files` 與 `diff_excerpt`，issue 要求的主要行為是否真的有實作？PR 說明只是作者的說法，要以實際變更的檔案為準。diff 是節錄，檔案清單是完整的。",
+        "criteria": {"true": "檔案清單與 diff 含有達成主要要求的實作變更", "false": "只有文件、測試或變更紀錄，或變更的檔案與主要要求無關"},
+    },
+    "misses_core": {
+        "type": "noul",
+        "instructions": "issue 的核心要求中，是否有明顯沒有處理到、或做法與要求相反的部分？次要項目、明確寫在不做範圍的項目不算。",
+        "criteria": {"true": "核心要求有明顯缺漏或方向相反", "false": "核心要求都有對應的變更"},
+    },
+}
+SECRET = re.compile(
+    r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|sk-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|eyJ[\w-]{20,}\.[\w.-]+"
+    r"|-----BEGIN[^-]+PRIVATE KEY-----[\s\S]*?(?:-----END[^-]+-----|\Z)"
+    r"|(?i:api[_-]?key|token|secret|password)[\"']?\s*[:=]\s*[\"']?[^\s\"',;]{12,}"
+)
+CLOSES = r"(?i:close[sd]?|fix(?:e[sd])?|resolve[sd]?)"
+GENERATED = re.compile(r"\.(html|lock|svg|png)\b")
+AUXILIARY = re.compile(r"(?i)^docs/|\.md$|changelog|(^|/)tests?/|_test\.|test_|\.ya?ml$|^openspec/|VERSION$")
+
+
+def clean(text):
+    """遮蔽憑證與使用者目錄，並移除編號。留著編號就能直接對出答案，不必看內容。"""
+    text = SECRET.sub("［已遮蔽］", text or "")
+    text = re.sub(rf"(?m)^\s*{CLOSES}\s+\S*#?\d+.*$", "", text)
+    text = re.sub(rf"{CLOSES}\s+#\d+|https?://github\.com/\S+/(?:issues|pull)/\d+\S*|(?i:issue|pr)\s*#?\d+|#\d+", "", text)
+    text = re.sub(r"🤖 Generated.*|https://claude\.ai/\S+|agent（harness）.*", "", text)
+    return re.sub(r"\n{3,}", "\n\n", re.sub(r"/home/\w+", "~", text)).strip()
+
+
+def files_of(diff):
+    parts = [part for part in re.split(r"(?m)^(?=diff --git )", diff) if part.startswith("diff --git ")]
+    named = [(re.match(r"diff --git a/(\S+)", part), part) for part in parts]
+    return [(name[1], part) for name, part in named if name and not GENERATED.search(name[1])]
+
+
+def payload(issue, title, body, files):
+    """實作檔案排在前面，每個檔案與全文都有長度上限。"""
+    count = lambda part, sign: len(re.findall(rf"(?m)^[{sign}](?![{sign}])", part))
+    listing = "\n".join(f"{name} +{count(part, '+')} -{count(part, '-')}" for name, part in files)[:1500]
+    excerpt = ""
+    for _, part in sorted(files, key=lambda row: bool(AUXILIARY.search(row[0]))):
+        room = min(2500, 7000 - len(excerpt))
+        if room < 200:
+            break
+        excerpt += part[:room] + ("\n…（節錄）\n" if len(part) > room else "")
+    return {
+        "issue": {"title": clean(issue["title"]), "body": clean(issue["body"])[:3500]},
+        "pull_request": {"title": clean(title), "description": clean(body)[:2500], "files": listing, "diff_excerpt": clean(excerpt)},
+    }
+
+
+def verdict(scores):
+    if scores["same_goal"] >= SAME_GOAL and scores["implemented"] >= IMPLEMENTED and scores["misses_core"] <= MISSES_CORE:
+        return "match"
+    return "mismatch" if scores["same_goal"] < 0.5 or scores["implemented"] < 0.5 else "unsure"
+
+
+def read_key(path):
+    text = Path(path).read_text(encoding="utf-8").strip()
+    name, separator, value = text.partition("=")
+    return (value if separator and name.isidentifier() else text).strip().strip("\"'")
+
+
+def ask(state, key, endpoint=ENDPOINT, model=MODEL, timeout=30):
+    """回傳三個機率。任何異常都以 ValueError 表示，訊息不含金鑰與送出的內容。"""
+    data = json.dumps({"model": model, "state": state, "questions": QUESTIONS}, ensure_ascii=False).encode()
+    for attempt in range(3):
+        request = urllib.request.Request(endpoint, data=data, method="POST", headers={
+            "Authorization": f"Bearer {key}", "Content-Type": "application/json", "User-Agent": "thala-intent",
+        })
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                reply = json.loads(response.read(1 << 20))
+            break
+        except urllib.error.HTTPError as error:
+            failure = f"HTTP {error.code}"
+            if error.code not in (429, 500, 502, 503, 529):
+                raise ValueError(failure) from None
+        except (OSError, ValueError) as error:
+            failure = type(error).__name__
+        if attempt < 2:
+            time.sleep(2 ** attempt)
+    else:
+        raise ValueError(failure)
+    try:
+        if reply["model"] != model:
+            raise ValueError(f"模型是 {reply['model']}，門檻只對 {model} 驗證過")
+        scores = {name: reply["answers"][name]["noul"] for name in QUESTIONS}
+    except (KeyError, TypeError):
+        raise ValueError("回覆格式不符") from None
+    if any(isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 1 for value in scores.values()):
+        raise ValueError("回覆格式不符")
+    return scores
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--key-file", required=True)
+    parser.add_argument("--endpoint", default=ENDPOINT)
+    parser.add_argument("--model", default=MODEL)
+    parser.add_argument("--timeout", type=float, default=30)
+    args = parser.parse_args()
+    address = urllib.parse.urlsplit(args.endpoint)
+    if address.scheme != "https" and address.hostname != "127.0.0.1":
+        parser.error("endpoint 須為 https")
+    value, key = json.load(sys.stdin), read_key(args.key_file)
+    files, results = files_of(value["diff"]), []
+    for issue in value["issues"]:
+        state = payload(issue, value["title"], value["body"], files)
+        row = {"issue": issue["number"], "sent": hashlib.sha256(json.dumps(state, ensure_ascii=False, sort_keys=True).encode()).hexdigest()}
+        try:
+            row["scores"] = ask(state, key, args.endpoint, args.model, args.timeout)
+            row["verdict"] = verdict(row["scores"])
+        except ValueError as error:
+            row.update(verdict="unsure", error=str(error))
+        results.append(row)
+    # 每個要關閉的 issue 都相符才算相符。
+    order = {"match": 0, "unsure": 1, "mismatch": 2}
+    overall = max((row["verdict"] for row in results), key=order.get, default="unsure")
+    json.dump({"model": args.model, "verdict": overall, "issues": results}, sys.stdout, ensure_ascii=False)
+
+
+if __name__ == "__main__":
+    main()

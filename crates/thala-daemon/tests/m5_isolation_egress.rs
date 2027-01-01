@@ -521,8 +521,9 @@ fn m5_iso5_before_agent_probe_writes_row_and_leak_marks() {
     use thala_domain::job::JobRef;
     use thala_domain::trial::{IsolationProbeRecord, IsolationVerdict};
 
-    let tmp = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("m5-iso5-launched");
-    fs::create_dir_all(&tmp).expect("tmp");
+    // 另一個測試也會呼叫本函式並同時執行。每次使用不同目錄，避免覆寫執行中的假探針。
+    let scratch = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tmp");
+    let tmp = scratch.path().to_path_buf();
 
     // 假探針：leaked 輸出（非 root 測試環境以 drop_privileges=false 執行）。
     let fake = tmp.join("fake-probe");

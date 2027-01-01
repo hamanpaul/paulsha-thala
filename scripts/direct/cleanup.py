@@ -153,9 +153,9 @@ class Cleanup:
                 row.update(image=image, tags=detail.get("RepoTags") or [], image_size=detail["Size"])
                 if not keep and image in running:
                     keep = "映像有容器使用"
-                # 取過不同名稱代表另有用途。
-                if not keep and len({tag.rpartition(":")[0] for tag in row["tags"]}) > 1:
-                    keep = "映像有其他名稱"
+                # 第二個標籤可能另有用途，例如 thala:stable。
+                if not keep and len(row["tags"]) > 1:
+                    keep = "映像有多個標籤"
             yield {**row, "keep": keep}
 
     def delete(self, row):

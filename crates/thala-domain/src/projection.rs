@@ -723,7 +723,11 @@ pub struct PerformanceSummaryView {
 pub struct WorkflowUsageView {
     pub workflow: WorkflowKind,
     pub claims: u64,
+    /// 和任務類型的預設相同。
+    pub by_task_class: u64,
+    pub by_reason: u64,
     pub from_split: u64,
+    /// 和任務類型的預設不同，也沒有留下理由。
     pub unrecorded: u64,
     /// 依任務類型應該用這種流程，實際用了別種的 claim 數。
     pub missed: u64,
@@ -744,6 +748,8 @@ pub struct WorkflowClaimView {
     pub workflow: WorkflowKind,
     pub task_class: Option<crate::workflow::TaskClass>,
     pub from_split: bool,
+    /// 沒有依任務類型選用時，主 agent 說明的理由。
+    pub reason: Option<String>,
     /// `done`、`reject`，未結案為 None。
     pub closure: Option<String>,
     pub submitted_unix: u64,

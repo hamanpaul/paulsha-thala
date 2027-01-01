@@ -23,7 +23,7 @@ use thala_domain::git_operation::GitOperationKind;
 use thala_domain::ids::{BudgetId, ChildName, ShipCandidateId};
 use thala_domain::intervention::{
     follow_up_fetch_kind, validate_intervention, FollowUpFetchKind, ForgeIssueRecord,
-    InterventionFollowUpRecord, InterventionRecord, InterventionRetractionRecord,
+    InterventionFollowUpRecord, InterventionKind, InterventionRecord, InterventionRetractionRecord,
     InterventionSourceKind, MutationAuditRollupRecord, OpsChainReceipt, WorktreeDigestRecord,
 };
 use thala_domain::measurement::{
@@ -172,6 +172,21 @@ pub fn submit_claim_m5(
     registry: &[RegisteredIssueRecord],
     now_unix: u64,
 ) -> Result<ClaimId, StoreError> {
+    submit_selected_claim(
+        connection, record, workflow, placement, registry, now_unix, None,
+    )
+}
+
+/// 同 `submit_claim_m5`，另把改用別種流程的理由記在同一交易的送件紀錄。
+pub fn submit_selected_claim(
+    connection: &rusqlite::Connection,
+    record: &SubmitRecord,
+    workflow: &Workflow,
+    placement: &SubmitPlacementRecord,
+    registry: &[RegisteredIssueRecord],
+    now_unix: u64,
+    workflow_reason: Option<NonEmptyString>,
+) -> Result<ClaimId, StoreError> {
     validate_submit_record(record, workflow)?;
     positive_unix(now_unix, "submitted_unix")?;
     immediate(connection, |tx| {
@@ -241,6 +256,29 @@ pub fn submit_claim_m5(
             witness_bump(tx, "claim_spec_inputs", inserted)?;
         }
         insert_claim_clock_tx(tx, &claim, now_unix)?;
+        if let Some(detail) = workflow_reason {
+            insert_intervention_tx(
+                tx,
+                &InterventionRecord {
+                    id: String::new(),
+                    claim: Some(claim.clone()),
+                    freeze: None,
+                    taxonomy_revision: thala_domain::measurement::TAXONOMY_REVISION.into(),
+                    kind: InterventionKind::Submission,
+                    source: InterventionSourceKind::MainAgentDeclared,
+                    actions: BTreeSet::new(),
+                    detail,
+                    decision: None,
+                    op_id: None,
+                    signoff: None,
+                    detection_key: None,
+                    occurred_unix: now_unix,
+                    recorded_unix: now_unix,
+                    recorded_seq: Seq(0),
+                },
+                None,
+            )?;
+        }
         Ok(claim)
     })
 }

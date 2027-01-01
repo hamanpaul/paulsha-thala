@@ -9536,6 +9536,10 @@ fn cli_record(
     let facts = ClaimFactsBuilder::new(name).build();
     let mut spec = facts.spec.clone();
     spec.id = SpecId::from(format!("spec-{name}"));
+    // 任務類型要和流程相符，否則送件需要附理由。
+    if workflow.kind == thala_domain::workflow::WorkflowKind::GenerateSelect {
+        spec.jev_fields.task_class = Some(thala_domain::workflow::TaskClass::RefactorAlternatives);
+    }
     let mut authorization = facts.authorization.clone();
     authorization.measurement_freeze = freeze.map(|freeze| freeze.freeze_digest);
     if let Some(input) = freeze.and_then(|f| f.measurement_input.as_ref()) {

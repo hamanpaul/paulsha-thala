@@ -70,10 +70,16 @@ WITH reviews AS (
         SELECT j.claim_id, k.terminal_unix FROM jobs j
           JOIN job_result_clock k ON k.job_id = j.job_id AND k.attempt = j.attempt)
     GROUP BY claim_id
+), reasons AS (
+    SELECT claim_id, json_extract(detail, '$.workflow_reason') AS reason, MIN(recorded_seq)
+    FROM interventions WHERE kind = 'submission' AND json_valid(detail)
+      AND json_extract(detail, '$.workflow_reason') IS NOT NULL
+    GROUP BY claim_id
 )
 SELECT c.claim_id, c.repo, c.issue_ref, c.parent_claim_id IS NOT NULL, w.kind,
        json_extract(s.content_json, '$.jev_fields.task_class'), c.closure_kind, k.submitted_unix,
-       reviews.passed, COALESCE(builds.rework, 0), COALESCE(steps.n, 0), tokens.n, ends.at
+       reviews.passed, COALESCE(builds.rework, 0), COALESCE(steps.n, 0), tokens.n, ends.at,
+       reasons.reason
 FROM claims c
 JOIN workflows w ON w.workflow_identity = c.workflow_identity
 JOIN specs s ON s.spec_id = c.spec_id AND s.version = c.spec_version
@@ -83,6 +89,7 @@ LEFT JOIN builds ON builds.claim_id = c.claim_id
 LEFT JOIN steps ON steps.claim_id = c.claim_id
 LEFT JOIN tokens ON tokens.claim_id = c.claim_id
 LEFT JOIN ends ON ends.claim_id = c.claim_id
+LEFT JOIN reasons ON reasons.claim_id = c.claim_id
 WHERE (?1 IS NULL OR c.repo = ?1)
   AND (?2 IS NULL OR k.submitted_unix >= ?2) AND (?3 IS NULL OR k.submitted_unix < ?3)
 ORDER BY c.created_seq, c.claim_id";
@@ -110,6 +117,8 @@ pub fn load_workflow_stats(
         let view = WorkflowUsageView {
             workflow: kind,
             claims: 0,
+            by_task_class: 0,
+            by_reason: 0,
             from_split: 0,
             unrecorded: 0,
             missed: 0,
@@ -146,6 +155,7 @@ pub fn load_workflow_stats(
                 workflow,
                 task_class,
                 from_split: row.get(3)?,
+                reason: row.get(13)?,
                 closure,
                 submitted_unix,
             };
@@ -158,11 +168,15 @@ pub fn load_workflow_stats(
             }
             if let Some((entry, tokens, elapsed)) = usage.get_mut(&workflow) {
                 entry.claims += 1;
-                if claim.from_split {
-                    entry.from_split += 1;
+                *if claim.from_split {
+                    &mut entry.from_split
+                } else if claim.reason.is_some() {
+                    &mut entry.by_reason
+                } else if task_class.map(default_workflow) == Some(workflow) {
+                    &mut entry.by_task_class
                 } else {
-                    entry.unrecorded += 1;
-                }
+                    &mut entry.unrecorded
+                } += 1;
                 if claim.closure.is_some() {
                     entry.closed += 1;
                     match row.get::<_, Option<bool>>(8)? {
@@ -172,7 +186,9 @@ pub fn load_workflow_stats(
                         }
                         None => entry.first_review_pass.missing += 1,
                     }
-                    entry.rework += row.get::<_, u64>(9)?;
+                    // 兩兩比較的兩個方案由同一個 stage 依序產出，第二個不是重工。
+                    let alternative = u64::from(workflow == WorkflowKind::CompareTournament);
+                    entry.rework += row.get::<_, u64>(9)?.saturating_sub(alternative);
                     entry.interventions += row.get::<_, u64>(10)?;
                     tokens.extend(row.get::<_, Option<u64>>(11)?);
                     elapsed.extend(

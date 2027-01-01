@@ -1,6 +1,26 @@
 # 工作流程
 
-每張 claim 依一種流程進行。送件檔的 `workflow` 決定用哪一種，送出後不能改。
+每張 claim 依一種流程進行，送出後不能改。送件時填 `task_class`，Thala 就會選用對應的流程。
+
+## 怎麼選
+
+| 工作的樣子 | `task_class` | 流程 |
+|---|---|---|
+| 做法明確，一張做得完 | `normal_development` | 建置加審查 |
+| 一張做不完，可以切成互不相依的幾塊 | `complex_issue_decomposition` | 拆成子 claim |
+| 要先查清楚再決定，答案有好幾個面向 | `research` | 各自產出再整合 |
+| 有好幾種合理做法，選錯的代價高 | `refactor_alternatives` | 多案擇優 |
+| 兩種做法要實際做出來比較 | `evaluation_comparison` | 兩兩比較 |
+
+- **不適合用進階流程：** 改動很小、做法只有一種，或各塊之間有先後關係。這些用一般流程，分成幾張依序送。
+- **要兩個審查者：** 涉及資料遺失、安全或計費時，用 `cross_validation`。它不是任何類型的預設，要附理由。
+- **不確定做不做得到：** 先送一張 `research` 查清楚測試與環境的能力，再依結論訂開發 claim 的驗收標準，送件時加上 `--spec-input <調查的 claim>` 記錄依據。不要讓 builder 在建置途中才發現驗收做不到。
+- **改用別種：** 同時填 `workflow` 與 `workflow_reason`。沒有理由會拒絕，理由會保存下來，可用 [`workflow stats`](workflow-stats.md) 查看。
+- 沒填 `task_class` 時用[範本](m7-repo-template.md)的設定。不使用範本的完整送件檔，任務類型填在 `spec.jev_fields.task_class`。
+
+`--dry-run` 輸出的 `workflow_preview` 列出任務類型、預設流程、至少需要的 job 數與 budget。budget 不夠跑完進階流程時會拒絕，不會改用一般流程。
+
+## 各流程的做法
 
 | 流程 | `workflow` | 怎麼進行 | 最少 job 數 |
 |---|---|---|---|
@@ -19,12 +39,12 @@
 
 ## 列出子 claim
 
-後兩種流程要在送件檔的 `children` 列出至少兩個子 claim。以下搭配[送件授權範本](m7-repo-template.md)使用：
+「各自產出再整合」與「拆成子 claim」要在送件檔的 `children` 列出至少兩個子 claim。以下搭配[送件授權範本](m7-repo-template.md)使用：
 
 ```json
 {
   "repo": "alpha",
-  "workflow": "classify_children",
+  "task_class": "complex_issue_decomposition",
   "spec": {
     "goal": "匯出支援 CSV",
     "acceptance_criteria": [

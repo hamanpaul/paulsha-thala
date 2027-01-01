@@ -23,7 +23,6 @@ mkdir -p -m 0700 -- "$work"
 {
   "repo": "alpha",
   "target_branch": "main",
-  "workflow": "satisfy_until_done",
   "budget_limit": 16,
   "spec": {
     "scope": "src",
@@ -108,7 +107,7 @@ printf '預覽檔 %s\n' "$reviewed" >&2
 cat "$reviewed"
 ```
 
-檢查 `repo`、`target_branch`、完整的 `authorization`、`budget`、`workflow` 和每條驗收標準的 `verification`。直接呼叫 `thala submit --from-template --file "$work/request.json" --dry-run` 時，設定好 `THALA_CONFIG` 即可在標準輸出取得純 JSON。預覽會檢查登記、送件格式及內建 workflow，不建立 claim、不扣 budget。正式送件時仍須通過當下的受理檢查。
+檢查 `repo`、`target_branch`、完整的 `authorization`、`budget`、`workflow` 和每條驗收標準的 `verification`。`workflow_preview` 說明為什麼選這種流程，送出時會忽略。直接呼叫 `thala submit --from-template --file "$work/request.json" --dry-run` 時，設定好 `THALA_CONFIG` 即可在標準輸出取得純 JSON。預覽會檢查登記、送件格式及內建 workflow，不建立 claim、不扣 budget。正式送件時仍須通過當下的受理檢查。
 
 直接部署的 `exec submit --dry-run` 視為唯讀，不追加本次送件的稽核紀錄。和其他 `exec` 一樣，若有先前未完成的簽收，`thala-ctl` 仍會先嘗試補簽。
 
@@ -138,5 +137,5 @@ cat "$reviewed"
 - 僅在新送件明寫 `--from-template` 時讀取範本。舊單 repo 部署須有明確的 `repo_id`。未登記、缺檔、格式或權限錯誤、檔內 repo 不符時會拒絕該次送件。一般完整送件、安裝 smoke 和修訂流程照舊。
 - 送件明寫的欄位優先。分支依序取送件、範本、登記值，且必須符合登記。明寫的清單、`verification`、`budget` 和 `authorization` 整段取代預設。空清單、`0` 和 `false` 都會保留。省略整段授權才沿用範本。只寫 `retry_limit` 或提供 `null` 會被拒絕。自己提供完整授權但省略 `same_uid_opt_in` 時，該值為 `false`。
 - 範本只接受第 1 版授權，不能預設量測凍結或到期還原。預覽顯示該 claim 的授權。部署上限、模型可用性、審查層級和 API budget 仍然有效。授權允許 8 個並行 job 而部署上限為 2 時，最多派 2 個。
-- 其他流程與子 claim 的寫法見[工作流程](workflows.md)。`satisfy_until_done` 需要 `AC-1` 和 `AC-2`。缺少 `verification` 時依驗收標準的 ID 查表，調換陣列順序不會改變 gate。ID 沒有對應項目就要自己寫明驗證方式。`machine_gate` 只填 `gate` 識別。填入 `revision` 等額外欄位會被拒絕。
+- 送件可以填 `task_class`，依任務類型選用[工作流程](workflows.md)。送件沒填時用範本的 `task_class`。範本另外寫了 `workflow` 時，這種任務類型就固定用那個流程，可以省略。`satisfy_until_done` 需要 `AC-1` 和 `AC-2`。缺少 `verification` 時依驗收標準的 ID 查表，調換陣列順序不會改變 gate。ID 沒有對應項目就要自己寫明驗證方式。`machine_gate` 只填 `gate` 識別。填入 `revision` 等額外欄位會被拒絕。
 - `--lane` 和 `--spec-input` 為送件參數。如有需要，正式送件時另行指定，預覽檔不含這兩項。

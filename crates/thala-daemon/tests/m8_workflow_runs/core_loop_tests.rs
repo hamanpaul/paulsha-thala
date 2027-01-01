@@ -28,7 +28,7 @@ use thala_domain::job::{
 };
 use thala_domain::next_step::Question;
 use thala_domain::persona::Persona;
-use thala_domain::projection::{MonitorQuery, SubmitRecord};
+use thala_domain::projection::{MonitorQuery, SubmitPlacementRecord, SubmitRecord};
 use thala_domain::snapshot::{Snapshot, SnapshotBody};
 use thala_domain::spec::{AcceptanceCriterion, Spec, VerificationKind};
 use thala_domain::workflow::WorkflowKind::{
@@ -879,4 +879,48 @@ fn child_worktrees_belong_to_their_claim() {
     for path in ["root+/job-1/1", "a+b+c/job-1/1", "+cli/job-1/1"] {
         assert_eq!(owner(path), None, "{path}");
     }
+}
+
+/// 調查完成後，結論可以登記為下一張開發 claim 的依據。還沒完成的調查不行。
+#[test]
+fn a_finished_survey_can_back_the_next_claim() {
+    let next = |run: &Run| {
+        let survey = run.load(&ROOT.into());
+        let mut spec = survey.spec.clone();
+        spec.id = "spec-next".into();
+        spec.acceptance_criteria = usual_criteria();
+        let mut authorization = survey.authorization.clone();
+        authorization.child_claim_allowance = None;
+        let record = SubmitRecord {
+            claim: "next".into(),
+            issue: None,
+            repo: survey.claim.repo.to_string(),
+            target_branch: survey.claim.target_branch.to_string(),
+            spec,
+            authorization,
+            budget: Budget::new(
+                BudgetId::from("budget-next"),
+                BudgetScope::Claim,
+                BudgetOwner::Claim("next".into()),
+                Units(20),
+            )
+            .unwrap(),
+            workflow: SatisfyUntilDone,
+        };
+        write::submit_claim_m5(
+            &run.db,
+            &record,
+            &crate::cli::built_in_workflow(&SatisfyUntilDone).unwrap_or_else(|_| panic!()),
+            &SubmitPlacementRecord {
+                lane: None,
+                spec_inputs: vec![ROOT.into()],
+            },
+            &[],
+            1_000,
+        )
+    };
+    let run = Run::submit(MultiProducerIntegrate);
+    assert!(next(&run).is_err());
+    let run = finish(run);
+    assert_eq!(next(&run).unwrap(), "next".into());
 }

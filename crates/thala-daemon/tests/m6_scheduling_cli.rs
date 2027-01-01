@@ -444,7 +444,7 @@ fn workflow_stats_reads_submitted_claims_without_writing() {
         "送件 1 張 claim
 
 建置加審查：1/1（樣本不足）
-  選用原因：拆分產生 0、未記錄 1
+  選用原因：未記錄 1
 
 拆成子 claim：0/1（樣本不足）
 

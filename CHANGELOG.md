@@ -8,6 +8,7 @@
 
 ### Added
 
+- 送件時依任務類型選用工作流程。在送件檔填 `task_class` 即可，改用別種流程須附 `workflow_reason`，理由會保存並列入 `workflow stats`。`--dry-run` 顯示選用依據、至少需要的 job 數與 budget。使用一般流程的既有送件檔與授權範本不需修改。
 - `thala workflow stats`：統計六種工作流程的觸發率、成效與對應的 issue，並提醒長期只用同一種流程、或同一個 issue 用了很多張一般 claim 的情形。只讀資料庫，過去的 claim 也能統計。
 
 ### Fixed

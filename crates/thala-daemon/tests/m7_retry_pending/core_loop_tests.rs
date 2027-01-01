@@ -23,7 +23,7 @@ fn outcome(db: &Connection, id: &str) -> String {
 }
 
 /// 已排入合併佇列，但 gate 失敗、需要重新建置的 claim。
-fn failed_gate_claim(
+pub(super) fn failed_gate_claim(
     fixture: &mut RepoFixture,
     db: &Connection,
     base: &CommitId,

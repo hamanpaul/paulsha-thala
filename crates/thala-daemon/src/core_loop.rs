@@ -12547,6 +12547,10 @@ mod m5_concurrency {
             configured_limits(config).as_ref(),
         )?;
         facts.resources.reservation_quota_pct = config.quota_reservation_pct.clone();
+        // 與派工交易用同一個上限。授權限制的是同時執行的 job 數，不是保留中的 worktree 數。
+        facts.resources.workspace_capacity = config.worktree_capacity.saturating_sub(
+            thala_store::facts::count_live_worktrees(connection).map_err(store_error)?,
+        );
         Ok(())
     }
 
@@ -12948,6 +12952,10 @@ mod m7_final_reject_tests;
 #[cfg(test)]
 #[path = "../tests/m7_retry_pending/core_loop_tests.rs"]
 mod m7_retry_pending_tests;
+
+#[cfg(test)]
+#[path = "../tests/m8_workspace_capacity/core_loop_tests.rs"]
+mod m8_workspace_capacity_tests;
 
 /// #111：任何 persona 的 stage 在 current job 結果尚未收集時都只等待，不建立新 attempt。
 #[cfg(test)]

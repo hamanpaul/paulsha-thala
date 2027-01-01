@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- 多張 claim 同時進行時，不再因為保留中的 worktree 數達到授權的並行數就停止派工。派工前的檢查改用設定的 `worktree_capacity`，授權的並行數只限制執行中的 job。
+
 ## [0.0.9] - 2027-01-01
 
 資料庫維持 schema 8，從 0.0.8 升級不需轉換資料。`rollback-runtime` 會還原升級前的備份，升級後寫入的資料會放棄。

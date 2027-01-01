@@ -1478,7 +1478,7 @@ fn excluded_skill_path(path: &str) -> bool {
             .is_some_and(|name| name.ends_with(".pyc") || name == ".DS_Store")
 }
 
-fn validate_relative_file_path(path: &str) -> io::Result<()> {
+pub(crate) fn validate_relative_file_path(path: &str) -> io::Result<()> {
     if path.is_empty() || path.contains('\\') || path.contains('\0') {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,

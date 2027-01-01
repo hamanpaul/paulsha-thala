@@ -62,7 +62,7 @@ THALA_CREDENTIAL_SOURCE="$cred" "$ctl" sync-creds --harness claude --harness cod
 "$ctl" sync-skills --src "$HOME/.agents/skills"
 "$ctl" seed-repo <URL 或 bundle>
 "$ctl" reload
-"$ctl" repo list                 # 等幾秒，顯示「已載入」再繼續
+"$ctl" repo list                 # 應顯示「已載入」
 "$ctl" exec doctor --strict
 "$ctl" exec intake open
 ```

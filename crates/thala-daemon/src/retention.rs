@@ -134,21 +134,21 @@ pub(crate) fn run_pass(
     skill_cache(&mut pass);
     backups(&mut pass);
     releases(&mut pass);
-    if config.deployment == DeploymentKind::Container {
-        isolation_archives(&mut pass);
-    }
+    isolation_archives(&mut pass);
     pass.failures
 }
 
-/// ISO-4：未啟動、事故全部已有 owner 裁決與 cleanup 紀錄、且 UID 租約已釋放的 attempt，其封存
+/// 沒有事故的放棄 launch：claim 結案超過 `retention_secs` 後刪除封存（#218）。
+///
+/// ISO-4：有事故時，未啟動、事故全部已有 owner 裁決與 cleanup 紀錄、且 UID 租約已釋放的 attempt，其封存
 /// （`isolation_root` 下的 `launch-abandoned-<job>@<attempt>-<序>-<pid>-<nonce>`）在最後一筆 cleanup 後超過
 /// `retention_secs` 才刪。事故列、裁決與清理紀錄 append-only，永不刪；封存只由本規則回收，與 root daemon 對
 /// 可寫目錄（HOME／TMP／attempt objects／candidate，見 `uid_lease`）的清理分開。只有 resolution、或只有
 /// runtime 為 NULL 都不構成回收條件：仍有未裁決或未清理的事故、launch 中登記、已有 runtime 紀錄或程序樹退出列者
-/// 一律保留。
+/// 一律保留。Local 部署不回收有事故的封存。
 fn isolation_archives(pass: &mut Pass<'_, '_>) {
     let root = PathBuf::from(&pass.config.paths.isolation_root);
-    let attempts = match reclaimable_incident_attempts(pass.connection) {
+    let attempts = match reclaimable_attempts(pass.connection, pass.config.deployment) {
         Ok(attempts) => attempts,
         Err(error) => {
             pass.fail(Category::IsolationArchive, &root, None, error);
@@ -193,12 +193,19 @@ fn isolation_archives(pass: &mut Pass<'_, '_>) {
     }
 }
 
-/// 回收條件成立的 attempt 與其最後一筆 cleanup 的時間（unix 秒）。
-fn reclaimable_incident_attempts(connection: &Connection) -> rusqlite::Result<Vec<(JobRef, u64)>> {
+/// 回收條件成立的 attempt，與其最後一筆 cleanup 或 claim 結案的時間（unix 秒）。
+fn reclaimable_attempts(
+    connection: &Connection,
+    deployment: DeploymentKind,
+) -> rusqlite::Result<Vec<(JobRef, u64)>> {
+    // 較早結案的 claim 沒有結案時間，視為已過保留期。
     let mut statement = connection.prepare(
-        "SELECT j.job_id, j.attempt, MAX(c.cleaned_unix)
+        "SELECT j.job_id, j.attempt,
+                CASE WHEN COUNT(i.incident_id) = 0 THEN COALESCE(MAX(k.closure_unix), 0)
+                     ELSE MAX(c.cleaned_unix) END
          FROM jobs j
-         JOIN isolation_incidents i ON i.job_id = j.job_id AND i.attempt = j.attempt
+         JOIN claims k ON k.claim_id = j.claim_id
+         LEFT JOIN isolation_incidents i ON i.job_id = j.job_id AND i.attempt = j.attempt
          LEFT JOIN isolation_incident_resolutions r ON r.incident_id = i.incident_id
          LEFT JOIN isolation_incident_cleanups c ON c.incident_id = i.incident_id
          WHERE j.state = 'ready' AND j.launch_pending_seq IS NULL
@@ -210,10 +217,11 @@ fn reclaimable_incident_attempts(connection: &Connection) -> rusqlite::Result<Ve
                            WHERE l.job_id = j.job_id AND l.attempt = j.attempt
                              AND l.released_seq IS NULL)
          GROUP BY j.job_id, j.attempt
-         HAVING COUNT(r.incident_id) = COUNT(*) AND COUNT(c.incident_id) = COUNT(*)
+         HAVING CASE WHEN COUNT(i.incident_id) = 0 THEN MAX(k.closure_kind) IS NOT NULL
+                ELSE ?1 AND COUNT(r.incident_id) = COUNT(*) AND COUNT(c.incident_id) = COUNT(*) END
          ORDER BY j.job_id, j.attempt",
     )?;
-    let rows = statement.query_map([], |row| {
+    let rows = statement.query_map([deployment == DeploymentKind::Container], |row| {
         Ok((
             JobRef {
                 job: JobId::from(row.get::<_, String>(0)?),
@@ -1645,6 +1653,44 @@ mod tests {
             rows,
             "事故列、裁決與清理紀錄永不刪"
         );
+    }
+
+    /// 沒有事故紀錄的放棄 launch 以前不會被清理，直接部署更是完全不掃描（#218）。
+    #[test]
+    fn abandoned_launch_without_incident_is_removed_after_claim_closes() {
+        for deployment in [DeploymentKind::Local, DeploymentKind::Container] {
+            let mut fixture = Fixture::new();
+            fixture.config.deployment = deployment;
+            fixture.unlaunched("job-plain");
+            let job = fixture.unlaunched("job-incident");
+            fixture.incident(&job, "launch_prepare");
+            fixture.job("job-launched", true, true);
+            let plain =
+                fixture.directory(&format!("isolation/{}", archive_name("job-plain", 1, 0)));
+            let kept = ["job-incident", "job-launched"]
+                .map(|name| fixture.directory(&format!("isolation/{}", archive_name(name, 1, 0))));
+            let closed = unix_now();
+
+            let (failures, removed) = fixture.run(closed + DAY);
+            assert!(failures.is_empty(), "{failures:?}");
+            assert!(archive_removals(&removed).is_empty(), "claim 未結案");
+
+            fixture
+                .connection
+                .execute(
+                    "UPDATE claims SET closure_kind = 'reject', closure_seq = 999,
+                       closure_json = '{\"reason\":\"fixture\"}', closure_unix = ?1",
+                    [i64::try_from(closed).unwrap()],
+                )
+                .unwrap();
+            let due = closed + fixture.config.retention_secs;
+            assert!(archive_removals(&fixture.run(due - 1).1).is_empty());
+            let (failures, removed) = fixture.run(due);
+            assert!(failures.is_empty(), "{failures:?}");
+            assert_eq!(archive_removals(&removed), std::slice::from_ref(&plain));
+            assert!(!plain.exists());
+            assert!(kept.iter().all(|path| path.exists()));
+        }
     }
 
     #[test]

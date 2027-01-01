@@ -2570,7 +2570,7 @@ fn build_prompt(
     }
     prompt.push_str("使用回報：");
     if usage_reporting_required {
-        prompt.push_str("本 harness 須回報。請在輸出檔頂層加入 `\"skill_usage_reported\": true` 與 `\"used_skills\": [{\"name\": \"<name>\", \"digest\": \"<上表 digest>\"}]`，只列實際讀取並依循的 skill；未使用任何 skill 時 `used_skills` 為 `[]`。\n");
+        prompt.push_str("本 harness 須回報。讀取 SKILL.md 時請用讀檔工具或單獨的 `cat`，不要接管線，Thala 會核對讀取紀錄。請在輸出檔頂層加入 `\"skill_usage_reported\": true` 與 `\"used_skills\": [{\"name\": \"<name>\", \"digest\": \"<上表 digest>\"}]`，只列實際讀取並依循的 skill；未使用任何 skill 時 `used_skills` 為 `[]`。\n");
     } else {
         prompt.push_str(
             "本 harness 不需回報 skill 使用，請勿加入 `skill_usage_reported` 或 `used_skills`。\n",
@@ -3459,6 +3459,8 @@ fn isolate_unlaunched(
         if !paths.contains(&config_root.as_path()) && config_root.exists() {
             let _ = fs::remove_dir_all(&config_root);
         }
+    } else {
+        remove_delivered_credentials(config, &job_home_path(config, job, false))?;
     }
     let candidate = Path::new(&config.paths.candidate_test_root)
         .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
@@ -3479,6 +3481,41 @@ fn isolate_unlaunched(
         &format!("launch-abandoned-{}@{}", job.r#ref.job, job.r#ref.attempt),
         &isolated,
     )
+}
+
+/// 同 UID 部署沒有授予紀錄可撤銷。放棄啟動的目錄只供診斷，封存前刪掉交付到 job HOME 的憑證（#218）。
+fn remove_delivered_credentials(
+    config: &crate::config::DaemonConfig,
+    job_home: &Path,
+) -> io::Result<()> {
+    match fs::symlink_metadata(job_home) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    }
+    let home = fs::canonicalize(job_home)?;
+    let files = config
+        .harness_tables
+        .iter()
+        .flat_map(|table| &table.credential_files)
+        .chain(config.api_profiles.iter().map(|profile| &profile.key_file))
+        .map(String::as_str)
+        .chain(["pi/workspace-id", "pi/vertex-key"])
+        // 交付時也用同一規則拒絕絕對路徑與 `..`，所以這些路徑不會有交付過的檔案。
+        .filter(|file| crate::skills::validate_relative_file_path(file).is_ok())
+        .collect::<BTreeSet<_>>();
+    for file in files {
+        let credential = home.join(file);
+        let inside = credential
+            .parent()
+            .and_then(|parent| fs::canonicalize(parent).ok())
+            .is_some_and(|parent| parent.starts_with(&home));
+        if inside && fs::symlink_metadata(&credential).is_ok() {
+            fs::remove_file(credential)?;
+        }
+    }
+    Ok(())
 }
 
 /// Moves a `job-*` runtime directory that has no jobs row into the isolation root, under the same
@@ -5903,6 +5940,7 @@ mod tests {
         let key = abandoned_grant(&config, &connection, &job);
         connection.execute("DELETE FROM uid_leases", []).unwrap();
         let home = key.parent().unwrap().parent().unwrap();
+        fs::write(home.join("pi/settings.json"), b"{}").unwrap();
         super::isolate_unlaunched(&connection, &config, &job, &[home]).unwrap();
         assert!(!crate::cred_grant::revoked(&connection, &job.r#ref).unwrap());
         let archived = fs::read_dir(&config.paths.isolation_root)
@@ -5911,7 +5949,47 @@ mod tests {
             .unwrap()
             .unwrap()
             .path();
-        assert!(archived.join("pi/key").exists());
+        // 授予紀錄不變，但封存只供診斷，不留下憑證（#218）。
+        assert!(!archived.join("pi/key").exists());
+        assert!(archived.join("pi/settings.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn abandoned_credential_cleanup_stays_inside_the_job_home() {
+        let (temp, mut config, connection, job) = abandoned_fixture(false);
+        let home = Path::new(&config.paths.job_home_root).join("job-1@1");
+        let skills = temp.path().join("mount");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(home.join(".codex")).unwrap();
+        fs::create_dir_all(skills.join(".codex")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        for file in [
+            outside.join("key"),
+            outside.join("auth.json"),
+            home.join(".codex/auth.json"),
+            skills.join(".codex/auth.json"),
+        ] {
+            fs::write(file, b"secret").unwrap();
+        }
+        std::os::unix::fs::symlink(&outside, home.join("linked")).unwrap();
+        let mut table: crate::agents::HarnessCommandTable =
+            serde_json::from_str(include_str!("../harness/codex.json")).unwrap();
+        table.credential_files = vec![
+            outside.join("key").display().to_string(),
+            "../outside/key".into(),
+            "linked/auth.json".into(),
+            ".codex/auth.json".into(),
+        ];
+        config.harness_tables = vec![table];
+        super::isolate_unlaunched(&connection, &config, &job, &[&home, &skills]).unwrap();
+        assert!(outside.join("key").exists() && outside.join("auth.json").exists());
+        let left = fs::read_dir(&config.paths.isolation_root)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.join(".codex/auth.json").exists())
+            .count();
+        assert_eq!(left, 1, "只清 job HOME，不動 skill 等其他目錄的同名檔案");
     }
 
     #[cfg(unix)]

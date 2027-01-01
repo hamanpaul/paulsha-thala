@@ -1,6 +1,6 @@
 # 工作流程統計
 
-`thala workflow stats` 列出六種工作流程各用了幾次、成效如何，以及用在哪些 issue。只讀資料庫，不影響執行中的服務。
+`thala workflow stats` 列出六種[工作流程](workflows.md)各用了幾次、成效如何，以及用在哪些 issue。只讀資料庫，不影響執行中的服務。
 
 ```bash
 thala-ctl exec workflow stats --text

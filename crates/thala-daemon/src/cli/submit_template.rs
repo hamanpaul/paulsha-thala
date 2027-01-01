@@ -1,5 +1,6 @@
 //! 送件前只讀指定 repo 的範本。展開結果沿用 SubmitRecord 的驗證和儲存格式。
 
+use super::submit_children::{self, SubmitChild};
 use super::{CliError, DaemonConfig};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -103,7 +104,7 @@ pub(super) fn expand(
     config: &DaemonConfig,
     config_path: &Path,
     input: Value,
-) -> Result<(SubmitRecord, PathBuf), CliError> {
+) -> Result<(SubmitRecord, Vec<SubmitChild>, PathBuf), CliError> {
     if !crate::gates::supports_sync(config) {
         return Err(CliError::Rejected("授權範本只支援同 UID 直接部署"));
     }
@@ -120,17 +121,21 @@ pub(super) fn expand(
         .with_file_name("submit-templates")
         .join(format!("{id}.json"));
     let template = read_template(&path, id)?;
-    let record = template
+    let (record, children) = template
         .fill(input, entry.and_then(|r| r.target_branch.as_deref()))
         .map_err(|e| {
             CliError::ConfigRejected(format!("套用 {} 時，{}", path.display(), e.message()))
         })?;
-    Ok((record, path))
+    Ok((record, children, path))
 }
 
 impl Template {
     // 只補不存在的欄位。null、false、0 和空集合都交由既有型別照原值解析。
-    fn fill(self, mut input: Value, branch: Option<&str>) -> Result<SubmitRecord, CliError> {
+    fn fill(
+        self,
+        mut input: Value,
+        branch: Option<&str>,
+    ) -> Result<(SubmitRecord, Vec<SubmitChild>), CliError> {
         if input.get("claim").is_none() {
             let digest = Digest::of(&input).to_string();
             input["claim"] = json!(format!("claim-{}", &digest[..16]));
@@ -150,16 +155,65 @@ impl Template {
             return Err(CliError::Input("請在送件、範本或登記中指定 target_branch"));
         }
         fields.entry("workflow").or_insert(json!(self.workflow));
+        let mut children = fields.remove("children").unwrap_or_else(|| json!([]));
+        let children = children
+            .as_array_mut()
+            .ok_or(CliError::Input("children 須為陣列"))?;
+        // `budget_limit` 是一張 claim 的額度。子 claim 的額度由父 claim 一起保留。
         fields.entry("budget").or_insert(json!({
-            "id":format!("budget-{claim}"), "scope":"claim", "owner":{"claim":claim}, "limit":self.budget_limit
+            "id":format!("budget-{claim}"), "scope":"claim", "owner":{"claim":claim},
+            "limit":self.budget_limit.0 * (children.len() as u64 + 1)
         }));
         // 授權只可整段替換，不能因為少寫一項而繼承額外權限。
         let auth = fields
             .entry("authorization")
             .or_insert_with(|| json!(self.authorization));
         let models = auth["allowed_agent_models"].clone();
-        let spec = fields
-            .get_mut("spec")
+        // 子 claim 不合併，範本的 gate 是給父 claim 用的。子 claim 沒寫驗證方式就是獨立審查。
+        let review = json!({"review":{"independence":auth["independence"]}});
+        for child in children.iter_mut() {
+            let name = child["name"].as_str().unwrap_or_default().to_owned();
+            self.fill_spec(
+                child.get_mut("spec"),
+                &format!("{claim}+{name}"),
+                &models,
+                Some(&review),
+            )?;
+        }
+        self.fill_spec(
+            fields.get_mut("spec"),
+            &format!("spec-{claim}"),
+            &models,
+            None,
+        )?;
+        let mut children = json!({"children": children});
+        let children = submit_children::take(&mut children)?;
+        let record: SubmitRecord = serde_json::from_value(input).map_err(|e| {
+            CliError::ConfigRejected(format!(
+                "展開後的送件格式錯誤，{}",
+                super::json_diagnostic(&e)
+            ))
+        })?;
+        if record.spec.goal.trim().is_empty()
+            || record
+                .spec
+                .acceptance_criteria
+                .iter()
+                .any(|ac| ac.statement.trim().is_empty())
+        {
+            return Err(CliError::Input("目標和驗收標準內容不可空白"));
+        }
+        Ok((record, children))
+    }
+
+    fn fill_spec(
+        &self,
+        spec: Option<&mut Value>,
+        id: &str,
+        models: &Value,
+        review: Option<&Value>,
+    ) -> Result<(), CliError> {
+        let spec = spec
             .and_then(Value::as_object_mut)
             .ok_or(CliError::Input("請提供 spec.goal 和驗收標準"))?;
         let criteria = spec
@@ -182,16 +236,18 @@ impl Template {
                     )));
                 }
             } else {
-                let verification = self.verification_by_id.get(id).ok_or_else(|| {
-                    CliError::ConfigRejected(format!(
-                        "驗收標準 {id} 缺少 verification，範本也沒有對應項目"
-                    ))
-                })?;
+                let verification = review
+                    .or_else(|| self.verification_by_id.get(id))
+                    .ok_or_else(|| {
+                        CliError::ConfigRejected(format!(
+                            "驗收標準 {id} 缺少 verification，範本也沒有對應項目"
+                        ))
+                    })?;
                 ac.insert("verification".into(), verification.clone());
             }
             ac.entry("gherkin").or_insert(json!([]));
         }
-        spec.entry("id").or_insert(json!(format!("spec-{claim}")));
+        spec.entry("id").or_insert(json!(id));
         spec.entry("version").or_insert(json!(1));
         spec.entry("scope").or_insert(json!(self.spec.scope));
         spec.entry("non_goals")
@@ -204,21 +260,6 @@ impl Template {
             "uncertainty":self.spec.uncertainty, "candidate_context":self.spec.candidate_context,
             "agent_model_context":models
         }));
-        let record: SubmitRecord = serde_json::from_value(input).map_err(|e| {
-            CliError::ConfigRejected(format!(
-                "展開後的送件格式錯誤，{}",
-                super::json_diagnostic(&e)
-            ))
-        })?;
-        if record.spec.goal.trim().is_empty()
-            || record
-                .spec
-                .acceptance_criteria
-                .iter()
-                .any(|ac| ac.statement.trim().is_empty())
-        {
-            return Err(CliError::Input("目標和驗收標準內容不可空白"));
-        }
-        Ok(record)
+        Ok(())
     }
 }

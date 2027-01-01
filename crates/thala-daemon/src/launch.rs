@@ -69,6 +69,28 @@ fn job_permission_argv(
 #[path = "prompt_contract.rs"]
 mod prompt_contract;
 
+/// planner 收到的骨架，供端到端測試當作 planner 的產出。
+#[cfg(test)]
+pub(crate) fn planner_skeleton_for_test(
+    facts: &thala_domain::facts::ClaimFacts,
+) -> thala_domain::plan::Plan {
+    prompt_contract::planner_skeleton(facts)
+}
+
+/// builder 收到的契約、修復意見與方案說明，供端到端測試核對。
+#[cfg(test)]
+pub(crate) fn builder_prompt_for_test(
+    facts: &thala_domain::facts::ClaimFacts,
+    job: &thala_domain::job::Job,
+    commit_of: impl Fn(&thala_domain::candidate::Candidate) -> Option<thala_domain::ids::CommitId>,
+) -> String {
+    let stage = thala_domain::next_step::stage_for_ready_job(facts, &job.stage).unwrap();
+    let mut prompt = String::new();
+    prompt_contract::append(&mut prompt, facts, &stage);
+    prompt_contract::append_alternatives(&mut prompt, facts, job, commit_of);
+    prompt
+}
+
 /// Build the process argv from the selected command table and the executable resolved by bin
 /// main. The executable is kept in argv[0] so the wrapper can spawn it without PATH lookup.
 pub fn harness_launch_argv(
@@ -1459,6 +1481,7 @@ fn launch_one_inner(
                 );
             }
         }
+        prompt_contract::append_alternatives(&mut prompt, initial_facts, job, commit_of);
         if let Some(section) = selection_prompt_section(initial_facts, job, commit_of) {
             prompt.push_str(&section);
         }
@@ -2201,7 +2224,10 @@ pub(crate) fn unsafe_worktree_path_detail(
     for (role, component) in [("claim", claim), ("job", job), ("attempt", attempt)] {
         let safe = matches!(
             component,
-            Component::Normal(name) if name.to_str().is_some_and(is_safe_path_component)
+            Component::Normal(name) if name.to_str().is_some_and(|name| {
+                is_safe_path_component(name)
+                    || (role == "claim" && thala_domain::child_claim::is_child_claim_id(name))
+            })
         );
         if !safe {
             return Some(format!(
@@ -4491,6 +4517,18 @@ mod worktree_path_id_tests {
         let hidden = "wt-root/.hidden/job-1/1";
         let detail = unsafe_worktree_path_detail("wt-root", hidden).expect("leading dot");
         assert!(detail.contains("unsafe claim id"), "{detail}");
+
+        // Core 建立的子 claim 是 `<父 claim>+<子名稱>`，只有 claim 這一段可以這樣寫。
+        assert_eq!(
+            unsafe_worktree_path_detail("wt-root", "wt-root/claim-1+cli/job-1/1"),
+            None
+        );
+        for path in ["claim-1+/job-1/1", "a+b+c/job-1/1", "claim-1/job+1/1"] {
+            assert!(
+                unsafe_worktree_path_detail("wt-root", &format!("wt-root/{path}")).is_some(),
+                "{path}"
+            );
+        }
 
         let parent_job = "wt-root/claim-1/../1";
         let detail = unsafe_worktree_path_detail("wt-root", parent_job).expect("parent job");

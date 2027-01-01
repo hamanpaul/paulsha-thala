@@ -278,7 +278,8 @@ pub fn validate_plan_against_gates(
         if !pinned.contains(id) {
             errors.push(PlanValidationError::ShipGateNotPinned(id.clone()));
         }
-        if !criterion_gates.contains(id) {
+        if !criterion_gates.contains(id) && !crate::child_claim::merges_through_parent(&plan.claim)
+        {
             errors.push(PlanValidationError::ShipGateWithoutCriterion(id.clone()));
         }
     }

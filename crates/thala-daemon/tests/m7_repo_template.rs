@@ -1,5 +1,7 @@
 //! 以真實 CLI 與暫存設定驗收授權範本。預覽刻意不建立資料庫。
 #![cfg(all(target_os = "linux", feature = "test-support"))]
+#[path = "m7_repo_template/children.rs"]
+mod children;
 mod common;
 #[allow(dead_code)]
 #[path = "support/direct_ctl.rs"]

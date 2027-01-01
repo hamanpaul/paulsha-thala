@@ -1383,7 +1383,7 @@ impl WorktreeRoots<'_> {
                 .join(intent.claim.as_ref())
                 .join(intent.job.job.as_ref())
                 .join(intent.job.attempt.to_string());
-            if valid_managed_identifier(intent.claim.as_ref())
+            if valid_managed_claim(intent.claim.as_ref())
                 && valid_managed_identifier(intent.job.job.as_ref())
                 && paths_equal(Path::new(&intent.path.replace('\\', "/")), &expected)
             {
@@ -2233,7 +2233,11 @@ pub(crate) fn claim_for_managed_path(
         return None;
     };
     let claim = claim.to_str()?;
-    valid_managed_identifier(claim).then(|| thala_domain::ids::ClaimId::from(claim.to_owned()))
+    valid_managed_claim(claim).then(|| thala_domain::ids::ClaimId::from(claim.to_owned()))
+}
+
+fn valid_managed_claim(value: &str) -> bool {
+    valid_managed_identifier(value) || thala_domain::child_claim::is_child_claim_id(value)
 }
 
 fn valid_managed_identifier(value: &str) -> bool {
@@ -2291,7 +2295,7 @@ fn cleanup_closed_claim_refs(
         rows.collect::<Result<Vec<_>, _>>().map_err(sql_io)?
     };
     claims.retain(|(claim, _)| {
-        if valid_managed_identifier(claim) {
+        if valid_managed_claim(claim) {
             return true;
         }
         doctor.push(worktree_doctor(

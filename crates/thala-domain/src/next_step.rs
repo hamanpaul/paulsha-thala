@@ -4154,6 +4154,10 @@ fn workflow_producers(facts: &ClaimFacts, plan: &Plan) -> Option<(Vec<Producer>,
                     Vec::new(),
                 ));
             }
+            // 選定之後的 candidate 是修復版，不再加入比較。
+            if selected_current_candidate(facts, &candidates).is_some() {
+                return Some((Vec::new(), Vec::new()));
+            }
             let (_, missing, winners) = comparison_schedule_state(facts, &candidates, *comparisons);
             if missing.is_some() {
                 if let Some(stage) = comparison_stage(plan) {
@@ -4176,9 +4180,6 @@ fn workflow_producers(facts: &ClaimFacts, plan: &Plan) -> Option<(Vec<Producer>,
                     ))],
                     Vec::new(),
                 ));
-            }
-            if selected_current_candidate(facts, &candidates).is_some() {
-                return Some((Vec::new(), Vec::new()));
             }
             Some((
                 vec![Producer::Ask(Question::SelectCandidate {
@@ -4880,6 +4881,32 @@ fn find_producers_inner(
             }
         }
     }
+
+    // 子 claim 的成果要先全部整合，才有東西可以審查與跑 gate。
+    let verified = match unintegrated_children(facts, reconciled, plan) {
+        None => None,
+        Some(names) if names.is_empty() => with_children_verified_by_gate(facts, plan),
+        Some(names) => {
+            if facts.merge_queue.position.is_some() {
+                queue_event = Some(MergeQueueEvent::ClaimNotReady(facts.claim.id.clone()));
+            }
+            for name in names {
+                for producer in m5_child_claim_producers_hook(facts, reconciled, plan, name) {
+                    if !producers.contains(&producer) {
+                        producers.push(producer);
+                    }
+                }
+            }
+            return (
+                producers,
+                queue_event,
+                derived_approval,
+                judgments,
+                diagnostics,
+            );
+        }
+    };
+    let plan = verified.as_ref().unwrap_or(plan);
 
     let mut ship_front_missing = false;
     let mut integration_missing = false;
@@ -7924,6 +7951,33 @@ fn spawned_integrator_child_names(facts: &ClaimFacts, plan: &Plan) -> Option<Vec
     (!names.is_empty()).then(|| names.into_iter().cloned().collect())
 }
 
+/// 驗收標準對到子 claim、成果還沒進入目前 candidate 的名稱。沒有對到子 claim，或有不是由 Core
+/// 建立的子 claim 時為 None，走原本的路徑。
+fn unintegrated_children<'a>(
+    facts: &ClaimFacts,
+    reconciled: &Reconciled,
+    plan: &'a Plan,
+) -> Option<BTreeSet<&'a ChildName>> {
+    let names: BTreeSet<_> = plan
+        .acceptance_mapping
+        .values()
+        .filter_map(|producer| match producer {
+            AcceptanceProducer::ChildClaim(name) => Some(name),
+            _ => None,
+        })
+        .collect();
+    let spawned = |child: &ClaimId| facts.child_spawns.iter().any(|spawn| &spawn.child == child);
+    if names.is_empty() || !facts.children.iter().all(|child| spawned(&child.id)) {
+        return None;
+    }
+    let integrated = |name: &ChildName| {
+        reconciled.current_source.as_ref().is_some_and(|source| {
+            parent_child_outputs_integrated(facts, source, std::slice::from_ref(name))
+        })
+    };
+    Some(names.into_iter().filter(|name| !integrated(name)).collect())
+}
+
 /// Return true only when every applicable child output occurs in the current source lineage.
 fn parent_child_outputs_integrated(
     facts: &ClaimFacts,
@@ -9521,6 +9575,31 @@ fn mapped_stage<'a>(plan: &'a Plan, criterion: &AcceptanceCriterionId) -> Option
     plan.stages.iter().find(|candidate| &candidate.id == stage)
 }
 
+/// 子 claim 的成果全部整合後，對到子 claim 的標準改由父 claim 的同名 gate stage 驗收。
+fn with_children_verified_by_gate(facts: &ClaimFacts, plan: &Plan) -> Option<Plan> {
+    let mut plan = plan.clone();
+    for criterion in &facts.spec.acceptance_criteria {
+        let (
+            Some(producer @ AcceptanceProducer::ChildClaim(_)),
+            VerificationKind::MachineGate { gate },
+        ) = (
+            plan.acceptance_mapping.get_mut(&criterion.id),
+            &criterion.verification,
+        )
+        else {
+            continue;
+        };
+        let stage = plan.stages.iter().find(|stage| {
+            stage
+                .outputs
+                .iter()
+                .any(|output| matches!(output, StageOutput::Evidence { gate: id } if id == gate))
+        })?;
+        *producer = AcceptanceProducer::Stage(stage.id.clone());
+    }
+    Some(plan)
+}
+
 fn integrator_stage<'a>(facts: &'a ClaimFacts, plan: &'a Plan) -> Option<&'a Stage> {
     let role = match &facts.workflow.params {
         crate::workflow::KindParams::MultiProducerIntegrate { integrator } => integrator,
@@ -10528,6 +10607,14 @@ pub(crate) fn latest_current_selection<'a>(
     latest.map(|(_, selected)| selected)
 }
 
+/// 多案擇優或兩兩比較選定後，目前要審查與修復的 candidate。還沒選定時為 None。
+pub fn selected_source(facts: &ClaimFacts) -> Option<CandidateId> {
+    let candidates =
+        current_candidates_unordered(facts, &agent_model_contract_violation_jobs(facts));
+    latest_current_selection(facts, &candidates)?;
+    current_source_from_facts(facts)
+}
+
 fn candidate_order(candidate: &Candidate) -> (u64, &CandidateId) {
     (
         candidate
@@ -10689,15 +10776,23 @@ fn current_source_for(
     let mut candidates = current_candidates_unordered(facts, contract_violation_jobs);
     if let Some(selected) = latest_current_selection(facts, &candidates) {
         // 已選到本輪的 candidate，若沒有直接後代，也就沒有能取代它的後代。
+        // builder 修復後的 candidate 沒有 lineage.parent，來源記在 job 的輸入。
         if !facts
             .candidates
             .iter()
             .any(|candidate| candidate.lineage.parent.as_ref() == Some(selected))
+            && !facts
+                .jobs
+                .iter()
+                .any(|job| job.input.candidate_input.as_ref() == Some(selected))
         {
             return Some(selected.clone());
         }
         let descendants = candidate_descendants(&facts.candidates, [selected]);
-        candidates.retain(|candidate| descendants.contains(&candidate.id));
+        candidates.retain(|candidate| {
+            descendants.contains(&candidate.id)
+                || crate::child_claim::child_output_lookup(facts, &candidate.id)(selected)
+        });
     }
     let mut replaced = BTreeSet::new();
     for candidate in &candidates {

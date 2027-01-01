@@ -64,7 +64,7 @@ pub enum ChildClaimRefusalReason {
     CountExceeded,      // 已達 max_children
     BudgetInsufficient { requested: Units, remaining: Units }, // 父 budget 餘額或 total_budget_units 不足
     AuthorizationNotDerivable, // allowance 為 None，或子授權會寬於父授權
-    SpecTemplateInvalid,       // spec_template 套用佔位符後不是合法 Spec
+    SpecTemplateInvalid,       // spec_template 套用佔位符後不是合法 Spec，或要求合併前的 gate
     LaneClosed,                // 父 claim 的 lane 已關閉（子 claim 必須繼承同一 lane）
     SpawnConflict,             // 同 (parent, name) 已有內容不同的子 claim 或 spawn 列
     ChildNotDone { child: ClaimId }, // Core 建立的子 claim 以 reject 結案；不自動重建
@@ -121,6 +121,18 @@ pub fn child_claim_id(parent: &ClaimId, name: &ChildName) -> Option<ClaimId> {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
     let id = format!("{parent}+{name}");
     (charset_ok && id.len() <= CLAIM_ID_MAX_LEN).then_some(ClaimId(id))
+}
+
+/// 格式正確的子 claim id。送件不接受這種 id，查詢、worktree 與分支都要接受。
+pub fn is_child_claim_id(value: &str) -> bool {
+    value.split_once('+').is_some_and(|(parent, name)| {
+        child_claim_id(&ClaimId::from(parent), &ChildName::from(name)).is_some()
+    })
+}
+
+/// Core 建立的子 claim 一定是 `<parent>+<name>`，送件的 claim id 不含 `+`。這種 claim 由父 claim 合併。
+pub(crate) fn merges_through_parent(claim: &ClaimId) -> bool {
+    claim.as_ref().contains('+')
 }
 
 /// 子名稱字元集 [A-Za-z0-9._-]{1,64}。
@@ -206,8 +218,15 @@ pub fn authorization_within(child: &Authorization, parent: &Authorization) -> bo
         && child.expiry == child_expiry(parent)
 }
 
-/// spec_template 套用佔位符（值以 JSON 字串內容轉義）後須解析為合法 Spec。
-fn spec_template_valid(template: &str, parent: &ClaimId, issue: &str, name: &ChildName) -> bool {
+/// spec_template 套用佔位符（值以 JSON 字串內容轉義）後須解析為合法 Spec。子 claim 不合併，
+/// 所以也不能要求合併前的 gate。
+fn spec_template_valid(
+    template: &str,
+    parent: &ClaimId,
+    issue: &str,
+    name: &ChildName,
+    gates: &[crate::gate::Gate],
+) -> bool {
     let escaped = |value: &str| {
         let quoted = serde_json::to_string(value).expect("字串必可序列化");
         quoted[1..quoted.len() - 1].to_owned()
@@ -216,7 +235,14 @@ fn spec_template_valid(template: &str, parent: &ClaimId, issue: &str, name: &Chi
         .replace("{parent_claim}", &escaped(parent.as_ref()))
         .replace("{issue}", &escaped(issue))
         .replace("{child_name}", &escaped(name.as_ref()));
-    serde_json::from_str::<crate::spec::Spec>(&text).is_ok_and(|spec| spec.validate().is_ok())
+    serde_json::from_str::<crate::spec::Spec>(&text).is_ok_and(|spec| {
+        spec.validate().is_ok()
+            && !spec.acceptance_criteria.iter().any(|criterion| {
+                matches!(&criterion.verification,
+                    crate::spec::VerificationKind::MachineGate { gate: id }
+                        if gates.iter().any(|gate| &gate.id == id && gate.ship_required))
+            })
+    })
 }
 
 /// 純推導（零 I/O）：父 facts 下某子名稱可否建立。可 → Ok(intent)；否則 Err(原因)。
@@ -299,6 +325,7 @@ pub fn child_spawn_evaluation(
         &parent.id,
         parent.issue.as_deref().unwrap_or_default(),
         name,
+        &facts.gates,
     ) {
         return Err(ChildClaimRefusalReason::SpecTemplateInvalid);
     }
@@ -816,6 +843,31 @@ mod tests {
             child_spawn_evaluation(&bad_template, &name("research")),
             Err(ChildClaimRefusalReason::SpecTemplateInvalid)
         );
+        // 子 claim 不合併，合併前的 gate 永遠不會有結果。其他 gate 可以使用。
+        let mut ship_gate = parent_facts();
+        ship_gate.gates = vec![crate::gate::Gate {
+            id: crate::ids::GateId::from("integration"),
+            revision: crate::ids::GateRevision(1),
+            how_to_execute: "check".into(),
+            required_environment: String::new(),
+            evidence_surfaces: BTreeSet::new(),
+            ship_required: false,
+            implementation_paths: BTreeSet::new(),
+        }];
+        ship_gate.workflow.children[0].spec_template = TEMPLATE.replace(
+            r#"{"review":{"independence":"none"}}"#,
+            r#"{"machine_gate":{"gate":"integration"}}"#,
+        );
+        for (required, expected) in [
+            (false, None),
+            (true, Some(ChildClaimRefusalReason::SpecTemplateInvalid)),
+        ] {
+            ship_gate.gates[0].ship_required = required;
+            assert_eq!(
+                child_spawn_evaluation(&ship_gate, &name("research")).err(),
+                expected
+            );
+        }
         assert_eq!(
             derive_child_authorization(&{
                 let mut auth = facts.authorization.clone();

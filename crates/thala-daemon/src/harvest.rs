@@ -1325,7 +1325,7 @@ pub(crate) fn repair_comparison_base(
     Ok(None)
 }
 
-fn builder_candidate_lineage(
+pub(crate) fn builder_candidate_lineage(
     facts: &thala_domain::facts::ClaimFacts,
     ship_candidate_input: Option<&thala_domain::ids::ShipCandidateId>,
     job: &thala_domain::job::JobRef,

@@ -3459,6 +3459,8 @@ fn isolate_unlaunched(
         if !paths.contains(&config_root.as_path()) && config_root.exists() {
             let _ = fs::remove_dir_all(&config_root);
         }
+    } else {
+        remove_delivered_credentials(config, paths)?;
     }
     let candidate = Path::new(&config.paths.candidate_test_root)
         .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
@@ -3479,6 +3481,30 @@ fn isolate_unlaunched(
         &format!("launch-abandoned-{}@{}", job.r#ref.job, job.r#ref.attempt),
         &isolated,
     )
+}
+
+/// 同 UID 部署沒有授予紀錄可撤銷。放棄啟動的目錄只供診斷，封存前刪掉交付過的憑證（#218）。
+fn remove_delivered_credentials(
+    config: &crate::config::DaemonConfig,
+    paths: &[&Path],
+) -> io::Result<()> {
+    let files = config
+        .harness_tables
+        .iter()
+        .flat_map(|table| &table.credential_files)
+        .chain(config.api_profiles.iter().map(|profile| &profile.key_file))
+        .map(String::as_str)
+        .chain(["pi/workspace-id", "pi/vertex-key"])
+        .collect::<BTreeSet<_>>();
+    for path in paths {
+        for file in &files {
+            let credential = path.join(file);
+            if fs::symlink_metadata(&credential).is_ok() {
+                fs::remove_file(credential)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Moves a `job-*` runtime directory that has no jobs row into the isolation root, under the same
@@ -5903,6 +5929,7 @@ mod tests {
         let key = abandoned_grant(&config, &connection, &job);
         connection.execute("DELETE FROM uid_leases", []).unwrap();
         let home = key.parent().unwrap().parent().unwrap();
+        fs::write(home.join("pi/settings.json"), b"{}").unwrap();
         super::isolate_unlaunched(&connection, &config, &job, &[home]).unwrap();
         assert!(!crate::cred_grant::revoked(&connection, &job.r#ref).unwrap());
         let archived = fs::read_dir(&config.paths.isolation_root)
@@ -5911,7 +5938,9 @@ mod tests {
             .unwrap()
             .unwrap()
             .path();
-        assert!(archived.join("pi/key").exists());
+        // 授予紀錄不變，但封存只供診斷，不留下憑證（#218）。
+        assert!(!archived.join("pi/key").exists());
+        assert!(archived.join("pi/settings.json").exists());
     }
 
     #[cfg(unix)]

@@ -187,6 +187,16 @@ class DeliverTest(unittest.TestCase):
         self.assertEqual((self.preflights(), self.calls("pr create")), (2, 1))
         self.assertEqual(self.git(self.upstream, "show", "main:b.py"), "fixed")
 
+    def test_changed_title_or_body_is_checked_again(self):
+        self.configure(preflight=[str(self.preflight), "{title}", "{body}"])
+        self.assertEqual(self.deliver()[0], 0)
+        self.assertEqual(self.deliver()[0], 0)
+        self.assertEqual(self.preflights(), 1)
+        self.body.write_text("改過的說明\n")
+        self.assertEqual(self.deliver()[0], 0)
+        self.assertEqual(self.deliver("--title", "fix: y")[0], 0)
+        self.assertEqual(self.preflights(), 3)
+
     def test_upstream_changes_are_merged_and_checked_again(self):
         self.git(self.source, "switch", "-q", "main")
         self.write("c.py", "other\n", "other")

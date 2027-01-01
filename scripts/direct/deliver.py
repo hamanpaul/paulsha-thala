@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """把一條本機分支送進上游：合併上游、preflight、push、PR、等 CI 與審查，最後合併。
 
-進度一律向 git 與 GitHub 查詢，本機只記下通過 preflight 的提交，所以中斷後直接重跑就會接續。
+進度一律向 git 與 GitHub 查詢，本機只記下通過 preflight 的提交與 PR 內容，所以中斷後直接重跑就會接續。
 不 force push，不略過檢查。需要人處理時退出 3，逾時退出 5，其他失敗退出 4。
 """
 import argparse
@@ -197,16 +197,18 @@ class Delivery:
         self.body.write_text(body + "\n", encoding="utf-8")
 
     def preflight(self, head):
-        try:
-            if json.loads(self.record.read_text(encoding="utf-8")) == {"head": head, "argv": self.set.preflight}:
-                return
-        except (OSError, ValueError):
-            pass
         fields = {
             "title": self.args.title, "body": str(self.body.resolve()), "branch": self.branch,
             "base": self.set.base, "labels": ",".join(self.set.labels),
         }
         argv = [re.sub(r"\{(\w+)\}", lambda m: fields.get(m[1], m[0]), part) for part in self.set.preflight]
+        # 標題、內文與標籤也會影響檢查，改了就要重跑。
+        passed = {"head": head, "argv": argv, "body": self.body.read_text(encoding="utf-8")}
+        try:
+            if json.loads(self.record.read_text(encoding="utf-8")) == passed:
+                return
+        except (OSError, ValueError):
+            pass
         log = self.root / "preflight.log"
         say(f"preflight，紀錄 {log}")
         with log.open("wb") as output:
@@ -229,7 +231,7 @@ class Delivery:
             raise Stop(3, f"preflight 未通過（退出碼 {code}），紀錄 {log}", tail)
         if self.commit("HEAD") != head or self.git("status", "--porcelain").stdout.strip():
             raise Stop(3, "preflight 期間工作目錄有變動，結果不採用")
-        write(self.record, {"head": head, "argv": self.set.preflight})
+        write(self.record, passed)
 
     def gh(self, *argv, check=True):
         return run("gh", *argv, check=check)

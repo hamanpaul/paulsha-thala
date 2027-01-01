@@ -37,12 +37,12 @@ def say(text):
     print(f"{time.strftime('%H:%M:%S')} {text}", file=sys.stderr, flush=True)
 
 
-def run(*argv, cwd=None, check=True, text=None):
+def run(*argv, cwd=None, check=True, text=None, timeout=None):
     environment = dict(os.environ, GIT_TERMINAL_PROMPT="0", GH_PROMPT_DISABLED="1")
     try:
         done = subprocess.run(
             [str(part) for part in argv], cwd=cwd, env=environment, text=True, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, **({"stdin": subprocess.DEVNULL} if text is None else {"input": text}),
+            stderr=subprocess.PIPE, timeout=timeout, **({"stdin": subprocess.DEVNULL} if text is None else {"input": text}),
         )
     except OSError as error:
         raise Stop(4, f"無法執行 {argv[0]}：{error}") from None
@@ -407,21 +407,32 @@ class Delivery:
             self.notes.append("issue 原意：不是公開的 repo，沒有送出核對")
             return "unsure"
         pr = json.loads(self.gh("pr", "view", number, "-R", self.set.github, "--json", "title,body,closingIssuesReferences").stdout)
-        issues = [json.loads(self.gh("issue", "view", row["url"], "--json", "number,title,body").stdout)
-                  for row in pr["closingIssuesReferences"]]
+        # 其他 repo 的 issue 可能不公開，不讀取也不送出。
+        here = f"https://github.com/{self.set.github}/issues/".lower()
+        addresses = [row["url"] for row in pr["closingIssuesReferences"]]
+        if any(not address.lower().startswith(here) for address in addresses):
+            self.notes.append("issue 原意：PR 會關閉其他 repo 的 issue，沒有送出核對")
+            return "unsure"
+        issues = [json.loads(self.gh("issue", "view", address, "--json", "number,title,body").stdout) for address in addresses]
         if not issues:
             self.notes.append("issue 原意：PR 沒有要關閉的 issue，無法核對")
             return "unsure"
         diff = self.git("-c", "core.quotepath=false", "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false",
                         "diff", "--no-ext-diff", "--no-color", f"origin/{self.set.base}...{head}").stdout
         value = json.dumps({"issues": issues, "title": pr["title"], "body": pr["body"], "diff": diff})
-        key, cache = hashlib.sha256((value + json.dumps(self.set.intent)).encode()).hexdigest(), self.root / "intent.json"
+        # 題目或門檻改變時，以前的結果不能沿用。
+        program, cache = Path(__file__).with_name("intent.py"), self.root / "intent.json"
+        key = hashlib.sha256((value + json.dumps(self.set.intent)).encode() + program.read_bytes()).hexdigest()
         try:
             report = json.loads(cache.read_text(encoding="utf-8"))[key]
-        except (OSError, ValueError, KeyError):
+        except (OSError, ValueError, KeyError, TypeError):
             say("核對 issue 原意")
             options = [part for name, item in self.set.intent.items() for part in (f"--{name.replace('_', '-')}", item)]
-            done = run(sys.executable, "-I", Path(__file__).with_name("intent.py"), *options, check=False, text=value)
+            try:
+                done = run(sys.executable, "-I", program, *options, check=False, text=value, timeout=180)
+            except subprocess.TimeoutExpired:
+                self.notes.append("issue 原意：無法核對（逾時）")
+                return "unsure"
             if done.returncode:
                 self.notes.append(f"issue 原意：無法核對（{(done.stderr.splitlines() or ['沒有訊息'])[-1]}）")
                 return "unsure"

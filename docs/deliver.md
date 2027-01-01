@@ -46,7 +46,7 @@
 | `reviewers` | 必須審查過目前提交的帳號，用 PR 上顯示的名稱。有人要求修改時會停止，由對方重新審查或撤銷後才繼續，推新的提交不會自動解除 |
 | `request_review` | 缺少審查時要請求的對象 |
 | `auto_merge` | 條件都符合時是否直接合併，預設 `false` |
-| `intent` | 合併前[核對 PR 是否符合 issue 原意](intent-check.md)，預設不核對 |
+| `intent` | 合併前[核對 PR 是否符合 issue 原意](intent-check.md)，作為額外的煞車，預設不核對 |
 
 ## 使用
 

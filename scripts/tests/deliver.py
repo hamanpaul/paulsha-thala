@@ -38,7 +38,7 @@ elif args[:2] == ["issue", "view"]:
     print(json.dumps({"number": int(args[2].rsplit("/", 1)[1]), "title": "要求", "body": "要有 work，token: abcdefghijklmnop。見 #77"}))
 elif args[:2] == ["pr", "view"] and "closingIssuesReferences" in value("--json"):
     pr = next(p for p in prs if str(p["number"]) == args[2])
-    print(json.dumps({"title": pr["title"], "body": pr["body"], "closingIssuesReferences": [{"url": f"https://github.com/team/alpha/issues/{n}"} for n in state.get("closes", [5])]}))
+    print(json.dumps({"title": pr["title"], "body": pr["body"], "closingIssuesReferences": [{"url": n if isinstance(n, str) else f"https://github.com/team/alpha/issues/{n}"} for n in state.get("closes", [5])]}))
 elif args[:2] == ["pr", "view"]:
     if state.get("garbled"): print("{}"); sys.exit()
     pr = next(p for p in prs if str(p["number"]) == args[2]); head = tip(pr)
@@ -418,11 +418,20 @@ class DeliverTest(unittest.TestCase):
             def do_POST(self):
                 received.append((self.headers["Authorization"], json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
                 status, scores = pending.pop(0) if len(pending) > 1 else pending[0]
+                if status == 302:
+                    self.send_response(status)
+                    self.send_header("Location", scores)
+                    self.end_headers()
+                    return
                 reply = {"model": "jev-1.14.0", "answers": {
                     name: {"noul": value} for name, value in zip(("same_goal", "implemented", "misses_core"), scores)}}
                 self.send_response(status)
                 self.end_headers()
                 self.wfile.write(json.dumps(reply).encode())
+
+            def do_GET(self):
+                received.append((self.headers["Authorization"], self.path))
+                self.send_error(404)
 
             def log_message(self, *_):
                 pass
@@ -471,6 +480,30 @@ class DeliverTest(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn("不符", out)
 
+    def test_redirect_never_forwards_the_key(self):
+        other = self.judge(self.GOOD)
+        address = json.loads((self.home / "deliver.json").read_text())["repos"]["alpha"]["intent"]["endpoint"]
+        self.judge((302, address))
+        self.assertIn("HTTP 302", self.deliver()[1])
+        self.assertEqual(other, [])
+
+    def test_sent_content_hides_secrets_and_reports_real_file_names(self):
+        received = self.judge(self.GOOD)
+        secrets = ["Bearer abcdefgh12345678", "password=hunter2", "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI", "AIza" + "x" * 35, "/home/some-one/x"]
+        self.body.write_text("說明\n" + "\n".join(secrets) + "\n\nCloses #5\n" + "\n" * 60000)
+        self.git(self.source, "mv", "b.py", "新 檔案.py")
+        (self.source / "docs").mkdir()
+        for number in range(50):
+            (self.source / f"docs/{number:02}.md").write_text("x\n")
+        self.write("page.html.rs", "++x\n-y\n", "files")
+        self.assertEqual(self.deliver()[0], 0)
+        pull = received[0][1]["state"]["pull_request"]
+        for secret in ("abcdefgh12345678", "hunter2", "wJalrXUtnFEMI", "AIzax", "some-one"):
+            self.assertNotIn(secret, json.dumps(pull, ensure_ascii=False))
+        listing = pull["files"].splitlines()
+        self.assertEqual(sorted(listing[:2]), ["page.html.rs +2 -0", "新 檔案.py +1 -0"])
+        self.assertEqual(listing[-1], "另有 12 個檔案未列出")
+
     def test_every_closed_issue_must_match(self):
         self.state(closes=[5, 6])
         self.judge(self.GOOD, self.BAD)
@@ -481,7 +514,8 @@ class DeliverTest(unittest.TestCase):
 
     def test_nothing_is_sent_for_private_repo_or_without_issue(self):
         received = self.judge(self.GOOD)
-        for changes, text in [({"visibility": "PRIVATE"}, "不是公開的 repo"), ({"visibility": "PUBLIC", "closes": []}, "沒有要關閉的 issue")]:
+        for changes, text in [({"visibility": "PRIVATE"}, "不是公開的 repo"), ({"visibility": "PUBLIC", "closes": []}, "沒有要關閉的 issue"),
+                              ({"closes": [5, "https://github.com/team/private/issues/3"]}, "其他 repo 的 issue")]:
             self.state(**changes)
             code, out = self.deliver()
             self.assertEqual(code, 3, out)

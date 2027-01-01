@@ -2570,7 +2570,7 @@ fn build_prompt(
     }
     prompt.push_str("使用回報：");
     if usage_reporting_required {
-        prompt.push_str("本 harness 須回報。請在輸出檔頂層加入 `\"skill_usage_reported\": true` 與 `\"used_skills\": [{\"name\": \"<name>\", \"digest\": \"<上表 digest>\"}]`，只列實際讀取並依循的 skill；未使用任何 skill 時 `used_skills` 為 `[]`。\n");
+        prompt.push_str("本 harness 須回報。讀取 SKILL.md 時請用讀檔工具或單獨的 `cat`，不要接管線，Thala 會核對讀取紀錄。請在輸出檔頂層加入 `\"skill_usage_reported\": true` 與 `\"used_skills\": [{\"name\": \"<name>\", \"digest\": \"<上表 digest>\"}]`，只列實際讀取並依循的 skill；未使用任何 skill 時 `used_skills` 為 `[]`。\n");
     } else {
         prompt.push_str(
             "本 harness 不需回報 skill 使用，請勿加入 `skill_usage_reported` 或 `used_skills`。\n",

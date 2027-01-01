@@ -1336,7 +1336,7 @@ fn observe_skill_line(
     line: &[u8],
     targets: &[(PathBuf, String, Digest)],
     observed: &mut BTreeSet<String>,
-    claude_reads: &mut BTreeMap<String, String>,
+    claude_reads: &mut BTreeMap<String, BTreeSet<String>>,
     observed_stream: &mut bool,
     unparsed_command: &mut bool,
     cwd: Option<&Path>,
@@ -1357,22 +1357,7 @@ fn observe_skill_line(
         HarnessKind::Codex => {
             *observed_stream |= is_codex_stream_event(&event);
             if let Some(command) = completed_codex_command(&event) {
-                match codex_command_read_paths(command, 0) {
-                    Some(paths) => {
-                        for (target, name, _) in targets {
-                            for candidate in &paths {
-                                match skill_read_matches(candidate, target, cwd) {
-                                    Some(true) => {
-                                        observed.insert(name.clone());
-                                    }
-                                    None => *unparsed_command = true,
-                                    Some(false) => {}
-                                }
-                            }
-                        }
-                    }
-                    None => *unparsed_command = true,
-                }
+                observed.extend(command_skill_reads(command, targets, cwd, unparsed_command));
             }
         }
         HarnessKind::Claude => {
@@ -1392,7 +1377,7 @@ fn finish_skill_observation(
     unparsed_command: bool,
 ) -> Option<(Vec<(String, Digest)>, bool)> {
     if unparsed_command {
-        eprintln!("skill usage mechanical observation is incomplete: unparsed codex command");
+        eprintln!("skill usage mechanical observation is incomplete: unparsed command");
     }
     (observed_stream && (!unparsed_command || !observed.is_empty())).then(|| {
         let skills = materialized_skills
@@ -1427,10 +1412,46 @@ fn skill_read_matches(candidate: &str, target: &Path, cwd: Option<&Path>) -> Opt
     }
 }
 
+/// 指令讀取的 skill。解析不了的指令不能證明沒有讀取，所以標記觀察不完整。
+fn command_skill_reads(
+    command: &str,
+    targets: &[(PathBuf, String, Digest)],
+    cwd: Option<&Path>,
+    incomplete: &mut bool,
+) -> BTreeSet<String> {
+    let Some(paths) = shell_command_read_paths(command, 0) else {
+        *incomplete = true;
+        return BTreeSet::new();
+    };
+    paths
+        .iter()
+        .flat_map(|path| path_skill_reads(path, targets, cwd, incomplete))
+        .collect()
+}
+
+fn path_skill_reads(
+    path: &str,
+    targets: &[(PathBuf, String, Digest)],
+    cwd: Option<&Path>,
+    incomplete: &mut bool,
+) -> BTreeSet<String> {
+    let mut skills = BTreeSet::new();
+    for (target, name, _) in targets {
+        match skill_read_matches(path, target, cwd) {
+            Some(true) => {
+                skills.insert(name.clone());
+            }
+            None => *incomplete = true,
+            Some(false) => {}
+        }
+    }
+    skills
+}
+
 fn record_claude_read_requests(
     event: &serde_json::Value,
     targets: &[(PathBuf, String, Digest)],
-    reads: &mut BTreeMap<String, String>,
+    reads: &mut BTreeMap<String, BTreeSet<String>>,
     cwd: Option<&Path>,
     incomplete: &mut bool,
 ) {
@@ -1441,35 +1462,30 @@ fn record_claude_read_requests(
         .into_iter()
         .flatten()
     {
-        if content.get("type").and_then(serde_json::Value::as_str) != Some("tool_use")
-            || content.get("name").and_then(serde_json::Value::as_str) != Some("Read")
-        {
+        let text = |pointer: &str| content.pointer(pointer).and_then(serde_json::Value::as_str);
+        if text("/type") != Some("tool_use") {
             continue;
         }
-        let (Some(id), Some(path)) = (
-            content.get("id").and_then(serde_json::Value::as_str),
-            content
-                .get("input")
-                .and_then(|input| input.get("file_path"))
-                .and_then(serde_json::Value::as_str),
-        ) else {
-            continue;
-        };
-        for (target, name, _) in targets {
-            match skill_read_matches(path, target, cwd) {
-                Some(true) => {
-                    reads.insert(id.to_owned(), name.clone());
-                }
-                None => *incomplete = true,
-                Some(false) => {}
+        let skills = match (
+            text("/name"),
+            text("/input/file_path"),
+            text("/input/command"),
+        ) {
+            (Some("Read"), Some(path), _) => path_skill_reads(path, targets, cwd, incomplete),
+            (Some("Bash"), _, Some(command)) => {
+                command_skill_reads(command, targets, cwd, incomplete)
             }
+            _ => continue,
+        };
+        if let Some(id) = text("/id") {
+            reads.insert(id.to_owned(), skills);
         }
     }
 }
 
 fn record_completed_claude_reads(
     event: &serde_json::Value,
-    reads: &BTreeMap<String, String>,
+    reads: &BTreeMap<String, BTreeSet<String>>,
     observed: &mut BTreeSet<String>,
 ) {
     let content = event
@@ -1484,19 +1500,19 @@ fn record_completed_claude_reads(
         {
             continue;
         }
-        if let Some(name) = result
+        if let Some(skills) = result
             .get("tool_use_id")
             .and_then(serde_json::Value::as_str)
             .and_then(|id| reads.get(id))
         {
-            observed.insert(name.clone());
+            observed.extend(skills.iter().cloned());
         }
     }
 }
 
 /// Some(empty) proves no read in this grammar; None means the command cannot be resolved.
 /// Never equate a successful event envelope with a completely understood command.
-fn codex_command_read_paths(command: &str, depth: u8) -> Option<Vec<String>> {
+fn shell_command_read_paths(command: &str, depth: u8) -> Option<Vec<String>> {
     if depth > 2 {
         return None;
     }
@@ -1520,7 +1536,7 @@ fn codex_command_read_paths(command: &str, depth: u8) -> Option<Vec<String>> {
     {
         return match args.as_slice() {
             ["-c" | "-lc", inner] | ["-l", "-c", inner] => {
-                codex_command_read_paths(inner, depth + 1)
+                shell_command_read_paths(inner, depth + 1)
             }
             _ => None,
         };
@@ -4619,6 +4635,62 @@ mod tests {
         assert_eq!(mechanically_observed_skills(HarnessKind::Codex,
             br#"{"type":"item.completed","item":{"type":"command_execution","command":"cat /skills/required/SKILL.md || true","exit_code":0}}"#,
             Path::new("/skills"), &skills), None, "unresolved shell control flow is not proof of zero reads");
+    }
+
+    /// Claude 也會用 Bash 讀 SKILL.md，不能把它當成沒有讀取（#123）。
+    #[test]
+    fn claude_bash_reads_count_as_skill_usage() {
+        let skills = vec![
+            ("a".to_owned(), Digest::of(&"a")),
+            ("b".to_owned(), Digest::of(&"b")),
+        ];
+        let observe = |commands: &[(&str, bool)]| {
+            let stream = commands
+                .iter()
+                .enumerate()
+                .map(|(id, (command, is_error))| {
+                    format!(
+                        "{}\n{}\n",
+                        serde_json::json!({"type": "assistant", "message": {"content": [
+                            {"type": "text", "text": "讀取 skill"},
+                            {"type": "tool_use", "id": id.to_string(), "name": "Bash",
+                                "input": {"command": command, "description": "讀取"}}]}}),
+                        serde_json::json!({"type": "user", "message": {"content": [
+                            {"type": "tool_result", "tool_use_id": id.to_string(),
+                                "is_error": is_error, "content": "# skill"}]}}),
+                    )
+                })
+                .collect::<String>();
+            mechanically_observed_skills(
+                HarnessKind::Claude,
+                stream.as_bytes(),
+                Path::new("/skills"),
+                &skills,
+            )
+        };
+        let (a, b) = ("/skills/a/SKILL.md", "/skills/b/SKILL.md");
+        assert_eq!(
+            observe(&[(&format!("cat {a} {b}"), false)]),
+            Some((skills.clone(), true))
+        );
+        assert_eq!(
+            observe(&[
+                (&format!("sed -n 1,60p {b}"), false),
+                ("cargo test | tail -5", false)
+            ]),
+            Some((vec![skills[1].clone()], false)),
+            "其他解析不了的指令不影響已確認的讀取"
+        );
+        assert_eq!(
+            observe(&[(&format!("cat {a}"), true), ("ls", false)]),
+            Some((Vec::new(), true)),
+            "失敗的讀取不算"
+        );
+        assert_eq!(
+            observe(&[(&format!("cat {a} | head -80"), false)]),
+            None,
+            "解析不了的指令不能證明沒有讀取，須保留 job 的回報"
+        );
     }
 
     #[test]

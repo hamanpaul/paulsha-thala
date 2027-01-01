@@ -3460,7 +3460,7 @@ fn isolate_unlaunched(
             let _ = fs::remove_dir_all(&config_root);
         }
     } else {
-        remove_delivered_credentials(config, paths)?;
+        remove_delivered_credentials(config, &job_home_path(config, job, false))?;
     }
     let candidate = Path::new(&config.paths.candidate_test_root)
         .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
@@ -3483,11 +3483,18 @@ fn isolate_unlaunched(
     )
 }
 
-/// 同 UID 部署沒有授予紀錄可撤銷。放棄啟動的目錄只供診斷，封存前刪掉交付過的憑證（#218）。
+/// 同 UID 部署沒有授予紀錄可撤銷。放棄啟動的目錄只供診斷，封存前刪掉交付到 job HOME 的憑證（#218）。
 fn remove_delivered_credentials(
     config: &crate::config::DaemonConfig,
-    paths: &[&Path],
+    job_home: &Path,
 ) -> io::Result<()> {
+    match fs::symlink_metadata(job_home) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    }
+    let home = fs::canonicalize(job_home)?;
     let files = config
         .harness_tables
         .iter()
@@ -3498,19 +3505,14 @@ fn remove_delivered_credentials(
         // 交付時也用同一規則拒絕絕對路徑與 `..`，所以這些路徑不會有交付過的檔案。
         .filter(|file| crate::skills::validate_relative_file_path(file).is_ok())
         .collect::<BTreeSet<_>>();
-    for path in paths {
-        let Ok(root) = fs::canonicalize(path) else {
-            continue;
-        };
-        for file in &files {
-            let credential = root.join(file);
-            let inside = credential
-                .parent()
-                .and_then(|parent| fs::canonicalize(parent).ok())
-                .is_some_and(|parent| parent.starts_with(&root));
-            if inside && fs::symlink_metadata(&credential).is_ok() {
-                fs::remove_file(credential)?;
-            }
+    for file in files {
+        let credential = home.join(file);
+        let inside = credential
+            .parent()
+            .and_then(|parent| fs::canonicalize(parent).ok())
+            .is_some_and(|parent| parent.starts_with(&home));
+        if inside && fs::symlink_metadata(&credential).is_ok() {
+            fs::remove_file(credential)?;
         }
     }
     Ok(())
@@ -5954,16 +5956,19 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn abandoned_credential_cleanup_stays_inside_the_archive() {
+    fn abandoned_credential_cleanup_stays_inside_the_job_home() {
         let (temp, mut config, connection, job) = abandoned_fixture(false);
-        let home = temp.path().join("preparation");
+        let home = Path::new(&config.paths.job_home_root).join("job-1@1");
+        let skills = temp.path().join("mount");
         let outside = temp.path().join("outside");
         fs::create_dir_all(home.join(".codex")).unwrap();
+        fs::create_dir_all(skills.join(".codex")).unwrap();
         fs::create_dir_all(&outside).unwrap();
         for file in [
             outside.join("key"),
             outside.join("auth.json"),
             home.join(".codex/auth.json"),
+            skills.join(".codex/auth.json"),
         ] {
             fs::write(file, b"secret").unwrap();
         }
@@ -5977,15 +5982,14 @@ mod tests {
             ".codex/auth.json".into(),
         ];
         config.harness_tables = vec![table];
-        super::isolate_unlaunched(&connection, &config, &job, &[&home]).unwrap();
+        super::isolate_unlaunched(&connection, &config, &job, &[&home, &skills]).unwrap();
         assert!(outside.join("key").exists() && outside.join("auth.json").exists());
-        let archived = fs::read_dir(&config.paths.isolation_root)
+        let left = fs::read_dir(&config.paths.isolation_root)
             .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
-        assert!(!archived.join(".codex/auth.json").exists());
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.join(".codex/auth.json").exists())
+            .count();
+        assert_eq!(left, 1, "只清 job HOME，不動 skill 等其他目錄的同名檔案");
     }
 
     #[cfg(unix)]

@@ -41,8 +41,8 @@
 | `remote` | 上游的 git 位址，預設使用 `github` 的 HTTPS 位址 |
 | `base` | 目標分支，預設 `main` |
 | `preflight` | 命令與參數，必填。可用 `{title}`、`{body}`（檔案路徑）、`{branch}`、`{base}`、`{labels}` |
-| `checks` | 必須成功的 CI 名稱，必填。列出來是為了避免 CI 還沒開始就被當成通過。不同 workflow 有同名的工作時，全部都要成功。沒有列出的檢查失敗時也會停止 |
-| `reviewers` | 必須審查過目前提交的帳號，用 PR 上顯示的名稱 |
+| `checks` | 必須成功的 CI 名稱，必填。列出來是為了避免 CI 還沒開始就被當成通過。不同 workflow 有同名的工作時，全部都要成功。沒有列出的檢查失敗時也會停止。最新一次被取消時要重跑，不沿用更早的成功 |
+| `reviewers` | 必須審查過目前提交的帳號，用 PR 上顯示的名稱。有人要求修改時會停止，由對方重新審查或撤銷後才繼續，推新的提交不會自動解除 |
 | `request_review` | 缺少審查時要請求的對象 |
 | `auto_merge` | 條件都符合時是否直接合併，預設 `false` |
 
@@ -55,7 +55,7 @@
 
 - 預設停在「可以合併」。確認後加上 `--merge` 重跑。
 - `--branch` 要用新的名稱。上游已有同名分支、又不是由這裡建立時會拒絕，也不會刪除它。
-- PR 內文會附上這次收錄的 claim。在 GitHub 上改過內文後就不再覆寫。**要關閉的 issue 請自己在內文寫 `Closes #N`**，同一個 issue 可能還有其他 claim 沒完成，所以不會自動加上。
+- PR 內文會附上這次收錄的 claim。在 GitHub 上改過標題或內文後，就以 GitHub 的內容為準。**要關閉的 issue 請自己在內文寫 `Closes #N`**，同一個 issue 可能還有其他 claim 沒完成，所以不會自動加上。
 - 來源預設是登記的 checkout 與受管分支。repo 沒有固定受管分支時用 `--ref` 指定，要送其他 checkout 的分支時加上 `--from <路徑>`。
 - `--timeout` 是等待 CI 與審查的秒數，預設 7200。`--preflight-timeout` 是 preflight 的上限，預設 14400。
 - 合併後用 [`sync-target`](m7-multi-repo-upgrade.md#sync-target) 把受管分支快轉到上游。

@@ -1,10 +1,12 @@
 """deliver.py 的離線測試：真實的 git 與本機上游，GitHub 由假的 gh 代替。"""
+import http.server
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -31,6 +33,12 @@ elif args[:2] == ["pr", "edit"]:
     if "--title" in args: pr["title"] = value("--title")
     if "--add-reviewer" in args: state["requested"] = state.get("requested", 0) + 1
     save()
+elif args[:2] == ["repo", "view"]: print(json.dumps({"visibility": state.get("visibility", "PUBLIC")}))
+elif args[:2] == ["issue", "view"]:
+    print(json.dumps({"number": int(args[2].rsplit("/", 1)[1]), "title": "要求", "body": "要有 work，token: abcdefghijklmnop。見 #77"}))
+elif args[:2] == ["pr", "view"] and "closingIssuesReferences" in value("--json"):
+    pr = next(p for p in prs if str(p["number"]) == args[2])
+    print(json.dumps({"title": pr["title"], "body": pr["body"], "closingIssuesReferences": [{"url": n if isinstance(n, str) else f"https://github.com/team/alpha/issues/{n}"} for n in state.get("closes", [5])]}))
 elif args[:2] == ["pr", "view"]:
     if state.get("garbled"): print("{}"); sys.exit()
     pr = next(p for p in prs if str(p["number"]) == args[2]); head = tip(pr)
@@ -402,10 +410,166 @@ class DeliverTest(unittest.TestCase):
         self.assertIn("格式", out)
         self.assertEqual(self.calls("pr merge"), 0)
 
+    def judge(self, *replies, **settings):
+        """本機的假判斷服務。replies 依序回覆，最後一個重複使用，收到的內容放在回傳的清單。"""
+        received, pending = [], list(replies)
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                received.append((self.headers["Authorization"], json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+                status, scores = pending.pop(0) if len(pending) > 1 else pending[0]
+                if status == "hang":
+                    time.sleep(scores)
+                    return
+                if status == "drip":
+                    # 一直有資料，但永遠不結束。
+                    self.send_response(200)
+                    self.end_headers()
+                    try:
+                        while True:
+                            self.wfile.write(b" ")
+                            self.wfile.flush()
+                            time.sleep(0.1)
+                    except OSError:
+                        return
+                if status == 302:
+                    self.send_response(status)
+                    self.send_header("Location", scores)
+                    self.end_headers()
+                    return
+                reply = {"model": "jev-1.14.0", "answers": {
+                    name: {"noul": value} for name, value in zip(("same_goal", "implemented", "misses_core"), scores)}}
+                self.send_response(status)
+                self.end_headers()
+                self.wfile.write(json.dumps(reply).encode())
+
+            def do_GET(self):
+                received.append((self.headers["Authorization"], self.path))
+                self.send_error(404)
+
+            def log_message(self, *_):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        (self.home / "key").write_text("JUDGE_KEY=judge-secret\n")
+        self.configure(intent={"key_file": str(self.home / "key"), "endpoint": f"http://127.0.0.1:{server.server_port}", **settings},
+                       auto_merge=True)
+        return received
+
+    GOOD, BAD = (200, (0.95, 0.95, 0.1)), (200, (0.1, 0.1, 0.9))
+
+    def test_matching_intent_allows_automatic_merge(self):
+        received = self.judge(self.GOOD)
+        code, out = self.deliver()
+        self.assertEqual(code, 0, out)
+        self.assertIn("已合併", out)
+        self.assertIn("issue 5 原意：相符", out)
+        sent = json.dumps(received[0][1]["state"], ensure_ascii=False)
+        self.assertEqual(received[0][0], "Bearer judge-secret")
+        self.assertIn("b.py +1 -0", sent)
+        for text in ("#5", "#77", "abcdefghijklmnop"):
+            self.assertNotIn(text, sent)
+        log = next((self.home / "state").glob("*/intent.jsonl")).read_text()
+        self.assertNotIn("judge-secret", log + out)
+        self.assertNotIn("要求", log)
+
+    def test_only_a_match_merges_automatically(self):
+        border = (200, (0.9, 0.8, 0.1))
+        for reply, text in [(self.BAD, "不符"), (border, "不確定"), ((400, ()), "HTTP 400"), ((200, (0.9, 2, 0.1)), "格式"), ((200, (0.9,)), "格式")]:
+            with self.subTest(text):
+                self.judge(reply)
+                code, out = self.deliver()
+                self.assertEqual(code, 3, out)
+                self.assertIn("未通過 issue 原意核對", out)
+                self.assertIn(text, out)
+        self.judge(self.GOOD, model="jev-9")
+        self.assertIn("門檻只對 jev-9 驗證過", self.deliver()[1])
+        self.assertEqual(self.calls("pr merge"), 0)
+        # 明確要求時由使用者負責，結果照樣列出。
+        self.judge(self.BAD)
+        code, out = self.deliver("--merge")
+        self.assertEqual(code, 0, out)
+        self.assertIn("不符", out)
+
+    def test_unreachable_service_is_unsure_and_never_merges(self):
+        for reply, attempts in [((503, (0.95, 0.95, 0.1)), 3), (("hang", 1), 3), (("drip", None), 1)]:
+            with self.subTest(reply[0]):
+                received = self.judge(reply, timeout=0.5)
+                code, out = self.deliver()
+                self.assertEqual(code, 3, out)
+                self.assertIn("未通過 issue 原意核對", out)
+                self.assertRegex(out, "HTTP 503|TimeoutError|逾時")
+                self.assertEqual(len(received), attempts)
+        # 沒有程式在聽。
+        self.judge(self.GOOD)
+        settings = json.loads((self.home / "deliver.json").read_text())["repos"]["alpha"]["intent"]
+        self.configure(intent={**settings, "endpoint": "http://127.0.0.1:1"}, auto_merge=True)
+        code, out = self.deliver()
+        self.assertEqual(code, 3, out)
+        self.assertIn("不確定", out)
+        # 恢復後會重新詢問，不沿用失敗的結果。
+        self.judge(self.GOOD)
+        self.assertIn("已合併", self.deliver()[1])
+
+    def test_redirect_never_forwards_the_key(self):
+        other = self.judge(self.GOOD)
+        address = json.loads((self.home / "deliver.json").read_text())["repos"]["alpha"]["intent"]["endpoint"]
+        self.judge((302, address))
+        self.assertIn("HTTP 302", self.deliver()[1])
+        self.assertEqual(other, [])
+
+    def test_sent_content_hides_secrets_and_reports_real_file_names(self):
+        received = self.judge(self.GOOD)
+        secrets = ["Bearer abcdefgh12345678", "password=hunter2", "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI", "AIza" + "x" * 35, *(home.format("some-one") for home in ("/ho" "me/{}/x", "/Us" "ers/{}/x", "C:\\Us" "ers\\{}\\x", "C:\\\\Us" "ers\\\\{}", "/c/Us" "ers/{}/x"))]
+        self.body.write_text("說明\n" + "\n".join(secrets) + "\n\nCloses #5\n" + "\n" * 60000)
+        self.git(self.source, "mv", "b.py", "新 檔案.py")
+        (self.source / "docs").mkdir()
+        for number in range(50):
+            (self.source / f"docs/{number:02}.md").write_text("x\n")
+        self.write("page.html.rs", "++x\n-y\n", "files")
+        self.assertEqual(self.deliver()[0], 0)
+        pull = received[0][1]["state"]["pull_request"]
+        for secret in ("abcdefgh12345678", "hunter2", "wJalrXUtnFEMI", "AIzax", "some-one"):
+            self.assertNotIn(secret, json.dumps(pull, ensure_ascii=False))
+        listing = pull["files"].splitlines()
+        self.assertEqual(sorted(listing[:2]), ["page.html.rs +2 -0", "新 檔案.py +1 -0"])
+        self.assertEqual(listing[-1], "另有 12 個檔案未列出")
+
+    def test_every_closed_issue_must_match(self):
+        self.state(closes=[5, 6])
+        self.judge(self.GOOD, self.BAD)
+        code, out = self.deliver()
+        self.assertEqual(code, 3, out)
+        self.assertIn("issue 5 原意：相符", out)
+        self.assertIn("issue 6 原意：不符", out)
+
+    def test_nothing_is_sent_for_private_repo_or_without_issue(self):
+        received = self.judge(self.GOOD)
+        for changes, text in [({"visibility": "PRIVATE"}, "不是公開的 repo"), ({"visibility": "PUBLIC", "closes": []}, "沒有要關閉的 issue"),
+                              ({"closes": [5, "https://github.com/team/private/issues/3"]}, "其他 repo 的 issue")]:
+            self.state(**changes)
+            code, out = self.deliver()
+            self.assertEqual(code, 3, out)
+            self.assertIn(text, out)
+        self.assertEqual(received, [])
+
+    def test_same_content_is_judged_once(self):
+        received = self.judge(self.BAD)
+        for _ in range(3):
+            self.assertEqual(self.deliver()[0], 3)
+        self.assertEqual(len(received), 1)
+        self.write("b.py", "fixed\n", "fix")
+        self.assertEqual(self.deliver()[0], 3)
+        self.assertEqual(len(received), 2)
+
     def test_incomplete_settings_are_refused(self):
         for changes, text in [
             ({"preflight": None}, "preflight"), ({"checks": []}, "checks"), ({"github": "alpha"}, "OWNER/REPO"),
-            ({"auto_merge": "yes"}, "auto_merge"), ({"chekcs": ["linux"]}, "chekcs"),
+            ({"auto_merge": "yes"}, "auto_merge"), ({"chekcs": ["linux"]}, "chekcs"), ({"intent": {"model": "x"}}, "key_file"),
+            ({"intent": {"key_file": "x", "timeout": "9"}}, "timeout"),
         ]:
             with self.subTest(text):
                 self.configure(**changes)

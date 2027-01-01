@@ -106,7 +106,7 @@ class CleanupTest(unittest.TestCase):
         self.assertEqual(self.left(), order[1:])
 
     def test_refuses_while_the_rollback_target_is_unclear(self):
-        for changes in ({"runtime": runtime("old")}, {"previous_runtime": "../x"}, {"created_unix": "now"}):
+        for changes in ({"runtime": runtime("old")}, {"previous_runtime": "../x"}, {"created_unix": "now"}, {"created_unix": True}, {"created_unix": -1}):
             self.record(30, **changes)
             self.assertTrue(self.cleanup("--apply", expect=3).startswith("REFUSED"))
         (self.home / "record.json").unlink()
@@ -154,6 +154,20 @@ class CleanupTest(unittest.TestCase):
         self.cleanup("--apply")
         self.assertEqual(sorted(path.name for path in self.runtimes.iterdir()), sorted([*map(runtime, order[1:]), "current"]))
 
+    def test_leftover_of_a_version_exported_again_does_not_affect_it(self):
+        leftover = self.runtimes / f".deleting-{runtime('previous')}"
+        (leftover / "bin").mkdir(parents=True)
+        self.cleanup("--apply")
+        self.assertFalse(leftover.exists())
+        self.assertEqual((self.left(), self.images()), (order[1:], order[1:]))
+
+    def test_stops_when_the_removal_cannot_be_recorded(self):
+        self.assertIn("沒有刪除任何項目", self.cleanup("--apply", "--log", self.home, expect=4))
+        self.assertEqual((self.left(), self.images()), (order, order))
+        (self.runtimes / f".deleting-{runtime('next')}").mkdir()
+        self.assertIn("其餘沒有處理", self.cleanup("--apply", "--log", "/dev/full", expect=4))
+        self.assertEqual((self.left(), self.images()), (order, order))
+
     def test_nothing_is_removed_when_images_cannot_be_checked(self):
         self.docker(down=True)
         for extra in ((), ("--apply",)):
@@ -164,7 +178,7 @@ class CleanupTest(unittest.TestCase):
         self.docker(stuck=True)
         self.assertTrue(self.cleanup("--apply", expect=4).startswith("FAILED 有 1 個版本"))
         self.assertEqual((self.left(), self.images()), (order, order))
-        self.assertFalse((self.home / "log").exists())
+        self.assertEqual((self.home / "log").read_text(), "")
         self.docker()
         self.cleanup("--apply")
         self.assertEqual((self.left(), self.images()), (order[1:], order[1:]))

@@ -94,7 +94,7 @@ class Cleanup:
         try:
             record = json.loads(args.record.read_text(encoding="utf-8"))
             previous, created = record["previous_runtime"], record["created_unix"]
-            if not NAME.fullmatch(previous) or record["runtime"] != self.current or not isinstance(created, int):
+            if not NAME.fullmatch(previous) or record["runtime"] != self.current or type(created) is not int or created < 0:
                 raise ValueError
             self.previous, self.since = previous, created
         except FileNotFoundError:
@@ -134,7 +134,7 @@ class Cleanup:
         for path in sorted(self.runtimes.iterdir()):
             if path.name == "current":
                 continue
-            # 上次刪到一半的目錄，名稱去掉前綴後照同一套規則判斷。
+            # 上次刪到一半的目錄。改名前已通過保留規則，export.json 可能已經刪掉，不能再用它確認。
             name = path.name.removeprefix(DELETING)
             row = {"name": name, "path": path, "size": 0, "image": None, "tags": []}
             try:
@@ -182,7 +182,12 @@ class Cleanup:
             rows = list(self.versions())
         except (OSError, ValueError, KeyError, IndexError) as error:
             raise Stop(4, f"無法查詢映像，沒有刪除任何項目：{error}") from None
-        lines, failed, freed = [], 0, 0
+        lines, failed, freed, log = [], 0, 0, None
+        if self.args.apply and not all(row["keep"] for row in rows):
+            try:
+                log = self.args.log.open("ab", buffering=0)
+            except OSError as error:
+                raise Stop(4, f"無法寫入清理紀錄，沒有刪除任何項目：{error.strerror}") from None
         for row in rows:
             size = row["size"] + row.get("image_size", 0)
             tags = f"，映像 {'、'.join(row['tags']) or row['image'][7:19]}" if row["image"] else ""
@@ -190,16 +195,18 @@ class Cleanup:
             if row["keep"]:
                 lines.append(f"保留 {label}（{row['keep']}）")
                 continue
-            if self.args.apply:
+            if log:
                 try:
                     self.delete(row)
                 except OSError as error:
                     failed += 1
                     lines.append(f"失敗 {label}（{error}）")
                     continue
-                with self.args.log.open("a", encoding="utf-8") as log:
-                    log.write(json.dumps({"unix": int(time.time()), "version": row["name"], "image": row["image"],
-                                          "tags": row["tags"], "bytes": size}, ensure_ascii=False) + "\n")
+                entry = {"unix": int(time.time()), "version": row["name"], "image": row["image"], "tags": row["tags"], "bytes": size}
+                try:
+                    log.write(json.dumps(entry, ensure_ascii=False).encode() + b"\n")
+                except OSError as error:
+                    raise Stop(4, f"已刪除 {label}，但無法寫入清理紀錄，其餘沒有處理：{error.strerror}") from None
             freed += size
             lines.append(f"{'已刪除' if self.args.apply else '可刪除'} {label}")
         return lines, failed, freed

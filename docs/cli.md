@@ -40,6 +40,7 @@
 |---|---|
 | `repo add`、`repo list`、`repo remove` | 在服務執行中管理 repo 登記 |
 | `sync-target --repo ID [來源]` | 將受管分支快轉到上游 |
+| `deliver --repo ID …` | 把受管分支[經 PR 送進上游](deliver.md)，預設停在可以合併 |
 | `upgrade-runtime <image> [--force]` | 備份後升級，並提示設定差異 |
 | `rollback-runtime [--force]` | 用升級前的備份退回舊版 |
 

@@ -6,7 +6,7 @@ THALA_CTL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=thala-ctl.d/common.sh
 . "$THALA_CTL_DIR/thala-ctl.d/common.sh"
 for thala_ctl_file in "$THALA_CTL_DIR"/thala-ctl.d/*.sh; do
-  if [[ "${thala_ctl_file##*/}" == "direct.sh" || "${thala_ctl_file##*/}" == "upgrade-runtime.sh" || "${thala_ctl_file##*/}" == "rollback-runtime.sh" || "${thala_ctl_file##*/}" == "shared.sh" || "${thala_ctl_file##*/}" == "deliver.sh" ]]; then
+  if [[ "${thala_ctl_file##*/}" == "direct.sh" || "${thala_ctl_file##*/}" == "upgrade-runtime.sh" || "${thala_ctl_file##*/}" == "rollback-runtime.sh" || "${thala_ctl_file##*/}" == "shared.sh" || "${thala_ctl_file##*/}" == "deliver.sh" || "${thala_ctl_file##*/}" == "cleanup.sh" ]]; then
     thala_ctl_base="${thala_ctl_file##*/}"
   else
     thala_ctl_base="$(basename "$thala_ctl_file")"
@@ -24,7 +24,7 @@ thala_ctl_load_env
 thala_ctl_main_help() {
   local commands='build preflight up down restart reload init-reset exec pause resume health logs sync-creds sync-skills seed-repo volume-key disk-guard doctor restore-backup'
   if thala_ctl_is_direct; then
-    commands+=' repo sync-target deliver upgrade-runtime rollback-runtime'
+    commands+=' repo sync-target deliver upgrade-runtime rollback-runtime cleanup'
   else
     commands+=' exec-root replace upgrade-image rollback-image advance-target m5'
   fi
@@ -46,7 +46,7 @@ main() {
   local cmd="${1:-help}"
   shift || true
   case "${THALA_DEPLOYMENT:-container}" in
-    container) case "$cmd" in repo|sync-target|deliver|upgrade-runtime|rollback-runtime) thala_ctl_usage "$cmd 不適用於容器部署";; esac ;;
+    container) case "$cmd" in repo|sync-target|deliver|upgrade-runtime|rollback-runtime|cleanup) thala_ctl_usage "$cmd 不適用於容器部署";; esac ;;
     direct|container-shared)
       case "$cmd" in
         exec-root|replace|advance-target|m5|upgrade-image|rollback-image) thala_ctl_usage "$cmd 不適用於同 UID 的部署" ;;

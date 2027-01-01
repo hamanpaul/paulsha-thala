@@ -8,6 +8,7 @@
 
 ### Added
 
+- [`thala-ctl cleanup`](docs/cleanup.md) 清理這個部署升級後不再需要的舊版本。預設只列出，現役、退回目標與使用中的版本一律保留。升級、退回與清理不再能同時進行。
 - `deliver` 可以在合併前[核對 PR 是否符合 issue 原意](docs/intent-check.md)。自動合併的 repo 判為不符時會停下來。離線驗證未達可以取代核准的標準，只當額外的煞車。預設關閉，只對公開的 repo 送出資料。
 - [`thala-ctl deliver`](docs/deliver.md) 把受管分支經 PR 送進上游：併入上游、preflight、push、等 CI 與審查，預設停在可以合併。中斷後重跑會接續，不會重開 PR 或重複合併。
 - [新增 harness 或模型的流程](docs/runbook/add-harness-or-model.md)：從評估、映像、憑證、實際驗證到開放派工與移除。

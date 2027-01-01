@@ -9,6 +9,7 @@ thala_ctl_direct_upgrade_runtime() {
   [[ $# -gt 0 ]] && shift
   if [[ "${1:-}" == --force ]]; then force=true; shift; fi
   if [[ $# != 0 || -z "$image" || "$image" == -* ]]; then echo 'FAILED 需要 image'; return 2; fi
+  thala_ctl_runtime_lock || { echo 'REFUSED 另一個升級、退回或清理正在進行'; return 3; }
   ctl="${THALA_CTL:-$THALA_CTL_DIR/thala-ctl}"
   output=$("$ctl" disk-guard 2>&1) || { rc=$?; thala_ctl_image_result "$rc" '磁碟檢查未通過' "$output"; return "$rc"; }
   output=$(THALA_IMAGE="$image" thala_ctl_direct_preflight_check 2>&1) || { rc=$?; thala_ctl_image_result "$rc" '主機檢查未通過' "$output"; return "$rc"; }

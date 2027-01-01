@@ -1608,15 +1608,6 @@ pub fn load_slot_usage(connection: &Connection) -> Result<SlotUsage, StoreError>
         count_job_groups(connection, JobGroup::CurrentReady)?;
     let (launched_global, launched_per_subscription) =
         count_job_groups(connection, JobGroup::UncollectedLaunched)?;
-    let live_worktrees: i64 = connection.query_row(
-        "SELECT count(*) FROM worktrees w
-         WHERE w.deleted_seq IS NULL AND EXISTS (
-           SELECT 1 FROM worktree_events e
-           WHERE e.worktree_id = w.worktree_id AND e.kind = 'created'
-         )",
-        [],
-        |row| row.get(0),
-    )?;
     let reserved_worktrees: i64 = connection.query_row(
         "SELECT count(*) FROM jobs j
          WHERE j.state = 'ready' AND j.is_current = 1 AND j.persona IN ('builder','reviewer')
@@ -1634,9 +1625,22 @@ pub fn load_slot_usage(connection: &Connection) -> Result<SlotUsage, StoreError>
         launched_global,
         launched_per_provider: provider_counts(&launched_per_subscription),
         launched_per_subscription,
-        live_worktrees: checked_count(live_worktrees, "live worktree")?,
+        live_worktrees: count_live_worktrees(connection)?,
         reserved_worktrees: checked_count(reserved_worktrees, "reserved worktree")?,
     })
+}
+
+/// 已建立且尚未刪除的 worktree 數，包含所有 claim。
+pub fn count_live_worktrees(connection: &Connection) -> Result<u32, StoreError> {
+    let count: i64 = connection.query_row(
+        "SELECT count(*) FROM worktrees w
+         WHERE w.deleted_seq IS NULL AND EXISTS (
+           SELECT 1 FROM worktree_events e WHERE e.worktree_id = w.worktree_id AND e.kind = 'created'
+         )",
+        [],
+        |row| row.get(0),
+    )?;
+    checked_count(count, "live worktree")
 }
 
 /// Recount providers in the dispatch transaction using the daemon's verified model mapping.
@@ -3711,24 +3715,15 @@ fn load_resources(
         count_job_groups(connection, JobGroup::CurrentLaunched)?;
     let api_budget_remaining = load_api_budget_remaining(connection)?;
     let subscription_reservations = load_subscription_reservations(connection, reservations)?;
-    let active_worktrees: i64 = connection.query_row(
-        "SELECT count(*) FROM worktrees w
-         WHERE w.deleted_seq IS NULL AND EXISTS (
-           SELECT 1 FROM worktree_events e WHERE e.worktree_id = w.worktree_id AND e.kind = 'created'
-         )",
-        [],
-        |row| row.get(0),
-    )?;
-    let active_worktrees = u32::try_from(active_worktrees)
-        .map_err(|_| StoreError::InvalidData("worktree 數量超出 u32 範圍".into()))?;
     Ok(ResourceFacts {
         subscriptions,
         api_budget_remaining,
         running_jobs_global: running_global,
         running_jobs_per_subscription: per_subscription,
+        // store 不知道設定的 worktree 上限。Core 會以 `worktree_capacity` 重算（見 `m5_concurrency::apply`）。
         workspace_capacity: authorization
             .max_concurrent_jobs_global
-            .saturating_sub(active_worktrees),
+            .saturating_sub(count_live_worktrees(connection)?),
         subscription_reservations,
         concurrency_limits: None,
         running_jobs_per_provider: Default::default(),

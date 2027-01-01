@@ -43,6 +43,7 @@ mod repo;
 #[cfg(target_os = "linux")]
 mod submit_template;
 mod sync_target;
+mod workflow;
 
 const WORKFLOW_FIXTURES: [(&str, &str); 8] = [
     (
@@ -150,6 +151,8 @@ enum Commands {
     Resume(pause::ResumeArgs),
     #[command(subcommand, about = "直接部署線上管理 repo 登記")]
     Repo(repo::RepoCommand),
+    #[command(subcommand, about = "工作流程的使用統計")]
+    Workflow(workflow::WorkflowCommand),
     #[command(about = "直接部署的受管 repo 只按上游同名分支快轉")]
     SyncTarget(sync_target::SyncTargetArgs),
     #[command(about = "提交 claim 或修訂 spec／授權")]
@@ -299,6 +302,7 @@ impl Commands {
             | Self::Pause(_)
             | Self::Resume(_)
             | Self::Repo(_)
+            | Self::Workflow(_)
             | Self::SyncTarget(_)
             | Self::M4(
                 M4Command::Admin(_)
@@ -623,6 +627,7 @@ fn handle_command(
         }
         Commands::Resume(args) => pause::resume(config, args),
         Commands::Repo(args) => repo::run(config, config_path, args),
+        Commands::Workflow(command) => workflow::run(config, &command),
         Commands::SyncTarget(args) => sync_target::run(config, config_path, &args),
         Commands::Submit {
             file,

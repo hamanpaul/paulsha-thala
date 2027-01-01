@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `thala workflow stats`：統計六種工作流程的觸發率、成效與對應的 issue，並提醒長期只用同一種流程、或同一個 issue 用了很多張一般 claim 的情形。只讀資料庫，過去的 claim 也能統計。
+
 ### Fixed
 
 - 多張 claim 同時進行時，不再因為保留中的 worktree 數達到授權的並行數就停止派工。派工前的檢查改用設定的 `worktree_capacity`，授權的並行數只限制執行中的 job。

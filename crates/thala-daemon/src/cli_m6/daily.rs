@@ -5,13 +5,8 @@ use crate::config::DaemonConfig;
 use serde_json::{json, Value};
 use thala_domain::ids::Seq;
 
-pub(super) fn run(
-    config: &DaemonConfig,
-    date: &str,
-    offset: &str,
-    as_of: Option<u64>,
-    text: bool,
-) -> Result<String, CliError> {
+/// 指定時區當日零時的 Unix 秒數。
+pub(crate) fn day_start(date: &str, offset: &str) -> Result<i64, CliError> {
     let date_seconds = crate::github::rfc3339_utc_to_unix(&format!("{date}T00:00:00Z"))
         .ok_or(CliError::Input("日期格式或數值無效"))?;
     let bytes = offset.as_bytes();
@@ -34,7 +29,17 @@ pub(super) fn run(
         return Err(CliError::Input("UTC 偏移超出範圍"));
     }
     let seconds = magnitude * 60 * if bytes[0] == b'+' { 1 } else { -1 };
-    let start = i64::try_from(date_seconds).map_err(|_| CliError::Input("日期超出範圍"))? - seconds;
+    Ok(i64::try_from(date_seconds).map_err(|_| CliError::Input("日期超出範圍"))? - seconds)
+}
+
+pub(super) fn run(
+    config: &DaemonConfig,
+    date: &str,
+    offset: &str,
+    as_of: Option<u64>,
+    text: bool,
+) -> Result<String, CliError> {
+    let start = day_start(date, offset)?;
     let conn = open_read(config)?;
     let current = thala_store::facts::load_current_facts_seq(&conn).map_err(|_| CliError::Store)?;
     let cutoff = as_of.unwrap_or(current.0);

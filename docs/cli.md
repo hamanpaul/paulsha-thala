@@ -72,6 +72,7 @@
 | `cancel ID --reason TEXT` | 撤回 claim，停止執行中的 job |
 | `pause`、`resume` | 同 `thala-ctl`，請求會排隊，目前步驟照常做完 |
 | `inspect --claim ID JOB@ATTEMPT` | 單一 job 的用量與選模紀錄 |
+| `workflow stats` | [各工作流程的觸發率、成效與對應的 issue](workflow-stats.md) |
 
 ### 維運
 

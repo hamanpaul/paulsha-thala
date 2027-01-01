@@ -408,6 +408,70 @@ fn performance_without_policy_is_read_only() {
 }
 
 #[test]
+fn workflow_stats_reads_submitted_claims_without_writing() {
+    let env = Env::new();
+    {
+        let conn = thala_store::connection::open_path(state_db(&env.config)).unwrap();
+        conn.execute_batch(r#"
+          INSERT INTO specs(spec_id,version,content_json,content_digest,created_seq) VALUES('s',1,'{"jev_fields":{"task_class":"research"}}','d',1);
+          INSERT INTO workflows(workflow_identity,kind,version,definition_json) VALUES('w','satisfy_until_done',1,'{}');
+          INSERT INTO claims(claim_id,root_claim_id,issue_ref,repo,target_branch,spec_id,spec_version,workflow_identity,authorization_version,created_seq) VALUES('c','c','9','org/repo','main','s',1,'w',1,2);
+          INSERT INTO claim_clock VALUES('c',1798732800);
+        "#).unwrap();
+    }
+    let before = env.counts();
+    // 1798732800 是 UTC 2026-12-31 16:00，在 +08:00 是隔天零時。
+    for (args, claims) in [
+        (vec![], 1),
+        (vec!["--since", "2027-01-01", "--until", "2027-01-01"], 1),
+        (vec!["--until", "2026-12-31"], 0),
+        (vec!["--until", "2026-12-31", "--utc-offset", "+00:00"], 1),
+        (vec!["--repo", "org/other"], 0),
+    ] {
+        let (code, result, _) = env.run(&[&["workflow", "stats"], &args[..]].concat());
+        assert_eq!(code, 0, "{args:?}");
+        assert_eq!(
+            result["claims"].as_array().unwrap().len(),
+            claims,
+            "{args:?}"
+        );
+        assert_eq!(result["workflows"].as_array().unwrap().len(), 6);
+    }
+    let out = env.spawn(&["workflow", "stats", "--text"]);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap().trim_end(),
+        "送件 1 張 claim
+
+建置加審查：1/1（樣本不足）
+  選用原因：拆分產生 0、未記錄 1
+
+拆成子 claim：0/1（樣本不足）
+
+各自產出再整合：0/1（樣本不足），應用未用 1
+
+多案擇優：0/1（樣本不足）
+
+兩兩比較：0/1（樣本不足）
+
+交叉驗證：0/1（樣本不足）
+
+對應的 issue
+org/repo issue 9：1 張（建置加審查 1）
+  c  建置加審查、調查研究、進行中"
+    );
+    for args in [
+        ["--since", "2027-13-01"].as_slice(),
+        &["--since", "2027-01-02", "--until", "2027-01-01"],
+        &["--since", "2027-01-01", "--utc-offset", "8"],
+    ] {
+        let (code, _, _) = env.run(&[&["workflow", "stats"], args].concat());
+        assert_eq!(code, 2, "{args:?}");
+    }
+    assert_eq!(env.counts(), before);
+}
+
+#[test]
 fn apply_activates_resends_and_switches_back() {
     let env = Env::new();
     let a = env.file("a.json", &policy("rev-a"));

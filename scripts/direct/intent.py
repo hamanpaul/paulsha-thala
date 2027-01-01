@@ -43,6 +43,8 @@ SECRET = re.compile(
     r"|-----BEGIN[^-]+PRIVATE KEY-----[\s\S]*?(?:-----END[^-]+-----|\Z)"
     r"|(?i:api[_-]?key|token|secret|passw(?:or)?d|credential)\w{0,20}[\"']?\s{0,3}[:=]\s{0,3}[\"']?[^\s\"',;]{4,}"
 )
+# Linux、macOS 與 Windows 的使用者目錄，diff 與 JSON 中的反斜線可能重複。
+HOME = re.compile(r"(?<![\w.~-])(?:/home|(?:/[A-Za-z]|[A-Za-z]:)?[\\/]+Users)[\\/]+[^\\/\s\"':;,]+")
 CLOSES = r"(?i:close[sd]?|fix(?:e[sd])?|resolve[sd]?)"
 GENERATED = re.compile(r"\.(html|lock|svg|png)$")
 AUXILIARY = re.compile(r"(?i)^docs/|\.md$|changelog|(^|/)tests?/|_test\.|test_|\.ya?ml$|^openspec/|VERSION$")
@@ -55,7 +57,7 @@ def clean(text, limit):
     text = re.sub(rf"(?m)^[ \t]*{CLOSES}[ \t]+\S*#?\d+.*$", "", text)
     text = re.sub(rf"{CLOSES}[ \t]+#\d+|https?://github\.com/\S+/(?:issues|pull)/\d+\S*|(?i:issue|pr)[ \t]*#?\d+|#\d{{1,5}}\b", "", text)
     text = re.sub(r"🤖 Generated.*|https://claude\.ai/\S+|agent（harness）.*", "", text)
-    return re.sub(r"\n{3,}", "\n\n", re.sub(r"/home/[\w.-]+", "~", text)).strip()[:limit]
+    return re.sub(r"\n{3,}", "\n\n", HOME.sub("~", text)).strip()[:limit]
 
 
 def files_of(diff):

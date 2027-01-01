@@ -536,6 +536,34 @@ for gate in gates:
         break' "$text" || true
 }
 
+# 目前 daemon 的就緒紀錄，每次啟動都不同。未就緒時沒有輸出。
+thala_ctl_daemon_ready() {
+  if thala_ctl_is_direct; then
+    cat -- "$(thala_ctl_config_value paths.state_dir)/daemon-ready.json" 2>/dev/null || true
+  else
+    docker exec --user 0 "$THALA_CONTAINER" cat /state/daemon-ready.json 2>/dev/null || true
+  fi
+}
+
+# SIGHUP 會重新啟動 daemon。參數是送出訊號前的就緒紀錄，等新的 daemon 與 Core 都能回應才返回。
+thala_ctl_wait_reloaded() {
+  local before="$1" timeout="${THALA_HEALTH_TIMEOUT_SECS:-120}" start=$SECONDS ready stage
+  while :; do
+    stage='新的 daemon 尚未就緒'
+    ready="$(thala_ctl_daemon_ready)"
+    if [[ -n "$ready" && "$ready" != "$before" ]]; then
+      thala_ctl_is_direct || return 0
+      stage='daemon 與 Core 尚未載入 repo 登記'
+      case "$(thala_ctl_exec_raw repo list 2>&1)" in
+        *'請先確認 daemon 與 Core'*|*'尚未取得 daemon 與 Core'*|*待載入*) ;;
+        *) return 0 ;;
+      esac
+    fi
+    (( SECONDS - start < timeout )) || thala_ctl_timeout "已送出 SIGHUP，但等待逾時：$stage"
+    sleep 0.2
+  done
+}
+
 # 等待 release 收斂：參數為預期 release 與可選逾時秒數；
 # THALA_RELEASE_SETTLE_TIMEOUT 預設 300 秒，THALA_RELEASE_SETTLE_POLL 預設 2 秒。
 # 回傳 0 表示收斂，4 表示已回滾或拒絕且 current 不符，5 表示逾時。

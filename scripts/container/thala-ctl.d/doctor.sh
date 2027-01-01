@@ -19,19 +19,21 @@ thala_ctl_doctor() {
 
 thala_ctl_reload() {
   if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
-    printf 'OK reload：admin check-config 後送 SIGHUP\n'
+    printf 'OK reload：檢查設定後送 SIGHUP，等 daemon 與 Core 載入完成\n'
     return 0
   fi
   if (($# > 0)); then
     thala_ctl_usage "reload 不接受參數"
   fi
-  local out="" status=0
+  local out="" status=0 before=""
   out="$(thala_ctl_exec_mapped admin check-config)" || status=$?
   if (( status != 0 )); then
     printf '%s\n' "$out"
     exit "$status"
   fi
+  before="$(thala_ctl_daemon_ready)"
   docker kill -s HUP "$THALA_CONTAINER" >/dev/null || thala_ctl_failed "SIGHUP 失敗"
+  thala_ctl_wait_reloaded "$before"
   thala_ctl_ok "reload"
 }
 
@@ -66,17 +68,19 @@ thala_ctl_direct_doctor() {
 
 thala_ctl_direct_reload() {
   if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
-    printf 'OK reload：admin check-config 後送 SIGHUP\n'
+    printf 'OK reload：檢查設定後送 SIGHUP，等 daemon 與 Core 載入完成\n'
     return 0
   fi
   (($# == 0)) || thala_ctl_usage "reload 不接受參數"
-  local out="" status=0
+  local out="" status=0 before=""
   out="$(thala_ctl_exec_mapped admin check-config)" || status=$?
   if (( status != 0 )); then
     printf '%s\n' "$out"
     exit "$status"
   fi
+  before="$(thala_ctl_daemon_ready)"
   thala_ctl_direct_systemctl kill -s HUP --kill-whom=main "$THALA_DIRECT_UNIT" >/dev/null || thala_ctl_failed "SIGHUP 失敗"
+  thala_ctl_wait_reloaded "$before"
   thala_ctl_ok "reload"
 }
 

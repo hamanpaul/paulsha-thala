@@ -51,7 +51,7 @@ THALA_CREDENTIAL_SOURCE="$HOME/.thala-cred-src" "$ctl" sync-creds --harness clau
 "$ctl" repo list
 ```
 
-重新載入需要幾秒。等 `repo list` 顯示「已載入」，再加入第二個 repo 並開放收件。
+`reload` 會等載入完成才返回。確認 `repo list` 顯示「已載入」，再加入第二個 repo 並開放收件。
 
 ```bash
 "$ctl" repo add --repo team/beta --target-branch main <第二個 repo>

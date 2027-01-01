@@ -3737,7 +3737,7 @@ fn pi_usage(value: &serde_json::Value) -> Option<(u64, u64, u64, u64, Option<u64
 fn claude_or_codex_usage(
     value: &serde_json::Value,
     event_type: &str,
-    claude_cache: bool,
+    claude: bool,
 ) -> Option<(u64, u64, u64, u64, Option<u64>)> {
     let event = typed_event(value, event_type)?;
     let usage = event.get("usage")?;
@@ -3747,13 +3747,16 @@ fn claude_or_codex_usage(
     }
     let input = token_field(usage, input_key)?;
     let output = token_field(usage, output_key)?;
-    let (cache_read, cache_write) = if claude_cache {
+    let (input, cache_read, cache_write) = if claude {
         (
+            input,
             token_field(usage, "cache_read_input_tokens")?,
             token_field(usage, "cache_creation_input_tokens")?,
         )
     } else {
-        (0, 0)
+        // Codex 的 input_tokens 已包含快取讀取。分開記錄，總量不變。
+        let cached = token_field(usage, "cached_input_tokens")?.min(input);
+        (input - cached, cached, 0)
     };
     Some((input, output, cache_read, cache_write, cost_micros(event)))
 }
@@ -6640,6 +6643,40 @@ mod tests {
         )
         .is_none());
     }
+    /// Codex 的 input_tokens 含快取讀取，分開記錄後總量與預算不變（#207）。
+    #[test]
+    fn codex_cached_tokens_are_recorded_separately() {
+        use thala_domain::budget::{usage_units, BudgetUnitKind, Units};
+        let job = JobRef {
+            job: JobId::from("codex-cache"),
+            attempt: 1,
+        };
+        let model = AgentModel {
+            harness: "codex".into(),
+            model: "m".into(),
+        };
+        for (cached, expected) in [
+            (r#","cached_input_tokens":24448"#, (552, 24_448)),
+            (r#","cached_input_tokens":0"#, (25_000, 0)),
+            ("", (25_000, 0)),
+            (r#","cached_input_tokens":30000"#, (0, 25_000)),
+        ] {
+            let event = format!(
+                r#"{{"type":"turn.completed","usage":{{"input_tokens":25000,"output_tokens":1000{cached}}}}}"#
+            );
+            let usage = usage_from_stdout("codex", &job, &model, event.as_bytes()).unwrap();
+            assert_eq!(
+                (usage.input_tokens, usage.cache_read_tokens),
+                expected,
+                "{event}"
+            );
+            assert_eq!(
+                usage_units(BudgetUnitKind::KiloTokens, &usage),
+                Some(Units(26))
+            );
+        }
+    }
+
     #[test]
     fn s17_2_quota_reverse_harvest_preserves_event_time_and_ttl() {
         let outcome = JobOutcome::Completed {

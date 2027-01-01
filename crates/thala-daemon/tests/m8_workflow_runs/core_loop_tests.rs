@@ -58,6 +58,8 @@ struct Run {
     always_reject: bool,
     /// 在第幾輪把子 claim 的許可從授權移除。
     allowance_revoked_at: Option<usize>,
+    /// planner 交出的父 plan 把 AC-1 也對到子 claim，並拿掉 gate 的 stage。
+    drops_gate_stage: bool,
     /// 第一次整合 gate 要失敗。
     failing_gate: bool,
     /// 收到第一個審查結果後，目標分支多一個別人的 commit。
@@ -207,6 +209,7 @@ impl Run {
             failing_reviews: BTreeSet::new(),
             always_reject: false,
             allowance_revoked_at: None,
+            drops_gate_stage: false,
             failing_gate: false,
             target_moves: false,
         }
@@ -337,7 +340,14 @@ impl Run {
         let facts = self.load(&job.claim);
         let (payload, candidate) = match job.persona {
             Persona::Planner => {
-                let plan = crate::launch::planner_skeleton_for_test(&facts);
+                let mut plan = crate::launch::planner_skeleton_for_test(&facts);
+                if self.drops_gate_stage && job.claim.as_ref() == ROOT {
+                    let child =
+                        plan.acceptance_mapping[&child_criterion(&CHILDREN[0].into())].clone();
+                    plan.acceptance_mapping.insert("AC-1".into(), child);
+                    plan.stages
+                        .retain(|stage| stage.id.as_ref() != "gate-integration");
+                }
                 (serde_json::to_value(plan).unwrap(), None)
             }
             Persona::Builder => (
@@ -842,6 +852,20 @@ fn child_claims_may_have_worktrees() {
     assert_eq!(refusal("claim-1+cli/job-1/1"), None);
     for path in ["claim-1+/job-1/1", "a+b+c/job-1/1", "claim-1/job+1/1"] {
         assert!(refusal(path).is_some(), "{path}");
+    }
+}
+
+/// planner 漏掉驗收子 claim 成果的 gate 時，整合後停下來問，不能略過驗收或重複整合。
+#[test]
+fn integrated_children_without_a_gate_are_never_accepted() {
+    for ship_required in [true, false] {
+        let mut run = Run::submit_with_gate(ClassifyChildren, ship_required);
+        run.drops_gate_stage = true;
+        let state = run.finish().err().expect("沒有 gate 不能合併");
+        let root = state.lines().next().unwrap();
+        assert!(root.contains("spec 定義尚未解決"), "{root}");
+        assert!(!root.contains("integrate@2"), "{root}");
+        assert!(!root.contains("review@"), "{root}");
     }
 }
 

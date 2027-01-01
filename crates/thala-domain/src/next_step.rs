@@ -4885,7 +4885,30 @@ fn find_producers_inner(
     // 子 claim 的成果要先全部整合，才有東西可以審查與跑 gate。
     let verified = match unintegrated_children(facts, reconciled, plan) {
         None => None,
-        Some(names) if names.is_empty() => with_children_verified_by_gate(facts, plan),
+        Some(names) if names.is_empty() => {
+            let verified = with_children_verified_by_gate(facts, plan);
+            // 還沒驗收的標準若找不到 gate stage，不能當成已驗收，也不能重新整合。
+            let unverifiable = evaluations.iter().any(|evaluation| {
+                !matches!(evaluation.verdict, CriterionVerdict::Satisfied { .. })
+                    && matches!(
+                        verified.acceptance_mapping.get(&evaluation.id),
+                        Some(AcceptanceProducer::ChildClaim(_))
+                    )
+            });
+            if unverifiable {
+                producers.push(Producer::Ask(Question::ResolveBlocked(
+                    BlockedReason::DefinitionUnresolved(vec![DefinitionProblem::PlanInvalid]),
+                )));
+                return (
+                    producers,
+                    queue_event,
+                    derived_approval,
+                    judgments,
+                    diagnostics,
+                );
+            }
+            Some(verified)
+        }
         Some(names) => {
             if facts.merge_queue.position.is_some() {
                 queue_event = Some(MergeQueueEvent::ClaimNotReady(facts.claim.id.clone()));
@@ -9576,7 +9599,7 @@ fn mapped_stage<'a>(plan: &'a Plan, criterion: &AcceptanceCriterionId) -> Option
 }
 
 /// 子 claim 的成果全部整合後，對到子 claim 的標準改由父 claim 的同名 gate stage 驗收。
-fn with_children_verified_by_gate(facts: &ClaimFacts, plan: &Plan) -> Option<Plan> {
+fn with_children_verified_by_gate(facts: &ClaimFacts, plan: &Plan) -> Plan {
     let mut plan = plan.clone();
     for criterion in &facts.spec.acceptance_criteria {
         let (
@@ -9594,10 +9617,12 @@ fn with_children_verified_by_gate(facts: &ClaimFacts, plan: &Plan) -> Option<Pla
                 .outputs
                 .iter()
                 .any(|output| matches!(output, StageOutput::Evidence { gate: id } if id == gate))
-        })?;
-        *producer = AcceptanceProducer::Stage(stage.id.clone());
+        });
+        if let Some(stage) = stage {
+            *producer = AcceptanceProducer::Stage(stage.id.clone());
+        }
     }
-    Some(plan)
+    plan
 }
 
 fn integrator_stage<'a>(facts: &'a ClaimFacts, plan: &'a Plan) -> Option<&'a Stage> {

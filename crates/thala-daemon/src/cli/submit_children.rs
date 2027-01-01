@@ -117,14 +117,22 @@ pub(super) fn workflow(
     for child in children {
         let id = child_criterion(&child.name);
         let criteria = &mut record.spec.acceptance_criteria;
-        if !criteria.iter().any(|criterion| criterion.id == id) {
-            criteria.push(AcceptanceCriterion {
-                id,
-                statement: format!("整合子 claim {} 的成果：{}", child.name, child.spec.goal),
-                verification: gate.clone(),
-                gherkin: Vec::new(),
-            });
+        // 這個 id 保留給子 claim。預覽檔已經補好，內容不同就表示另有用途。
+        if let Some(existing) = criteria.iter().find(|criterion| criterion.id == id) {
+            if existing.verification != gate {
+                return Err(CliError::ConfigRejected(format!(
+                    "驗收標準 {id} 保留給子 claim {}，請改用其他 id",
+                    child.name
+                )));
+            }
+            continue;
         }
+        criteria.push(AcceptanceCriterion {
+            id,
+            statement: format!("整合子 claim {} 的成果：{}", child.name, child.spec.goal),
+            verification: gate.clone(),
+            gherkin: Vec::new(),
+        });
     }
     // 送件檔逐一列出的子 claim 就是主 agent 的核准。父 claim 自己也留一份 budget 做整合。
     let count = children.len() as u64;
@@ -146,6 +154,15 @@ pub(super) fn workflow(
         || u64::from(allowance.max_children) < count
     {
         return Err(CliError::Input("budget 不足以分給每個子 claim"));
+    }
+    if let Some(child) = children
+        .iter()
+        .find(|child| !allowance.allowed_children.contains(&child.name))
+    {
+        return Err(CliError::ConfigRejected(format!(
+            "授權的 child_claim_allowance 沒有包含子 claim {}",
+            child.name
+        )));
     }
     reviewed_workflow(record.workflow, declared).ok_or(CliError::Input("找不到對應的內建 workflow"))
 }

@@ -19,6 +19,7 @@ use crate::resource::AvailabilityDecision;
 use crate::spec::Spec;
 use crate::workflow::{ComparisonSchedule, KindParams, Workflow, WorkflowIdentity, WorkflowKind};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -714,6 +715,60 @@ pub struct PerformanceSummaryView {
     pub as_of_seq: Seq,
     pub unattributed_candidates: u64,
     pub models: Vec<ModelPerformanceView>,
+}
+
+/// 一種工作流程的使用情形。成效各欄只計已結案的 claim。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowUsageView {
+    pub workflow: WorkflowKind,
+    pub claims: u64,
+    pub from_split: u64,
+    pub unrecorded: u64,
+    /// 依任務類型應該用這種流程，實際用了別種的 claim 數。
+    pub missed: u64,
+    pub closed: u64,
+    pub first_review_pass: PerformanceMetricView,
+    pub rework: u64,
+    pub interventions: u64,
+    pub median_tokens: Option<u64>,
+    pub median_elapsed_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowClaimView {
+    pub claim: ClaimId,
+    pub repo: RepoId,
+    pub issue: Option<String>,
+    pub workflow: WorkflowKind,
+    pub task_class: Option<crate::workflow::TaskClass>,
+    pub from_split: bool,
+    /// `done`、`reject`，未結案為 None。
+    pub closure: Option<String>,
+    pub submitted_unix: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowIssueView {
+    pub repo: RepoId,
+    pub issue: String,
+    pub claims: u64,
+    pub workflows: BTreeMap<WorkflowKind, u64>,
+    /// 同一個 issue 已用多張一般 claim 處理。
+    pub consider_split: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowStatsView {
+    pub as_of_seq: Seq,
+    /// 最近 20 張 claim 都用同一種流程時為該流程。
+    pub same_workflow: Option<WorkflowKind>,
+    pub workflows: Vec<WorkflowUsageView>,
+    pub issues: Vec<WorkflowIssueView>,
+    pub claims: Vec<WorkflowClaimView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

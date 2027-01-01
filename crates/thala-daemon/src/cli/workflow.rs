@@ -1,0 +1,217 @@
+//! 工作流程使用情形的唯讀統計。
+use super::{read_only_store, CliError, DaemonConfig, OutputOptions};
+use crate::cli_m6::daily::day_start;
+use std::fmt::Write as _;
+use thala_domain::projection::{PerformanceMetricView, WorkflowStatsView};
+use thala_domain::workflow::{TaskClass, WorkflowKind};
+
+/// 少於這個數量時只列出數字，不算比例。
+const MIN_SAMPLE: u64 = 10;
+
+#[derive(Debug, clap::Subcommand)]
+pub(super) enum WorkflowCommand {
+    #[command(about = "各工作流程的觸發率、成效與對應的 issue")]
+    Stats {
+        #[arg(long, value_name = "ID", help = "只統計指定 repo")]
+        repo: Option<String>,
+        #[arg(long, value_name = "YYYY-MM-DD", help = "送件日期的第一天")]
+        since: Option<String>,
+        #[arg(long, value_name = "YYYY-MM-DD", help = "送件日期的最後一天")]
+        until: Option<String>,
+        #[arg(
+            long,
+            value_name = "±HH:MM",
+            default_value = "+08:00",
+            allow_hyphen_values = true,
+            help = "日期的時區"
+        )]
+        utc_offset: String,
+        #[command(flatten)]
+        output: OutputOptions,
+    },
+}
+
+pub(super) fn run(config: &DaemonConfig, command: &WorkflowCommand) -> Result<String, CliError> {
+    let WorkflowCommand::Stats {
+        repo,
+        since,
+        until,
+        utc_offset,
+        output,
+    } = command;
+    let day = |date: &Option<String>| {
+        date.as_deref()
+            .map(|date| day_start(date, utc_offset))
+            .transpose()
+    };
+    let start = day(since)?;
+    let end = day(until)?.map(|unix| unix + 86_400);
+    if start.zip(end).is_some_and(|(start, end)| start >= end) {
+        return Err(CliError::Input("--since 不可晚於 --until"));
+    }
+    let conn = read_only_store(config)?;
+    let stats = thala_store::facts::load_workflow_stats(&conn, repo.as_deref(), start, end)
+        .map_err(|_| CliError::Store)?;
+    if output.text {
+        Ok(text(&stats))
+    } else {
+        serde_json::to_string_pretty(&stats).map_err(|_| CliError::Io)
+    }
+}
+
+fn kind_name(kind: WorkflowKind) -> &'static str {
+    match kind {
+        WorkflowKind::SatisfyUntilDone => "建置加審查",
+        WorkflowKind::ClassifyChildren => "拆成子 claim",
+        WorkflowKind::MultiProducerIntegrate => "各自產出再整合",
+        WorkflowKind::GenerateSelect => "多案擇優",
+        WorkflowKind::CompareTournament => "兩兩比較",
+        WorkflowKind::CrossValidation => "交叉驗證",
+    }
+}
+
+fn class_name(class: Option<TaskClass>) -> &'static str {
+    match class {
+        Some(TaskClass::NormalDevelopment) => "一般開發",
+        Some(TaskClass::ComplexIssueDecomposition) => "複雜 issue",
+        Some(TaskClass::Research) => "調查研究",
+        Some(TaskClass::RefactorAlternatives) => "多種重構做法",
+        Some(TaskClass::EvaluationComparison) => "評估比較",
+        None => "未填任務類型",
+    }
+}
+
+fn ratio(numerator: u64, denominator: u64) -> String {
+    if denominator < MIN_SAMPLE {
+        format!("{numerator}/{denominator}（樣本不足）")
+    } else {
+        format!(
+            "{numerator}/{denominator}（{}%）",
+            (numerator * 100 + denominator / 2) / denominator
+        )
+    }
+}
+
+fn text(stats: &WorkflowStatsView) -> String {
+    let total = stats.claims.len() as u64;
+    let mut out = format!("送件 {total} 張 claim\n");
+    if let Some(kind) = stats.same_workflow {
+        let _ = writeln!(
+            out,
+            "提醒：最近 20 張 claim 都用「{}」，請確認任務類型有照實填寫",
+            kind_name(kind)
+        );
+    }
+    for usage in &stats.workflows {
+        let _ = write!(
+            out,
+            "\n{}：{}",
+            kind_name(usage.workflow),
+            ratio(usage.claims, total)
+        );
+        if usage.missed > 0 {
+            let _ = write!(out, "，應用未用 {}", usage.missed);
+        }
+        out.push('\n');
+        if usage.claims > 0 {
+            let _ = writeln!(
+                out,
+                "  選用原因：拆分產生 {}、未記錄 {}",
+                usage.from_split, usage.unrecorded
+            );
+        }
+        if usage.closed > 0 {
+            let PerformanceMetricView {
+                numerator,
+                denominator,
+                ..
+            } = usage.first_review_pass;
+            let _ = writeln!(
+                out,
+                "  已結案 {}：首次審查通過 {}、重工 {} 次、主 agent 介入 {} 次、token 中位數 {}、耗時中位數 {}",
+                usage.closed,
+                ratio(numerator, denominator),
+                usage.rework,
+                usage.interventions,
+                usage.median_tokens.map_or("未知".into(), tokens),
+                usage.median_elapsed_secs.map_or("未知".into(), elapsed),
+            );
+        }
+    }
+    if !stats.issues.is_empty() {
+        out.push_str("\n對應的 issue\n");
+    }
+    for issue in &stats.issues {
+        let kinds: Vec<_> = issue
+            .workflows
+            .iter()
+            .map(|(kind, count)| format!("{} {count}", kind_name(*kind)))
+            .collect();
+        let _ = writeln!(
+            out,
+            "{} issue {}：{} 張（{}）{}",
+            issue.repo,
+            issue.issue,
+            issue.claims,
+            kinds.join("、"),
+            if issue.consider_split {
+                "，請評估改用拆分流程"
+            } else {
+                ""
+            }
+        );
+        for claim in &stats.claims {
+            if claim.repo == issue.repo && claim.issue.as_ref() == Some(&issue.issue) {
+                out.push_str(&claim_line(claim));
+            }
+        }
+    }
+    let mut rest = stats.claims.iter().filter(|claim| claim.issue.is_none());
+    if let Some(first) = rest.next() {
+        out.push_str("\n沒有填 issue\n");
+        out.push_str(&claim_line(first));
+        rest.for_each(|claim| out.push_str(&claim_line(claim)));
+    }
+    out.truncate(out.trim_end().len());
+    out
+}
+
+fn claim_line(claim: &thala_domain::projection::WorkflowClaimView) -> String {
+    format!(
+        "  {}  {}、{}、{}\n",
+        claim.claim,
+        kind_name(claim.workflow),
+        class_name(claim.task_class),
+        match claim.closure.as_deref() {
+            Some("done") => "完成",
+            Some(_) => "撤回",
+            None => "進行中",
+        }
+    )
+}
+
+fn tokens(value: u64) -> String {
+    format!("{}.{} 百萬", value / 1_000_000, value % 1_000_000 / 100_000)
+}
+
+fn elapsed(secs: u64) -> String {
+    format!("{}.{} 小時", secs / 3600, secs % 3600 / 360)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ratio_needs_enough_samples() {
+        assert_eq!(ratio(9, 9), "9/9（樣本不足）");
+        assert_eq!(ratio(2, 3 * 5), "2/15（13%）");
+        assert_eq!(ratio(10, 10), "10/10（100%）");
+    }
+
+    #[test]
+    fn units_keep_one_decimal() {
+        assert_eq!(tokens(3_149_999), "3.1 百萬");
+        assert_eq!(elapsed(3600 + 1800), "1.5 小時");
+    }
+}

@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use crate::cli::{CliError, Deferred};
 use crate::config::DaemonConfig;
 
-mod daily;
+pub(crate) mod daily;
 mod scheduling;
 mod scheduling_performance;
 

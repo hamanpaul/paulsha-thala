@@ -68,6 +68,8 @@ use runtime_snapshots::{load_runtime_discoveries, load_runtime_quotas};
 pub(crate) use runtime_snapshots::{register_reader, RuntimeSnapshotFacts};
 mod scheduling;
 pub use scheduling::*;
+mod workflow_stats;
+pub use workflow_stats::*;
 
 type RuntimeQuotas = BTreeMap<(String, AgentModel), SubscriptionAvailability>;
 

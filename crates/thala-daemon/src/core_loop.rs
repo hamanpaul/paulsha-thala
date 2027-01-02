@@ -2773,6 +2773,12 @@ fn build_dispatch_record<'a>(
     } else {
         Shell::Bash
     };
+    // 已存在的 attempt 沿用當初附上的經驗。
+    let memory_bundle = match facts.jobs.iter().find(|job| job.r#ref == job_ref) {
+        Some(existing) => existing.input.memory_bundle,
+        None if ready.agent_model.is_local_gate() => None,
+        None => crate::experience::attach(connection, facts, stage.persona),
+    };
     let job = Job {
         r#ref: job_ref.clone(),
         claim: facts.claim.id.clone(),
@@ -2781,7 +2787,10 @@ fn build_dispatch_record<'a>(
         agent_model: ready.agent_model.clone(),
         shell,
         stage_contract_digest: ready.stage_contract_digest,
-        input: ready.input.clone(),
+        input: thala_domain::job::InputManifest {
+            memory_bundle,
+            ..ready.input.clone()
+        },
         reservation: reservation.clone(),
         generation,
         state: JobState::Ready,
@@ -10144,6 +10153,24 @@ mod tests {
         let trace = &view.rendered.selection_traces[&ready.stage];
         assert!(trace.selected.is_none());
         assert!(!trace.entered_api);
+    }
+    #[test]
+    fn m8_existing_attempt_keeps_its_experience() {
+        let (connection, persisted, config, ready) = core_api_fixture("m8-experience", 50, 100);
+        let mut facts =
+            load_claim_facts_for_tick(&connection, &persisted.claim.id, "runtime", 10, &config)
+                .unwrap();
+        let build = |facts: &ClaimFacts| {
+            build_dispatch_record(&connection, &config, facts, &ready)
+                .unwrap()
+                .0
+                .job
+        };
+        let mut job = build(&facts);
+        assert_eq!(job.input.memory_bundle, None, "沒有同案紀錄");
+        job.input.memory_bundle = Some(Digest::of("當時附上的"));
+        facts.jobs.push(job.clone());
+        assert_eq!(build(&facts).input, job.input);
     }
     #[test]
     fn s17_2_empty_subscription_set_dispatches_pi_within_api_budget() {

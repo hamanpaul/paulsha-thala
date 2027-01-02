@@ -1,8 +1,9 @@
 //! 工作流程使用情形的唯讀統計。
+use super::performance::empty_metric;
 use super::*;
 use thala_domain::projection::{
-    PerformanceMetricView, WorkflowClaimView, WorkflowIssueView, WorkflowStatsView,
-    WorkflowUsageView,
+    FollowUpClaimsView, PerformanceMetricView, SameIssueStatsView, WorkflowClaimView,
+    WorkflowIssueView, WorkflowStatsView, WorkflowUsageView,
 };
 use thala_domain::workflow::{default_workflow, TaskClass, WorkflowKind};
 
@@ -79,7 +80,11 @@ WITH reviews AS (
 SELECT c.claim_id, c.repo, c.issue_ref, c.parent_claim_id IS NOT NULL, w.kind,
        json_extract(s.content_json, '$.jev_fields.task_class'), c.closure_kind, k.submitted_unix,
        reviews.passed, COALESCE(builds.rework, 0), COALESCE(steps.n, 0), tokens.n, ends.at,
-       reasons.reason
+       reasons.reason,
+       EXISTS (SELECT 1 FROM claims p WHERE p.repo = c.repo AND p.issue_ref = c.issue_ref
+               AND p.created_seq < c.created_seq),
+       EXISTS (SELECT 1 FROM jobs j WHERE j.claim_id = c.claim_id
+               AND json_extract(j.input_manifest_json, '$.memory_bundle') IS NOT NULL)
 FROM claims c
 JOIN workflows w ON w.workflow_identity = c.workflow_identity
 JOIN specs s ON s.spec_id = c.spec_id AND s.version = c.spec_version
@@ -93,6 +98,25 @@ LEFT JOIN reasons ON reasons.claim_id = c.claim_id
 WHERE (?1 IS NULL OR c.repo = ?1)
   AND (?2 IS NULL OR k.submitted_unix >= ?2) AND (?3 IS NULL OR k.submitted_unix < ?3)
 ORDER BY c.created_seq, c.claim_id";
+
+const USAGE_SQL: &str = "
+SELECT u.usage, COUNT(*) FROM memory_usage u
+JOIN jobs j ON j.job_id = u.job_id AND j.attempt = u.attempt
+JOIN claims c ON c.claim_id = j.claim_id
+JOIN claim_clock k ON k.claim_id = c.claim_id
+WHERE (?1 IS NULL OR c.repo = ?1)
+  AND (?2 IS NULL OR k.submitted_unix >= ?2) AND (?3 IS NULL OR k.submitted_unix < ?3)
+GROUP BY u.usage";
+
+fn count_first_review(metric: &mut PerformanceMetricView, passed: Option<bool>) {
+    match passed {
+        Some(passed) => {
+            metric.denominator += 1;
+            metric.numerator += u64::from(passed);
+        }
+        None => metric.missing += 1,
+    }
+}
 
 fn median(mut values: Vec<u64>) -> Option<u64> {
     values.sort_unstable();
@@ -123,11 +147,7 @@ pub fn load_workflow_stats(
             unrecorded: 0,
             missed: 0,
             closed: 0,
-            first_review_pass: PerformanceMetricView {
-                numerator: 0,
-                denominator: 0,
-                missing: 0,
-            },
+            first_review_pass: empty_metric(),
             rework: 0,
             interventions: 0,
             median_tokens: None,
@@ -135,6 +155,16 @@ pub fn load_workflow_stats(
         };
         (kind, (view, Vec::new(), Vec::new()))
     }));
+    let follow_ups = FollowUpClaimsView {
+        closed: 0,
+        first_review_pass: empty_metric(),
+        rework: 0,
+    };
+    let mut same_issue = SameIssueStatsView {
+        with_experience: follow_ups.clone(),
+        without_experience: follow_ups,
+        usage: BTreeMap::new(),
+    };
     let mut issues = BTreeMap::<(String, String), (WorkflowIssueView, u64)>::new();
     let mut claims = Vec::new();
     {
@@ -179,16 +209,22 @@ pub fn load_workflow_stats(
                 } += 1;
                 if claim.closure.is_some() {
                     entry.closed += 1;
-                    match row.get::<_, Option<bool>>(8)? {
-                        Some(passed) => {
-                            entry.first_review_pass.denominator += 1;
-                            entry.first_review_pass.numerator += u64::from(passed);
-                        }
-                        None => entry.first_review_pass.missing += 1,
-                    }
+                    let passed: Option<bool> = row.get(8)?;
+                    count_first_review(&mut entry.first_review_pass, passed);
                     // 兩兩比較的兩個方案由同一個 stage 依序產出，第二個不是重工。
                     let alternative = u64::from(workflow == WorkflowKind::CompareTournament);
-                    entry.rework += row.get::<_, u64>(9)?.saturating_sub(alternative);
+                    let rework = row.get::<_, u64>(9)?.saturating_sub(alternative);
+                    entry.rework += rework;
+                    if row.get(14)? && !claim.from_split {
+                        let follow_ups = if row.get(15)? {
+                            &mut same_issue.with_experience
+                        } else {
+                            &mut same_issue.without_experience
+                        };
+                        follow_ups.closed += 1;
+                        follow_ups.rework += rework;
+                        count_first_review(&mut follow_ups.first_review_pass, passed);
+                    }
                     entry.interventions += row.get::<_, u64>(10)?;
                     tokens.extend(row.get::<_, Option<u64>>(11)?);
                     elapsed.extend(
@@ -222,6 +258,17 @@ pub fn load_workflow_stats(
             }
             claims.push(claim);
         }
+        // 升級後、資料庫還沒更新前也能查，這時還沒有使用回報。
+        let version: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version >= 9 {
+            let mut stmt = tx.prepare(USAGE_SQL)?;
+            let mut rows = stmt.query(params![repo, start_unix, end_unix])?;
+            while let Some(row) = rows.next()? {
+                same_issue
+                    .usage
+                    .insert(decode_name(row.get(0)?)?, row.get(1)?);
+            }
+        }
     }
     tx.commit()?;
     let recent: Vec<_> = claims
@@ -249,6 +296,7 @@ pub fn load_workflow_stats(
                 view
             })
             .collect(),
+        same_issue,
         issues: issues.into_values().map(|(view, _)| view).collect(),
         claims,
     })

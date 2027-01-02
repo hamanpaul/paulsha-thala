@@ -4,7 +4,7 @@ use thala_domain::projection::{
     ModelPerformanceView, PerformanceMetricView, PerformanceSummaryView,
 };
 
-fn empty_metric() -> PerformanceMetricView {
+pub(super) fn empty_metric() -> PerformanceMetricView {
     PerformanceMetricView {
         numerator: 0,
         denominator: 0,

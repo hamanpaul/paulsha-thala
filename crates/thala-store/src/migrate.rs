@@ -17,6 +17,7 @@ pub const MIGRATIONS: &[(u32, &str)] = &[
     (6, include_str!("../migrations/0006_m5.sql")),
     (7, include_str!("../migrations/0007_m6.sql")),
     (8, include_str!("../migrations/0008_pauses.sql")),
+    (9, include_str!("../migrations/0009_memory.sql")),
 ];
 
 /// test-support release fixture 接在最後一個正式 migration 之後。

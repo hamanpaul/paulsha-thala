@@ -89,7 +89,7 @@ fn upgrade_two_repos_from_schema_seven_keeps_closed_claim() {
     assert!(original[0].2.is_some() && original[0].3.is_some());
     assert_eq!(original[1], ("claim-b".into(), BETA.into(), None, None));
     migrate::migrate(&mut db).unwrap();
-    assert_eq!(version(&db), 8);
+    assert_eq!(version(&db), migrate::MIGRATIONS.last().unwrap().0);
     assert_eq!(claims(&db), original);
     drop(db);
     let after = run(Path::new(env!("CARGO_BIN_EXE_thala")), &status);

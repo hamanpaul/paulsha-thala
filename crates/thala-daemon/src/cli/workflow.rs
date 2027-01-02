@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use thala_domain::evidence::EvidenceSubject;
+use thala_domain::experience::ExperienceUsageKind;
 use thala_domain::ids::{CandidateId, ClaimId};
 use thala_domain::job::JobOutcome;
 use thala_domain::projection::{PerformanceMetricView, WorkflowStatsView};
@@ -197,6 +198,34 @@ fn text(stats: &WorkflowStatsView) -> String {
             );
         }
     }
+    let groups = [
+        ("有附經驗", &stats.same_issue.with_experience),
+        ("沒有附", &stats.same_issue.without_experience),
+    ];
+    if groups.iter().any(|(_, group)| group.closed > 0) {
+        out.push_str("\n同一個 issue 第二張以後的 claim\n");
+    }
+    for (label, group) in groups.iter().filter(|(_, group)| group.closed > 0) {
+        let _ = writeln!(
+            out,
+            "  {label}：已結案 {}、首次審查通過 {}、重工 {} 次",
+            group.closed,
+            ratio(
+                group.first_review_pass.numerator,
+                group.first_review_pass.denominator
+            ),
+            group.rework
+        );
+    }
+    if !stats.same_issue.usage.is_empty() {
+        let usage: Vec<_> = stats
+            .same_issue
+            .usage
+            .iter()
+            .map(|(kind, count)| format!("{} {count}", usage_name(*kind)))
+            .collect();
+        let _ = writeln!(out, "  經驗的使用情形：{}", usage.join("、"));
+    }
     if !stats.issues.is_empty() {
         out.push_str("\n對應的 issue\n");
     }
@@ -251,6 +280,17 @@ fn claim_line(claim: &thala_domain::projection::WorkflowClaimView) -> String {
             .as_ref()
             .map_or_else(String::new, |reason| format!("（指定理由：{reason}）"))
     )
+}
+
+pub(super) fn usage_name(kind: ExperienceUsageKind) -> &'static str {
+    match kind {
+        ExperienceUsageKind::Applied => "採用",
+        ExperienceUsageKind::ConsultedNoChange => "沒有改變做法",
+        ExperienceUsageKind::NotRelevant => "不相關",
+        ExperienceUsageKind::StaleOrWrong => "過時或錯誤",
+        ExperienceUsageKind::AlreadyKnown => "已經知道",
+        ExperienceUsageKind::NotRead => "沒有讀",
+    }
 }
 
 fn tokens(value: u64) -> String {

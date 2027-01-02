@@ -518,6 +518,8 @@ fn harvest_job_with_throttle_fence(
         result.outcome = JobOutcome::Failed(FailureClass::BranchMutation);
     }
 
+    let experience_usage = crate::experience::take_usage(&mut result.outcome);
+
     // M5 R39: the frozen domain conversion intentionally erases gate payloads.
     // Retain only the wrapper's diagnostic scope after terminal validation; it
     // never participates in acceptance, build binding, or exit-based verdicts.
@@ -772,6 +774,12 @@ fn harvest_job_with_throttle_fence(
     )
     .map_err(store_error)?;
     crate::crash_point::crash_point(crate::crash_point::CrashPoint::CoreHarvestAfterCommit);
+    crate::experience::record_usage(
+        connection,
+        &job.r#ref,
+        job.input.memory_bundle.as_ref(),
+        experience_usage,
+    );
     if let Some(path) = planner_diagnostic {
         eprintln!(
             "planner 輸出無效：job {} attempt {} path {}",

@@ -1163,7 +1163,12 @@ pub fn ready_binding_eq(job: &Job, ready: &crate::next_step::ReadyJob) -> bool {
         && job.persona == ready.persona
         && job.agent_model == ready.agent_model
         && job.stage_contract_digest == ready.stage_contract_digest
-        && job.input == ready.input
+        // 同案經驗在派工時才附上，只供參考，不影響輸入是否相同。
+        && ready.input
+            == InputManifest {
+                memory_bundle: ready.input.memory_bundle,
+                ..job.input.clone()
+            }
 }
 
 pub fn reconcile_pending_ready(
@@ -1406,6 +1411,24 @@ mod tests {
             child_inputs: BTreeMap::new(),
         }
     }
+    #[test]
+    fn attached_memory_does_not_change_ready_binding() {
+        let mut job = job();
+        let ready = crate::next_step::ReadyJob {
+            stage: job.stage.clone(),
+            persona: job.persona,
+            attempt: 1,
+            agent_model: job.agent_model.clone(),
+            input: job.input.clone(),
+            stage_contract_digest: job.stage_contract_digest,
+            estimated_units: crate::budget::Units(1),
+        };
+        job.input.memory_bundle = Some(Digest([9; 32]));
+        assert!(ready_binding_eq(&job, &ready));
+        job.input.candidate_input = Some(CandidateId::from("other"));
+        assert!(!ready_binding_eq(&job, &ready));
+    }
+
     fn job() -> Job {
         let envelope = RuntimeEnvelope {
             runtime_instance_id: "instance".into(),

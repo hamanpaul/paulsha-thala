@@ -1,9 +1,9 @@
 //! §5 SQLite schema 常數（規格 §5「§5 常數」）。
 //!
-//! `TABLES`／`TRIGGERS` 與 migrations 0001～0008 對應，migration 測試以名稱集合斷言兩者一致。
+//! `TABLES`／`TRIGGERS` 與 migrations 0001～0009 對應，migration 測試以名稱集合斷言兩者一致。
 //! 名稱依 SQL 檔案的出現順序排列。
 
-/// M1～M6 的 95 張表及 0008 的暫停紀錄。`sqlite_sequence` 不在此列。
+/// M1～M6 的 95 張表、0008 的暫停紀錄與 0009 的兩張經驗表。`sqlite_sequence` 不在此列。
 pub const TABLES: &[&str] = &[
     "sequence",
     "specs",
@@ -101,9 +101,11 @@ pub const TABLES: &[&str] = &[
     "scheduling_events",
     "planner_output_diagnostics",
     "pauses",
+    "memory_bundles",
+    "memory_usage",
 ];
 
-/// migrations 0001～0008 所有 `CREATE TRIGGER` 名稱。
+/// migrations 0001～0009 所有 `CREATE TRIGGER` 名稱。
 pub const TRIGGERS: &[&str] = &[
     "specs_immutable",
     "specs_no_delete",
@@ -408,4 +410,8 @@ pub const TRIGGERS: &[&str] = &[
     "scheduling_events_no_delete",
     "pauses_apply_once",
     "pauses_no_delete",
+    "memory_bundles_immutable",
+    "memory_bundles_no_delete",
+    "memory_usage_immutable",
+    "memory_usage_no_delete",
 ];

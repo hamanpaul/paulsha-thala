@@ -33,6 +33,8 @@ thala-ctl exec workflow stats --repo <ID> --since 2027-01-01 --until 2027-01-31
 | `median_tokens` | 每張 claim 輸入、輸出與快取 token 總和的中位數，讀不到用量的 job 不計入 |
 | `median_elapsed_secs` | 從送件到最後一筆決定或 job 結束的中位數，包含等待核准與暫停的時間 |
 
+**同案比較**（`same_issue`）：同一個 issue 第二張以後、已結案的 claim，依有沒有附上[同案經驗](same-issue-experience.md)分開列出首次審查通過與重工，子 claim 不算。`usage` 是 agent 回報每筆經驗的使用情形。
+
 ## 提醒
 
 - `same_workflow`：最近 20 張 claim 都用同一種流程，請確認任務類型有照實填寫。子 claim 不列入。

@@ -26,10 +26,11 @@ fn upgrade_keeps_closed_claims_and_rejects_older_readers_and_writers() {
     };
     drop(open_checked(&path, &old, true).unwrap());
     migrate::migrate(&mut db).unwrap();
+    let latest = migrate::MIGRATIONS.last().unwrap().0;
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
             .unwrap(),
-        8
+        latest
     );
     assert_eq!(
         db.query_row("SELECT count(*) FROM pauses", [], |r| r.get::<_, u64>(0))
@@ -50,10 +51,7 @@ fn upgrade_keeps_closed_claims_and_rejects_older_readers_and_writers() {
     for write in [false, true] {
         assert!(matches!(
             open_checked(&path, &old, write),
-            Err(StoreError::SchemaNewerThanBinary {
-                db: 8,
-                max_known: 7
-            })
+            Err(StoreError::SchemaNewerThanBinary { db, max_known: 7 }) if db == latest
         ));
     }
 }

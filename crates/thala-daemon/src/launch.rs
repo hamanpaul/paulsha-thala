@@ -1494,6 +1494,9 @@ fn launch_one_inner(
             None => prompt.push_str("工作目錄是 job home；本 job 沒有 repo checkout。\n"),
         }
         prompt.push_str("job 可用資源限本 job home、checkout（如有）、上列 skills 及已交付的 inputs；不要讀 host HOME、憑證或 Core 的 repo／狀態。容器的 cargo 使用 image 內建 vendor，已配置 offline；不要連網下載依賴。\n");
+        if let Some(section) = crate::experience::section(connection, job) {
+            insert_before_output(&mut prompt, &section);
+        }
         append_child_outputs_prompt(&mut prompt, &child_outputs);
         append_repack_hint(&mut prompt, leased, stage.persona);
         if stage.persona == thala_domain::persona::Persona::Planner {
@@ -2419,11 +2422,12 @@ fn append_child_outputs_prompt(prompt: &mut String, outputs: &[ChildOutputPrompt
             output.claim, output.name, output.candidate, output.commit
         ));
     }
-    if let Some(output_heading) = prompt.find("\n# Output\n") {
-        prompt.insert_str(output_heading, &section);
-    } else {
-        prompt.push_str(&section);
-    }
+    insert_before_output(prompt, &section);
+}
+
+fn insert_before_output(prompt: &mut String, section: &str) {
+    let position = prompt.find("\n# Output\n").unwrap_or(prompt.len());
+    prompt.insert_str(position, section);
 }
 
 fn reservation_is_open(facts: &ClaimFacts, job: &Job) -> bool {

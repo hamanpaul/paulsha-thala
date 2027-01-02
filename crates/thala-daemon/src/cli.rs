@@ -1653,11 +1653,56 @@ pub(crate) fn inspect_job(
         }
     };
     match reply {
-        MonitorReply::Inspect(view) if text => Ok(render_inspect_text(&view)),
-        MonitorReply::Inspect(view) => json_output(&view),
+        MonitorReply::Inspect(view) => inspect_output(config, &view, text),
         MonitorReply::Error(MonitorError::NotFound) => Err(CliError::Rejected("找不到指定 job")),
         _ => Err(CliError::Store),
     }
+}
+
+/// 附上這個 job 收到的同案經驗，以及 agent 回報的使用情形。
+fn inspect_output(
+    config: &DaemonConfig,
+    view: &thala_domain::projection::InspectView,
+    text: bool,
+) -> Result<String, CliError> {
+    let mut experience = Vec::new();
+    if let thala_domain::projection::InspectView::Job { job, .. } = view {
+        if let Some(bundle) = &job.input.memory_bundle {
+            let connection = read_only_store(config)?;
+            let records = thala_store::facts::load_memory_bundle(&connection, bundle)
+                .map_err(|_| CliError::Store)?
+                .unwrap_or_default();
+            let mut usage = thala_store::facts::load_memory_usage(&connection, &job.r#ref)
+                .map_err(|_| CliError::Store)?;
+            experience = (1..)
+                .zip(records)
+                .map(|(item, record)| (record, usage.remove(&item)))
+                .collect();
+        }
+    }
+    if text {
+        let mut out = render_inspect_text(view);
+        for (index, (record, usage)) in experience.iter().enumerate() {
+            out.push_str(&format!(
+                "\n同案經驗 {}（{}，claim {}，來源 {}）：{}",
+                index + 1,
+                usage.map_or("未回報", workflow::usage_name),
+                record.claim,
+                record.source,
+                record.text
+            ));
+        }
+        return Ok(out);
+    }
+    if experience.is_empty() {
+        return json_output(view);
+    }
+    let mut value = serde_json::to_value(view).map_err(|_| CliError::Store)?;
+    value["experience"] = experience
+        .iter()
+        .map(|(record, usage)| serde_json::json!({"record": record, "usage": usage}))
+        .collect();
+    json_output(&value)
 }
 
 fn render_inspect_text(view: &thala_domain::projection::InspectView) -> String {

@@ -11,6 +11,7 @@ pub mod closure;
 pub mod decision;
 pub mod digest;
 pub mod evidence;
+pub mod experience;
 pub mod facts;
 pub mod forge;
 pub mod gate;

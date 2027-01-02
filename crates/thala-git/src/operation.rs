@@ -411,6 +411,7 @@ impl GitCli {
         Ok(false)
     }
 
+    /// 只看 `merge`。`-text` 只是不轉換行尾，Git 仍照文字合併並產生衝突標記。
     fn conflict_has_non_text_attributes(
         &self,
         target: &CommitId,
@@ -437,7 +438,6 @@ impl GitCli {
                 OsString::from("--cached"),
                 OsString::from("-z"),
                 OsString::from("merge"),
-                OsString::from("text"),
                 OsString::from("--"),
                 OsString::from(file),
             ],
@@ -450,7 +450,6 @@ impl GitCli {
                     OsString::from("--cached"),
                     OsString::from("-z"),
                     OsString::from("merge"),
-                    OsString::from("text"),
                     OsString::from("--"),
                     OsString::from(file),
                 ],
@@ -463,13 +462,7 @@ impl GitCli {
             .filter(|field| !field.is_empty())
             .collect::<Vec<_>>();
         for attributes in fields.chunks_exact(3) {
-            let attribute = std::str::from_utf8(attributes[1])
-                .map_err(|error| GitCliError::Parse(format!("check-attr attribute: {error}")))?;
-            let value = std::str::from_utf8(attributes[2])
-                .map_err(|error| GitCliError::Parse(format!("check-attr value: {error}")))?;
-            if (attribute == "merge" && matches!(value, "binary" | "unset"))
-                || (attribute == "text" && value == "unset")
-            {
+            if matches!(attributes[2], b"binary" | b"unset") {
                 return Ok(true);
             }
         }
@@ -1741,6 +1734,42 @@ mod tests {
     #[test]
     fn wp10_r16_input_side_nul_is_binary_in_bare_layout() {
         assert_conflict_sentinel(&conflict_preview_fixture(true, true));
+    }
+
+    /// 固定行尾的檔案會設 `-text`。Git 照文字合併，範圍就是標記所在的行。
+    #[test]
+    fn minus_text_conflict_keeps_its_marker_range() {
+        let fixture = crate::fixture::RepoFixture::init(false);
+        fixture.commit_file(
+            ".gitattributes",
+            b"marker.txt -text\n",
+            "fixed line endings",
+        );
+        let base = fixture.commit_file("marker.txt", b"1\r\nbase\r\n3\r\n", "base file");
+        assert!(git(
+            fixture.dir.path(),
+            &["switch", "--quiet", "-c", "source", base.as_ref()],
+        )
+        .status
+        .success());
+        let source = fixture.commit_file("marker.txt", b"1\r\nsource\r\n3\r\n", "source");
+        assert!(git(fixture.dir.path(), &["switch", "--quiet", "main"])
+            .status
+            .success());
+        let target = fixture.commit_file("marker.txt", b"1\r\ntarget\r\n3\r\n", "target");
+
+        let (_, conflict) = fixture
+            .cli
+            .form_ship_candidate_preview_with_conflicts(&source, &target)
+            .expect("preview a text conflict");
+        assert_eq!(
+            conflict.expect("Git reports a conflict").hunks,
+            vec![ConflictHunk {
+                file: "marker.txt".into(),
+                start: 2,
+                end: 6,
+            }]
+        );
     }
 
     #[test]

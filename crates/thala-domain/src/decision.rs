@@ -42,6 +42,11 @@ pub enum DecisionKind {
     Reject {
         reason: NonEmptyString,
     },
+    /// 主 agent 駁回一份衝突解法，交回 builder 重解。資料庫的 kind 欄位沿用 `reject`。
+    ConflictResolutionRejected {
+        resolution: CandidateId,
+        reason: NonEmptyString,
+    },
     SpecAdopted {
         spec: SpecVersionRef,
         derived_from: Option<CandidateId>,
@@ -189,8 +194,16 @@ pub fn decision_for_answer(
 ) -> Result<DecisionKind, AnswerError> {
     use crate::next_step::Question as Q;
     if let AnswerRecord::Reject { reason } = answer {
-        return Ok(DecisionKind::Reject {
-            reason: reason.clone(),
+        let reason = reason.clone();
+        return Ok(match question {
+            Q::ConflictScopeNeedsApproval {
+                resolution_candidate,
+                ..
+            } => DecisionKind::ConflictResolutionRejected {
+                resolution: resolution_candidate.clone(),
+                reason,
+            },
+            _ => DecisionKind::Reject { reason },
         });
     }
     match (question, answer) {

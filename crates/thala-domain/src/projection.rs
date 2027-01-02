@@ -12,8 +12,8 @@ use crate::ids::{
 };
 use crate::job::{Job, JobIsolation, JobRef, JobResult, LaunchRefusal, RuntimeRecord};
 use crate::next_step::{
-    self, BlockedReason, CriterionVerdict, GitOperationIntent, NextAction, NextStep, Question,
-    WaitingCondition,
+    self, BlockedReason, CriterionVerdict, Diagnostic, GitOperationIntent, NextAction, NextStep,
+    Question, WaitingCondition,
 };
 use crate::resource::AvailabilityDecision;
 use crate::spec::Spec;
@@ -423,6 +423,28 @@ pub fn derived_view_for(
         .collect();
     let mut rendered = next_step_view(step);
     for (action, label) in step.actions().iter().zip(&mut rendered.actions) {
+        if matches!(
+            action,
+            NextAction::AskMainAgent(Question::ConflictScopeNeedsApproval { .. })
+        ) {
+            if let Some(file) = step
+                .diagnostics
+                .iter()
+                .find_map(|diagnostic| match diagnostic {
+                    Diagnostic::ResourcePolicy(message) => {
+                        message.strip_prefix(next_step::RESOLUTION_OUTSIDE_HUNKS)
+                    }
+                    _ => None,
+                })
+            {
+                label.push_str(&format!(
+                    "。解法改到衝突範圍以外，或該檔無法比對範圍：{file}"
+                ));
+            }
+            label.push_str(
+                "。核准後以這份解法重新形成 ship candidate 並跑 gate，駁回則由 builder 依理由重解",
+            );
+        }
         if matches!(action, NextAction::AskMainAgent(Question::SplitPlan { .. })) {
             if let Some((plan, _)) = crate::next_step::plan_review::latest_output(facts) {
                 if crate::next_step::plan_review::sizing_child_gap(facts, &plan)

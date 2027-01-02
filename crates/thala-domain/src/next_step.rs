@@ -2083,6 +2083,10 @@ pub enum Diagnostic {
     },
 }
 
+/// 解法改到衝突範圍以外，或沒有範圍可以比對。後面接第一個檔名。
+pub(crate) const RESOLUTION_OUTSIDE_HUNKS: &str =
+    "conflict resolution changes content outside the original hunks: ";
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 enum DiagnosticWire {
@@ -5298,6 +5302,28 @@ fn find_producers_inner(
                 diagnostics,
             );
         };
+        if conflict_resolution_rejection(facts, resolution).is_some() {
+            if let Some(stage) = builder_stage(plan) {
+                producers.push(Producer::Stage {
+                    stage: stage.id.clone(),
+                    input: StageInput::ShipCandidate,
+                    reason: resolution
+                        .accepted
+                        .as_ref()
+                        .and_then(|accepted| accepted.by_job.clone())
+                        .map_or(ProduceReason::Initial, |failed_attempt| {
+                            ProduceReason::SemanticRepair { failed_attempt }
+                        }),
+                });
+            }
+            return (
+                producers,
+                queue_event,
+                derived_approval,
+                judgments,
+                diagnostics,
+            );
+        }
         let Some(resolved_tree) = (match &resolution.identity {
             CandidateIdentity::Git { tree, .. } => Some(tree),
             CandidateIdentity::Blob { .. } => None,
@@ -5305,7 +5331,15 @@ fn find_producers_inner(
             diagnostics.push(Diagnostic::ResourcePolicy(
                 "conflict resolution candidate has no Git tree".into(),
             ));
-            producers.push(Producer::Ask(Question::FinalApproval(ship.id.clone())));
+            ask_or_form_resolution(
+                facts,
+                reconciled,
+                git,
+                ship,
+                resolution,
+                &mut producers,
+                &mut diagnostics,
+            );
             return (
                 producers,
                 queue_event,
@@ -5320,7 +5354,15 @@ fn find_producers_inner(
                 diagnostics.push(Diagnostic::ResourcePolicy(format!(
                     "conflict resolution diff failed: {error}"
                 )));
-                producers.push(Producer::Ask(Question::FinalApproval(ship.id.clone())));
+                ask_or_form_resolution(
+                    facts,
+                    reconciled,
+                    git,
+                    ship,
+                    resolution,
+                    &mut producers,
+                    &mut diagnostics,
+                );
                 return (
                     producers,
                     queue_event,
@@ -5331,11 +5373,20 @@ fn find_producers_inner(
             }
         };
         match resolution_within_hunks(&resolution_diff, &conflict.hunks) {
-            ResolutionSurface::OutsideHunks { .. } => {
-                diagnostics.push(Diagnostic::ResourcePolicy(
-                    "conflict resolution changes content outside the original hunks".into(),
-                ));
-                producers.push(Producer::Ask(Question::FinalApproval(ship.id.clone())));
+            ResolutionSurface::OutsideHunks { first_violation } => {
+                diagnostics.push(Diagnostic::ResourcePolicy(format!(
+                    "{RESOLUTION_OUTSIDE_HUNKS}{:?}",
+                    first_violation.file
+                )));
+                ask_or_form_resolution(
+                    facts,
+                    reconciled,
+                    git,
+                    ship,
+                    resolution,
+                    &mut producers,
+                    &mut diagnostics,
+                );
                 return (
                     producers,
                     queue_event,
@@ -5360,7 +5411,15 @@ fn find_producers_inner(
                 diagnostics.push(Diagnostic::ResourcePolicy(
                     "conflict resolution reviewer stage is missing".into(),
                 ));
-                producers.push(Producer::Ask(Question::FinalApproval(ship.id.clone())));
+                ask_or_form_resolution(
+                    facts,
+                    reconciled,
+                    git,
+                    ship,
+                    resolution,
+                    &mut producers,
+                    &mut diagnostics,
+                );
             }
             return (
                 producers,
@@ -5396,15 +5455,15 @@ fn find_producers_inner(
         }
 
         if conflict_scope_final_approval_matches(facts, ship, resolution) {
-            match form_ship_producer(facts, reconciled, git, &resolution.id) {
-                Ok(producer) => producers.push(producer),
-                Err(unavailable) => note_ship_source_unavailable(
-                    unavailable,
-                    "conflict resolution candidate commit is unavailable",
-                    &mut producers,
-                    &mut diagnostics,
-                ),
-            }
+            ask_or_form_resolution(
+                facts,
+                reconciled,
+                git,
+                ship,
+                resolution,
+                &mut producers,
+                &mut diagnostics,
+            );
             return (
                 producers,
                 queue_event,
@@ -9786,9 +9845,12 @@ fn input_manifest(
             .find(|child| &child.name == name)
             .and_then(|child| child.terminal_candidate.clone()),
         StageInput::Spec => None,
-        StageInput::CurrentCandidate | StageInput::ShipCandidate => {
-            reconciled.current_source.clone()
-        }
+        // 重解衝突也從原 candidate 開始，和 expected_build、lineage 一致，否則產出不會被收下。
+        StageInput::ShipCandidate => match &reconciled.active_ship {
+            Some(ship) if ship.conflict.is_some() => Some(ship.source.clone()),
+            _ => reconciled.current_source.clone(),
+        },
+        StageInput::CurrentCandidate => reconciled.current_source.clone(),
     };
     let ship_candidate_input = if matches!(stage_input, StageInput::ShipCandidate) {
         reconciled.active_ship.as_ref().map(|ship| ship.id.clone())
@@ -10740,6 +10802,53 @@ fn latest_ship_for_current_source(
         })
         .max_by(|left, right| (left.created_seq, &left.id).cmp(&(right.created_seq, &right.id)))
         .cloned()
+}
+
+/// 不能由判斷服務沿用核准的解法，由主 agent 直接核准。核准過的就用它重建 ship candidate。
+fn ask_or_form_resolution(
+    facts: &ClaimFacts,
+    reconciled: &Reconciled,
+    git: &dyn GitHistoryPort,
+    ship: &ShipCandidate,
+    resolution: &Candidate,
+    producers: &mut Vec<Producer>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    if !conflict_scope_final_approval_matches(facts, ship, resolution) {
+        producers.push(Producer::Ask(Question::ConflictScopeNeedsApproval {
+            ship_candidate_id: ship.id.clone(),
+            resolution_candidate: resolution.id.clone(),
+        }));
+        return;
+    }
+    match form_ship_producer(facts, reconciled, git, &resolution.id) {
+        Ok(producer) => producers.push(producer),
+        Err(unavailable) => note_ship_source_unavailable(
+            unavailable,
+            "conflict resolution candidate commit is unavailable",
+            producers,
+            diagnostics,
+        ),
+    }
+}
+
+/// 主 agent 駁回這份解法的理由。
+pub fn conflict_resolution_rejection<'a>(
+    facts: &'a ClaimFacts,
+    resolution: &Candidate,
+) -> Option<&'a crate::ids::NonEmptyString> {
+    facts
+        .decisions
+        .iter()
+        .find_map(|decision| match &decision.kind {
+            DecisionKind::ConflictResolutionRejected {
+                resolution: rejected,
+                reason,
+            } if decision.claim.as_ref() == Some(&facts.claim.id) && *rejected == resolution.id => {
+                Some(reason)
+            }
+            _ => None,
+        })
 }
 
 fn conflict_scope_final_approval_matches(

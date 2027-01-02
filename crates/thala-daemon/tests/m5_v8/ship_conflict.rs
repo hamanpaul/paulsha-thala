@@ -1631,3 +1631,235 @@ fn m5_v8_ship_conflict_unchanged_block_offers_no_answer_and_revision_reopens() {
         facts.decisions
     );
 }
+
+/// 以 `content` 解決 `CHANGELOG.md` 的衝突並提交。
+fn resolving_script(content: &str) -> String {
+    format!(
+        r#"#!/bin/sh
+set -eu
+exec 2> "$HOME/builder.stderr"
+cat > "$HOME/builder-input.txt"
+target="$(sed -n 's/^target tip commit: `\([^`]*\)`$/\1/p' "$HOME/builder-input.txt")"
+git merge --no-commit "$target" || git rev-parse -q --verify MERGE_HEAD >/dev/null
+printf '{content}' > CHANGELOG.md
+git add CHANGELOG.md
+git commit -m 'resolve target conflict'
+mkdir -p "$HOME/.codex/sessions"
+printf '%s\n' '{{"type":"turn_context","payload":{{"model":"gpt-6-luna"}}}}' > "$HOME/.codex/sessions/rollout-m8-conflict.jsonl"
+printf '%s\n' '{{"type":"thread.started","thread_id":"m8-conflict"}}'
+printf '{{"summary":"resolved target conflict"}}' > "$HOME/payload.json"
+"#
+    )
+}
+
+/// 其餘 job 一律通過，推進到 `done` 成立。
+fn advance(
+    flow: &mut ConflictFixture,
+    what: &str,
+    done: impl Fn(&ClaimFacts, &thala_domain::projection::DerivedViewRecord) -> bool,
+) {
+    for _ in 0..32 {
+        tick(
+            &flow.connection,
+            &flow.config,
+            &mut flow.repo,
+            &mut flow.tips,
+        );
+        let facts = load(&flow.connection, &flow.claim);
+        let view = thala_store::facts::load_derived_view(&flow.connection, &flow.claim.claim.id)
+            .unwrap()
+            .expect("derived view");
+        if done(&facts, &view) {
+            return;
+        }
+        for job in facts.jobs.iter().filter(|job| {
+            job.current
+                && matches!(job.state, JobState::Ready)
+                && job.persona != thala_domain::persona::Persona::Builder
+        }) {
+            harvest_pass(&flow.connection, &flow.claim, job);
+        }
+    }
+    let facts = load(&flow.connection, &flow.claim);
+    panic!(
+        "{what} 沒有發生；actions={:?}；jobs={:?}",
+        thala_store::facts::load_derived_view(&flow.connection, &flow.claim.claim.id)
+            .unwrap()
+            .map(|view| view.rendered.actions),
+        facts
+            .jobs
+            .iter()
+            .map(|job| (&job.r#ref, &job.stage, &job.state))
+            .collect::<Vec<_>>()
+    );
+}
+
+/// 推進到主 agent 被問到這次的衝突解法，回傳問題與顯示的說明。
+fn resolution_question(
+    flow: &mut ConflictFixture,
+    resolution: &thala_domain::ids::CandidateId,
+) -> (thala_domain::next_step::Question, String) {
+    let question = thala_domain::next_step::Question::ConflictScopeNeedsApproval {
+        ship_candidate_id: flow.ship.id.clone(),
+        resolution_candidate: resolution.clone(),
+    };
+    advance(flow, "衝突解法的提問", |_, view| {
+        view.questions == [question.clone()]
+    });
+    let view = thala_store::facts::load_derived_view(&flow.connection, &flow.claim.claim.id)
+        .unwrap()
+        .unwrap();
+    (question, view.rendered.actions.join("\n"))
+}
+
+/// 送出回答，由下一輪 Core 套用，回傳結果。
+fn answer(
+    flow: &mut ConflictFixture,
+    question: &thala_domain::next_step::Question,
+    answer: AnswerRecord,
+) -> String {
+    let request = thala_store::write::request_answer(
+        &flow.connection,
+        &thala_domain::decision::AnswerRequest {
+            claim: flow.claim.claim.id.clone(),
+            question: question.clone(),
+            answer,
+            origin: DecisionOrigin::MainAgentCli,
+        },
+    )
+    .unwrap();
+    tick(
+        &flow.connection,
+        &flow.config,
+        &mut flow.repo,
+        &mut flow.tips,
+    );
+    flow.connection
+        .query_row(
+            "SELECT outcome FROM answer_requests WHERE request_id = ?1",
+            [&request],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+/// 核准一次就以這份解法重新形成 ship candidate 並派出 gate，不再問同一題。
+fn approve_and_reach_integration(
+    flow: &mut ConflictFixture,
+    question: &thala_domain::next_step::Question,
+    resolution: &thala_domain::ids::CandidateId,
+) {
+    assert_eq!(answer(flow, question, AnswerRecord::Approve), "applied");
+    advance(
+        flow,
+        "以解法形成的 ship candidate 跑 gate",
+        |facts, view| {
+            assert!(view.questions.is_empty(), "{:?}", view.rendered.actions);
+            facts.ship_candidates.iter().any(|ship| {
+                ship.source == *resolution
+                    && ship.conflict.is_none()
+                    && facts.jobs.iter().any(|job| {
+                        job.current && job.input.ship_candidate_input.as_ref() == Some(&ship.id)
+                    })
+            })
+        },
+    );
+}
+
+fn setup_unmergeable_conflict() -> ConflictFixture {
+    setup_conflict_with_files(
+        &[
+            (".gitattributes", b"CHANGELOG.md -merge\n"),
+            ("CHANGELOG.md", b"one\nbase\nthree\n"),
+        ],
+        &[("CHANGELOG.md", b"one\nfrom-a\nthree\n")],
+        &[
+            ("m8-only.txt", b"only in b\n"),
+            ("CHANGELOG.md", b"one\nfrom-b\nthree\n"),
+        ],
+        "CHANGELOG.md",
+        |_| {},
+    )
+}
+
+/// Git 不做文字合併的檔案沒有範圍可比對。駁回時由 builder 依理由重解，核准後繼續合併。
+#[test]
+fn m8_conflict_without_ranges_can_be_rejected_then_approved() {
+    let mut flow = setup_unmergeable_conflict();
+    assert!(flow.ship.conflict.as_ref().unwrap().hunks[0].start == 0);
+    let (builder, prompt) =
+        launch_fake_builder(&flow, &resolving_script("one\\nonly-b\\nthree\\n"));
+    assert!(!prompt.contains("駁回"), "{prompt}");
+    collect_launched_builder(&flow, &builder);
+    let first = resolution_candidate(&flow).id;
+    let (question, label) = resolution_question(&mut flow, &first);
+    assert!(label.contains("無法比對範圍"), "{label}");
+    assert!(label.contains("CHANGELOG.md"), "{label}");
+
+    let reason = "漏掉 A 的內容";
+    let rejected = answer(
+        &mut flow,
+        &question,
+        AnswerRecord::Reject {
+            reason: NonEmptyString::new(reason).unwrap(),
+        },
+    );
+    assert_eq!(rejected, "applied");
+    assert!(load(&flow.connection, &flow.claim).claim.closure.is_none());
+    let ship = flow.ship.id.clone();
+    advance(&mut flow, "駁回後重派 builder", |facts, view| {
+        assert!(view.questions.is_empty(), "{:?}", view.rendered.actions);
+        facts.jobs.iter().any(|job| {
+            job.current
+                && matches!(job.state, JobState::Ready)
+                && job.input.ship_candidate_input.as_ref() == Some(&ship)
+        })
+    });
+
+    let (builder, prompt) =
+        launch_fake_builder(&flow, &resolving_script("one\\nfrom-a-and-b\\nthree\\n"));
+    assert!(prompt.contains(reason), "{prompt}");
+    collect_launched_builder(&flow, &builder);
+    let second = load(&flow.connection, &flow.claim)
+        .candidates
+        .iter()
+        .filter(|candidate| {
+            matches!(
+                candidate.lineage.origin,
+                CandidateOrigin::ConflictResolution { .. }
+            )
+        })
+        .map(|candidate| candidate.id.clone())
+        .find(|candidate| *candidate != first)
+        .expect("第二份解法");
+    let (current, _) = resolution_question(&mut flow, &second);
+    // 對舊解法的核准不得套用到新的解法。
+    assert_eq!(
+        answer(&mut flow, &question, AnswerRecord::Approve),
+        "answer_not_applicable"
+    );
+    approve_and_reach_integration(&mut flow, &current, &second);
+}
+
+/// 解法改到衝突範圍以外，核准後也能繼續。
+#[test]
+fn m8_conflict_resolution_outside_ranges_continues_after_approval() {
+    let lines = |second: &str| format!("one\n{second}\n3\n4\n5\n6\n7\n8\nlast\n").into_bytes();
+    let (base, a, b) = (lines("base"), lines("from-a"), lines("from-b"));
+    let mut flow = setup_conflict_with_files(
+        &[("CHANGELOG.md", &base)],
+        &[("CHANGELOG.md", &a)],
+        &[("m8-only.txt", b"only in b\n"), ("CHANGELOG.md", &b)],
+        "CHANGELOG.md",
+        |_| {},
+    );
+    let (builder, _) = launch_fake_builder(
+        &flow,
+        &resolving_script("one\\nfrom-a-and-b\\n3\\n4\\n5\\n6\\n7\\n8\\nchanged\\n"),
+    );
+    collect_launched_builder(&flow, &builder);
+    let resolution = resolution_candidate(&flow).id;
+    let (question, label) = resolution_question(&mut flow, &resolution);
+    assert!(label.contains("衝突範圍以外"), "{label}");
+    approve_and_reach_integration(&mut flow, &question, &resolution);
+}

@@ -88,6 +88,21 @@ thala submit --revise-spec ID --file spec.json
 
 意見與 spec 衝突時請用 `ruling` 寫明作法，否則 builder 收到同一則意見，會再次回報同樣的衝突。`FindingDisposition` 與 `ApproveSpecChange` 的問題也接受這三種答案。同一項意見以最後一次回答為準。裁定不改變 spec、授權、模型與上限，reviewer 仍依驗收標準獨立審查。答案檔有不認得的欄位時會拒絕，並指出是哪一個。
 
+## 核准或駁回衝突解法
+
+claim 輪到合併時若與 target 衝突，builder 會先解決。遇到下列情形會問你是否接受這份解法，問題附上解法的 candidate。核准不取代審查與 gate，合併前仍要滿足全部驗收標準：
+
+- 判斷服務未啟用，或無法確認只解決了衝突。
+- 解法改到衝突範圍以外。
+- 該檔無法比對範圍，例如二進位檔，或設定了 `-merge`、`binary` 屬性。只設 `-text` 的檔案照一般文字檔處理。
+
+| 答案 | 結果 |
+|---|---|
+| `approve` | 用這份解法重新形成 ship candidate，再跑 gate |
+| `{"reject":{"reason":"漏掉 target 新增的欄位"}}` | claim 不會結案。builder 依理由從原 candidate 重新解決衝突 |
+
+核准只對這一份解法有效，之後有新的解法會再問一次。
+
 ## 裁決隔離事故
 
 1. 用 `thala trial isolation list` 找出 `resolution` 為 `null` 的事故。核對 claim、job、attempt 及事故原因，記下 `incident`。保留現場直到完成檢查。

@@ -1841,6 +1841,21 @@ fn m8_conflict_without_ranges_can_be_rejected_then_approved() {
     approve_and_reach_integration(&mut flow, &current, &second);
 }
 
+/// 解法落在衝突範圍內、但沒有判斷服務時，提問也要說明原因與檔名。
+#[test]
+fn m8_conflict_question_explains_why_it_is_asked() {
+    let mut flow = setup_conflict();
+    let (builder, _) =
+        launch_fake_builder(&flow, &resolving_script("one\\nfrom-a-and-b\\nthree\\n"));
+    collect_launched_builder(&flow, &builder);
+    let resolution = resolution_candidate(&flow).id;
+    let (_, label) = resolution_question(&mut flow, &resolution);
+    assert!(
+        label.contains("衝突檔案：\"CHANGELOG.md\"") && label.contains("判斷服務未啟用"),
+        "{label}"
+    );
+}
+
 /// 解法改到衝突範圍以外，核准後也能繼續。
 #[test]
 fn m8_conflict_resolution_outside_ranges_continues_after_approval() {

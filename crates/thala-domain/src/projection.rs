@@ -19,7 +19,7 @@ use crate::resource::AvailabilityDecision;
 use crate::spec::Spec;
 use crate::workflow::{ComparisonSchedule, KindParams, Workflow, WorkflowIdentity, WorkflowKind};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -423,27 +423,12 @@ pub fn derived_view_for(
         .collect();
     let mut rendered = next_step_view(step);
     for (action, label) in step.actions().iter().zip(&mut rendered.actions) {
-        if matches!(
-            action,
-            NextAction::AskMainAgent(Question::ConflictScopeNeedsApproval { .. })
-        ) {
-            if let Some(file) = step
-                .diagnostics
-                .iter()
-                .find_map(|diagnostic| match diagnostic {
-                    Diagnostic::ResourcePolicy(message) => {
-                        message.strip_prefix(next_step::RESOLUTION_OUTSIDE_HUNKS)
-                    }
-                    _ => None,
-                })
-            {
-                label.push_str(&format!(
-                    "。解法改到衝突範圍以外，或該檔無法比對範圍：{file}"
-                ));
-            }
-            label.push_str(
-                "。核准後以這份解法重新形成 ship candidate 並跑 gate，駁回則由 builder 依理由重解",
-            );
+        if let NextAction::AskMainAgent(Question::ConflictScopeNeedsApproval {
+            ship_candidate_id,
+            ..
+        }) = action
+        {
+            label.push_str(&conflict_approval_detail(step, facts, ship_candidate_id));
         }
         if matches!(action, NextAction::AskMainAgent(Question::SplitPlan { .. })) {
             if let Some((plan, _)) = crate::next_step::plan_review::latest_output(facts) {
@@ -1319,6 +1304,49 @@ fn producer_complete(
             })
         }
     }
+}
+
+/// 為什麼要主 agent 核准這份衝突解法、涉及哪些檔案，以及兩種回答的結果。
+fn conflict_approval_detail(
+    step: &NextStep,
+    facts: &ClaimFacts,
+    ship: &crate::ids::ShipCandidateId,
+) -> String {
+    let files = facts
+        .ship_candidates
+        .iter()
+        .find(|candidate| candidate.id == *ship)
+        .and_then(|candidate| candidate.conflict.as_ref())
+        .map(|conflict| {
+            conflict
+                .hunks
+                .iter()
+                .map(|hunk| format!("{:?}", hunk.file))
+                .collect::<BTreeSet<_>>()
+        })
+        .unwrap_or_default();
+    let outside = step
+        .diagnostics
+        .iter()
+        .find_map(|diagnostic| match diagnostic {
+            Diagnostic::ResourcePolicy(message) => {
+                message.strip_prefix(next_step::RESOLUTION_OUTSIDE_HUNKS)
+            }
+            _ => None,
+        });
+    let reason = if let Some(file) = outside {
+        format!("解法改到衝突範圍以外，或該檔無法比對範圍：{file}")
+    } else if step.trace.judgments.iter().any(|judgment| {
+        judgment.request.point == crate::judgment::JudgmentPoint::ConflictResolutionScope
+    }) {
+        "判斷服務未啟用，或無法確認只解決了衝突".into()
+    } else {
+        "無法比對衝突範圍，或 plan 沒有審查階段".into()
+    };
+    format!(
+        "。衝突檔案：{}。原因：{reason}。核准後以這份解法重新形成 ship candidate 並跑 gate，駁回則由 builder 依理由重解",
+        files.into_iter().collect::<Vec<_>>().join("、")
+    )
 }
 
 fn action_label(action: &NextAction) -> String {

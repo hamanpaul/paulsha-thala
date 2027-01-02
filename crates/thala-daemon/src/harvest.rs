@@ -763,6 +763,13 @@ fn harvest_job_with_throttle_fence(
         quota,
         quality: quality_record,
     };
+    // 在收取的交易之前寫入，當機後重新收取也不會漏記。同一筆只記第一次。
+    crate::experience::record_usage(
+        connection,
+        &job.r#ref,
+        job.input.memory_bundle.as_ref(),
+        experience_usage,
+    );
     thala_store::write::harvest_job_result_with_diagnostic(
         connection,
         &record,
@@ -774,12 +781,6 @@ fn harvest_job_with_throttle_fence(
     )
     .map_err(store_error)?;
     crate::crash_point::crash_point(crate::crash_point::CrashPoint::CoreHarvestAfterCommit);
-    crate::experience::record_usage(
-        connection,
-        &job.r#ref,
-        job.input.memory_bundle.as_ref(),
-        experience_usage,
-    );
     if let Some(path) = planner_diagnostic {
         eprintln!(
             "planner 輸出無效：job {} attempt {} path {}",

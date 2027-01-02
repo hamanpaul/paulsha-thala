@@ -470,6 +470,18 @@ fn second_claim_of_an_issue_receives_earlier_experience() {
     }
 
     site.submit_again("m8-second");
+    // 使用回報必須比收取結果先寫入，否則收取後當機就永遠漏記。
+    site.connection
+        .execute_batch(
+            "CREATE TRIGGER usage_before_result BEFORE INSERT ON job_results WHEN EXISTS (
+                 SELECT 1 FROM jobs j WHERE j.job_id = NEW.job_id AND j.attempt = NEW.attempt
+                   AND j.persona IN ('planner', 'builder')
+                   AND json_extract(j.input_manifest_json, '$.memory_bundle') IS NOT NULL)
+               AND NOT EXISTS (SELECT 1 FROM memory_usage u
+                   WHERE u.job_id = NEW.job_id AND u.attempt = NEW.attempt)
+             BEGIN SELECT RAISE(ABORT, '使用回報晚於結果'); END;",
+        )
+        .unwrap();
     let second = site.drive(
         vec![
             with_usage(

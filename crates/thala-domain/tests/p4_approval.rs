@@ -483,10 +483,10 @@ fn p4_resolution_surface_outside_hunks_reapproval_no_jev() {
     let conflict = conflict_fixture(resolution, EvidenceVerdict::Pass);
     let derivation = assert_paths(&conflict.facts, &conflict.git, &JudgmentStub::unavailable());
     let step = continue_step(&derivation);
-    assert!(step
-        .actions()
-        .iter()
-        .any(|action| matches!(action, NextAction::AskMainAgent(Question::FinalApproval(_)))));
+    assert!(step.actions().iter().any(|action| matches!(
+        action,
+        NextAction::AskMainAgent(Question::ConflictScopeNeedsApproval { .. })
+    )));
     assert!(step.trace.judgments.is_empty());
 }
 
@@ -525,10 +525,10 @@ fn p4_resolution_surface_overlapping_region() {
         ResolutionSurface::OutsideHunks { first_violation }
             if first_violation == resolution.regions[0]
     ));
-    assert!(step
-        .actions()
-        .iter()
-        .any(|action| matches!(action, NextAction::AskMainAgent(Question::FinalApproval(_)))));
+    assert!(step.actions().iter().any(|action| matches!(
+        action,
+        NextAction::AskMainAgent(Question::ConflictScopeNeedsApproval { .. })
+    )));
     assert!(step.trace.judgments.is_empty());
 }
 
@@ -568,7 +568,10 @@ fn p4_resolution_surface_cross_file() {
     let step = continue_step(&derivation);
     assert!(step.actions().iter().any(|action| matches!(
         action,
-        NextAction::AskMainAgent(Question::FinalApproval(ship))
+        NextAction::AskMainAgent(Question::ConflictScopeNeedsApproval {
+            ship_candidate_id: ship,
+            ..
+        })
             if ship == &conflict.facts.ship_candidates[0].id
     )));
     assert!(step.trace.judgments.is_empty());

@@ -3879,7 +3879,10 @@ mod tests {
         let step = continue_step("outside-hunk resolution", &facts);
         assert!(step.actions().iter().any(|action| matches!(
             action,
-            NextAction::AskMainAgent(Question::FinalApproval(id)) if id == &ship_id
+            NextAction::AskMainAgent(Question::ConflictScopeNeedsApproval {
+                ship_candidate_id: id,
+                ..
+            }) if id == &ship_id
         )));
         assert!(step.trace.judgments.is_empty());
         assert!(step.diagnostics.iter().any(|diagnostic| matches!(

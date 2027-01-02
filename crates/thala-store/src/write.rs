@@ -7894,9 +7894,10 @@ fn insert_decision_with_origin_tx(
     decision: &Decision,
     origin: Option<&str>,
 ) -> Result<(), StoreError> {
-    // 附說明的裁定仍是 finding 處置，沿用既有 kind，不需更新 schema。
+    // 附說明的裁定仍是 finding 處置，駁回衝突解法仍是駁回。沿用既有 kind，不需更新 schema。
     let kind = match &decision.kind {
         DecisionKind::FindingRuling(_) => "finding_disposition_override".to_owned(),
+        DecisionKind::ConflictResolutionRejected { .. } => "reject".to_owned(),
         kind => enum_tag(kind)?,
     };
     let (
@@ -7977,6 +7978,9 @@ fn insert_decision_with_origin_tx(
     bump_sequence(tx, decision.seq)?;
     let content = match &decision.kind {
         DecisionKind::Reject { reason } => json(&serde_json::json!({"reason": reason.as_str()}))?,
+        DecisionKind::ConflictResolutionRejected { resolution, reason } => {
+            json(&serde_json::json!({"reason": reason.as_str(), "resolution": resolution}))?
+        }
         _ => json(&decision.kind)?,
     };
     witness_bump(tx, "decisions", tx.execute(

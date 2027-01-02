@@ -116,10 +116,15 @@ fn reject_decision(value: serde_json::Value) -> serde_json::Result<DecisionKind>
     enum Content {
         Reject {
             reason: thala_domain::ids::NonEmptyString,
+            #[serde(default)]
+            resolution: Option<CandidateId>,
         },
     }
-    let Content::Reject { reason } = serde_json::from_value(value)?;
-    Ok(DecisionKind::Reject { reason })
+    let Content::Reject { reason, resolution } = serde_json::from_value(value)?;
+    Ok(match resolution {
+        Some(resolution) => DecisionKind::ConflictResolutionRejected { resolution, reason },
+        None => DecisionKind::Reject { reason },
+    })
 }
 
 fn decode_reject<T: DeserializeOwned>(

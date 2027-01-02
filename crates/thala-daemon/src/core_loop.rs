@@ -8393,9 +8393,12 @@ mod tests {
         assert!(
             step.actions().iter().any(|action| matches!(
                 action,
-                NextAction::AskMainAgent(Question::FinalApproval(id)) if id == &ship.id
+                NextAction::AskMainAgent(Question::ConflictScopeNeedsApproval {
+                    ship_candidate_id: id,
+                    ..
+                }) if id == &ship.id
             )),
-            "unreconstructed conflict must fail closed to FinalApproval: {step:#?}"
+            "unreconstructed conflict must fail closed to the main agent: {step:#?}"
         );
         assert!(
             step.diagnostics.iter().any(|diagnostic| matches!(

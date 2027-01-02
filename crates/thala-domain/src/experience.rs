@@ -84,9 +84,9 @@ pub fn select(
     records.retain(|record| seen.insert(record.text.clone()));
     records.truncate(MAX_RECORDS);
     for record in &mut records {
-        if let Some((end, _)) = record.text.char_indices().nth(MAX_CHARS) {
-            record.text.truncate(end);
-            record.text.push('…');
+        if record.text.chars().nth(MAX_CHARS).is_some() {
+            let kept: String = record.text.chars().take(MAX_CHARS - 1).collect();
+            record.text = kept + "…";
         }
     }
     records
@@ -189,7 +189,7 @@ mod tests {
         assert_eq!(selected.len(), MAX_RECORDS);
         // 剛好在上限內的不截斷。
         assert_eq!(selected[0].text, long);
-        assert_eq!(selected[1].text.chars().count(), MAX_CHARS + 1);
+        assert_eq!(selected[1].text.chars().count(), MAX_CHARS);
         assert!(selected[1].text.starts_with("39") && selected[1].text.ends_with('…'));
         assert!(select(Vec::new(), Persona::Builder, &spec("目標")).is_empty());
     }

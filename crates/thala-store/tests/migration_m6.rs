@@ -6,7 +6,7 @@ fn fresh_install_has_m6_schema_and_attested_witness_baselines() {
     let version: u32 = conn
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 8);
+    assert_eq!(version, 9);
     assert_eq!(version, MIGRATIONS.last().unwrap().0);
     let compat: (i64, i64, i64) = conn
         .query_row(

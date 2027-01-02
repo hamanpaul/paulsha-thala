@@ -50,6 +50,7 @@ thala-ctl doctor                                                 # 健康檢查
 | 管理多個 repo、同步上游、暫停、升級與還原 | [多 repo 操作手冊](docs/m7-multi-repo-upgrade.md) |
 | 用範本簡化送件 | [送件授權範本](docs/m7-repo-template.md) |
 | 處理卡住的 claim | [受阻後怎麼繼續](docs/m7-blocked-resume.md) |
+| 讓同一個 issue 的後續 claim 參考先前的經驗 | [同案經驗](docs/same-issue-experience.md) |
 | 設定模型順序與額度上限 | [調度策略](docs/scheduling-policy.md) |
 | 新增 harness 或模型 | [評估到開放派工的流程](docs/runbook/add-harness-or-model.md) |
 | 讓其他程式讀取狀態 | [Monitor consumer](docs/monitor-consumer.md) |

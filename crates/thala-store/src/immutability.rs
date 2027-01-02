@@ -179,6 +179,10 @@ pub const IMMUTABLE_TRIGGERS: &[&str] = &[
     "scheduling_events_no_delete",
     "pauses_apply_once",
     "pauses_no_delete",
+    "memory_bundles_immutable",
+    "memory_bundles_no_delete",
+    "memory_usage_immutable",
+    "memory_usage_no_delete",
 ];
 
 /// BEFORE INSERT 守護 trigger。

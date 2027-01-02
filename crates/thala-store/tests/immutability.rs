@@ -37,6 +37,30 @@ const CASES: &[Case] = &[
         needle: "不可刪除暫停紀錄",
     },
     Case {
+        trigger: "memory_bundles_immutable",
+        setup: "INSERT INTO memory_bundles VALUES (printf('%064d', 1),'[]',1)",
+        action: "UPDATE memory_bundles SET body_json='[1]'",
+        needle: "不可改寫附給 job 的經驗",
+    },
+    Case {
+        trigger: "memory_bundles_no_delete",
+        setup: "INSERT INTO memory_bundles VALUES (printf('%064d', 1),'[]',1)",
+        action: "DELETE FROM memory_bundles",
+        needle: "不可刪除附給 job 的經驗",
+    },
+    Case {
+        trigger: "memory_usage_immutable",
+        setup: "INSERT INTO memory_usage SELECT job_id,attempt,1,'applied',1 FROM jobs LIMIT 1",
+        action: "UPDATE memory_usage SET usage='not_read'",
+        needle: "不可改寫經驗的使用回報",
+    },
+    Case {
+        trigger: "memory_usage_no_delete",
+        setup: "INSERT INTO memory_usage SELECT job_id,attempt,1,'applied',1 FROM jobs LIMIT 1",
+        action: "DELETE FROM memory_usage",
+        needle: "不可刪除經驗的使用回報",
+    },
+    Case {
         trigger: "specs_immutable",
         setup: r#"INSERT INTO specs(spec_id, version, content_json, content_digest, created_seq)
                   VALUES ('spec-2', 1, '{}', 'd-s2', 2);"#,

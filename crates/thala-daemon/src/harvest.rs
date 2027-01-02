@@ -518,6 +518,8 @@ fn harvest_job_with_throttle_fence(
         result.outcome = JobOutcome::Failed(FailureClass::BranchMutation);
     }
 
+    let experience_usage = crate::experience::take_usage(&mut result.outcome);
+
     // M5 R39: the frozen domain conversion intentionally erases gate payloads.
     // Retain only the wrapper's diagnostic scope after terminal validation; it
     // never participates in acceptance, build binding, or exit-based verdicts.
@@ -761,6 +763,13 @@ fn harvest_job_with_throttle_fence(
         quota,
         quality: quality_record,
     };
+    // 在收取的交易之前寫入，當機後重新收取也不會漏記。同一筆只記第一次。
+    crate::experience::record_usage(
+        connection,
+        &job.r#ref,
+        job.input.memory_bundle.as_ref(),
+        experience_usage,
+    );
     thala_store::write::harvest_job_result_with_diagnostic(
         connection,
         &record,

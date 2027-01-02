@@ -443,8 +443,8 @@ fn s17c_9_hot_release_0005_to_0006_with_backup() {
     );
     assert_eq!(
         audit_rows(&receipt),
-        6,
-        "0007 與 0008 的三筆 witness 基線各有成對稽核列"
+        10,
+        "0007 到 0009 的五筆 witness 基線各有成對稽核列"
     );
     assert!(thala_store::facts::mutation_audit_findings(&receipt)
         .unwrap()
@@ -454,7 +454,7 @@ fn s17c_9_hot_release_0005_to_0006_with_backup() {
             &receipt,
             "SELECT count(*) FROM mutation_audit WHERE table_name = 'state_witness'"
         ),
-        6
+        10
     );
     let backup_conn = Connection::open(&backup).unwrap();
     assert_eq!(
@@ -651,7 +651,7 @@ fn s17c_9_immutable_triggers_cover_all_append_only_tables() {
     assert_eq!(MUTATION_ATTEST_TABLES.len(), 31);
     assert_eq!(
         IMMUTABLE_TRIGGERS.len() + INSERT_GUARD_TRIGGERS.len() + MUTATION_AUDIT_TRIGGERS.len(),
-        111 + 186 + 4 + 2 // 0007 與 0008 的守護觸發器
+        111 + 186 + 4 + 2 + 4 // 0007 到 0009 的守護觸發器
     );
     assert_eq!(INSERT_GUARD_TRIGGERS.len(), 18 + 19);
 }
@@ -659,7 +659,7 @@ fn s17c_9_immutable_triggers_cover_all_append_only_tables() {
 #[test]
 fn s17c_9_m1_to_m4_suites_green_on_v6_schema() {
     // M1～M4 全部 store／daemon 測試都在 `MIGRATIONS`（含 0006）上執行；這裡斷言前提成立：
-    // 0006 在既有表上新增 74 個觸發器；0007 與 0008 的 witness 基線留下成對稽核列。
+    // 0006 在既有表上新增 74 個觸發器；0007 到 0009 的 witness 基線留下成對稽核列。
     let conn = open_in_memory().unwrap();
     assert_eq!(user_version(&conn), i64::from(MIGRATIONS.last().unwrap().0));
     let existing: BTreeSet<String> = {
@@ -678,13 +678,13 @@ fn s17c_9_m1_to_m4_suites_green_on_v6_schema() {
         .count();
     // 111 個 M1～M4 觸發器＋0006 掛在既有表上的 74 個。
     assert_eq!(on_old_tables, 111 + 74);
-    assert_eq!(audit_rows(&conn), 6);
+    assert_eq!(audit_rows(&conn), 10);
     assert_eq!(
         count(
             &conn,
             "SELECT count(*) FROM mutation_audit WHERE table_name = 'state_witness'"
         ),
-        6
+        10
     );
     assert!(thala_store::facts::mutation_audit_findings(&conn)
         .unwrap()
@@ -1424,17 +1424,17 @@ fn m5_mut2_audit_triggers_do_not_break_existing_write_paths() {
         before,
         "被既有 BEFORE 觸發器擋下的 UPDATE 不留稽核列"
     );
-    // sqlite_master 另有 0006 的 186 個、0007 的 4 個與 0008 的 2 個觸發器。
+    // sqlite_master 另有 0006 的 186 個、0007 的 4 個、0008 的 2 個與 0009 的 4 個觸發器。
     assert_eq!(
         count(
             &conn,
             "SELECT count(*) FROM sqlite_master WHERE type = 'trigger'"
         ),
-        111 + 186 + 4 + 2
+        111 + 186 + 4 + 2 + 4
     );
     // 全新 DB 與新 volume 初始化後 mutation_audit 無未成對列。
     let fresh = open_in_memory().unwrap();
-    assert_eq!(audit_rows(&fresh), 6);
+    assert_eq!(audit_rows(&fresh), 10);
     assert!(verdict(&fresh).is_empty());
 }
 

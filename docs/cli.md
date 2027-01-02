@@ -71,7 +71,7 @@
 | `decide --claim ID --question N --answer F` | 回答問題，`N` 從 0 起。核准時檔案內容為 `"approve"`，重試用完時可[再給幾次或換模型](m7-blocked-resume.md#重試用完後的選擇)，審查意見可[附說明裁定](m7-blocked-resume.md#回覆-builder-回報的阻礙) |
 | `cancel ID --reason TEXT` | 撤回 claim，停止執行中的 job |
 | `pause`、`resume` | 同 `thala-ctl`，請求會排隊，目前步驟照常做完 |
-| `inspect --claim ID JOB@ATTEMPT` | 單一 job 的用量與選模紀錄 |
+| `inspect --claim ID JOB@ATTEMPT` | 單一 job 的用量、選模紀錄與收到的[同案經驗](same-issue-experience.md) |
 | `workflow stats` | [各工作流程的觸發率、成效與對應的 issue](workflow-stats.md) |
 
 ### 維運

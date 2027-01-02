@@ -59,6 +59,8 @@ use crate::connection::StoreError;
 mod daily;
 pub(crate) mod gate_scope;
 pub use daily::*;
+mod experience;
+pub use experience::*;
 pub(crate) mod m5;
 pub use m5::*;
 mod performance;
@@ -459,23 +461,27 @@ pub fn load_decisions(
     let mut rows = statement.query([claim.as_ref()])?;
     let mut decisions = Vec::new();
     while let Some(row) = rows.next()? {
-        let id: String = row.get(0)?;
-        let claim: Option<String> = row.get(1)?;
-        let kind = text_column(row, 2)?;
-        let content = text_column(row, 3)?;
-        let created = row.get(4)?;
-        decisions.push(Decision {
-            id: DecisionId::from(id),
-            claim: claim.map(ClaimId::from),
-            kind: if kind == "reject" {
-                decode_reject(&content, reject_decision)?
-            } else {
-                decode::<DecisionKind>(&content)?
-            },
-            seq: seq(created)?,
-        });
+        decisions.push(read_decision(row)?);
     }
     Ok(decisions)
+}
+
+fn read_decision(row: &Row<'_>) -> Result<Decision, StoreError> {
+    let id: String = row.get(0)?;
+    let claim: Option<String> = row.get(1)?;
+    let kind = text_column(row, 2)?;
+    let content = text_column(row, 3)?;
+    let created = row.get(4)?;
+    Ok(Decision {
+        id: DecisionId::from(id),
+        claim: claim.map(ClaimId::from),
+        kind: if kind == "reject" {
+            decode_reject(&content, reject_decision)?
+        } else {
+            decode::<DecisionKind>(&content)?
+        },
+        seq: seq(created)?,
+    })
 }
 
 pub fn load_jobs(connection: &Connection, claim: &ClaimId) -> Result<Vec<Job>, StoreError> {

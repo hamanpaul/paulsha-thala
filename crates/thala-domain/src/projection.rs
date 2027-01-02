@@ -775,11 +775,30 @@ pub struct WorkflowIssueView {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct FollowUpClaimsView {
+    pub closed: u64,
+    pub first_review_pass: PerformanceMetricView,
+    pub rework: u64,
+}
+
+/// 同一個 issue 第二張以後的 claim，依有沒有附上同案經驗分開計。只計已結案的，子 claim 不算。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SameIssueStatsView {
+    pub with_experience: FollowUpClaimsView,
+    pub without_experience: FollowUpClaimsView,
+    /// agent 回報每筆經驗的使用情形。
+    pub usage: BTreeMap<crate::experience::ExperienceUsageKind, u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorkflowStatsView {
     pub as_of_seq: Seq,
     /// 最近 20 張 claim 都用同一種流程時為該流程。
     pub same_workflow: Option<WorkflowKind>,
     pub workflows: Vec<WorkflowUsageView>,
+    pub same_issue: SameIssueStatsView,
     pub issues: Vec<WorkflowIssueView>,
     pub claims: Vec<WorkflowClaimView>,
 }

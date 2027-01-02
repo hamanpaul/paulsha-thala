@@ -58,9 +58,11 @@ use thala_domain::worktree::{
 };
 
 use crate::connection::StoreError;
-use crate::facts::gate_scope;
+use crate::facts::{gate_scope, load_memory_bundle};
 use crate::merge_queue;
 
+mod memory;
+pub use memory::*;
 pub mod pauses;
 
 mod m5;
@@ -1946,6 +1948,8 @@ impl_json_value!(
     thala_domain::persona::Persona,
     thala_domain::job::Shell,
     thala_domain::job::InputManifest,
+    [thala_domain::experience::ExperienceRecord],
+    thala_domain::experience::ExperienceUsageKind,
     Vec<thala_domain::evidence::Finding>,
     BTreeSet<thala_domain::ids::AcceptanceCriterionId>,
     BTreeMap<thala_domain::candidate::Surface, Digest>,
@@ -4199,6 +4203,15 @@ pub(crate) fn dispatch_job_tx(
             return Err(StoreError::InvalidData(
                 "dispatch_job 只接受 current Ready job".into(),
             ));
+        }
+
+        if let Some(bundle) = &record.job.input.memory_bundle {
+            if load_memory_bundle(tx, bundle)?.is_none() {
+                return Err(StoreError::InvalidData(format!(
+                    "job {} 指向不存在的經驗 {bundle}",
+                    record.job.r#ref.job
+                )));
+            }
         }
 
         if !launch_gate_open_tx(tx)? {
